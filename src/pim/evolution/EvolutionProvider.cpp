@@ -131,7 +131,11 @@ QString contactId(EContact* contact) {
 }
 
 QByteArray contactRaw(EContact* contact) {
+#if EDS_CHECK_VERSION(3, 59, 1)
+    GString raw(e_vcard_convert_to_string(E_VCARD(contact), E_VCARD_VERSION_30));
+#else
     GString raw(e_vcard_to_string(E_VCARD(contact), EVC_FORMAT_VCARD_30));
+#endif
     return QByteArray(raw.get());
 }
 
