@@ -1,0 +1,36 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Frondly
+Source: https://github.com/roge-rm/frondly
+
+Files: *
+Copyright: Frondly contributors
+License: GPL-3
+
+Files: upstream/frond/*
+Copyright: Frond contributors
+License: GPL-3+
+
+Files: upstream/frond/core/src/common/sync/vendor/synce/*
+Copyright: 2002-2003 David Eriksson
+           2007-2011 Mark Ellis
+License: Expat
+ See /usr/share/doc/frondly/synce-LICENSE.
+
+Files: upstream/frond/core/src/common/zip/*
+Copyright: No copyright claimed
+License: Unlicense
+ See /usr/share/doc/frondly/zip-UNLICENSE.
+
+Files: upstream/frond/core/src/common/sync/vendor/sqlite/*
+Copyright: No copyright claimed
+License: public-domain
+ See /usr/share/doc/frondly/sqlite-PUBLIC-DOMAIN.
+
+License: GPL-3
+ This package is licensed under the GNU General Public License, version 3.
+ On Debian the full license text is in /usr/share/common-licenses/GPL-3.
+
+License: GPL-3+
+ This code is licensed under the GNU General Public License, version 3 or
+ any later version. On Debian the text of version 3 is in
+ /usr/share/common-licenses/GPL-3.

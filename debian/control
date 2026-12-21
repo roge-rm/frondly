@@ -1,0 +1,44 @@
+Source: frondly
+Section: utils
+Priority: optional
+Maintainer: Dan <14335001+roge-rm@users.noreply.github.com>
+Build-Depends: appstream,
+               binutils-mingw-w64-i686,
+               binutils-mingw-w64-x86-64,
+               clang-19,
+               cmake (>= 3.20),
+               dbus-daemon,
+               debhelper-compat (= 13),
+               desktop-file-utils,
+               evolution-data-server,
+               g++-mingw-w64-i686-posix,
+               g++-mingw-w64-x86-64-posix,
+               git,
+               libebook1.2-dev,
+               libecal2.0-dev,
+               libedataserver1.2-dev,
+               libical-dev,
+               lld-19,
+               llvm-19,
+               pkgconf,
+               python3,
+               qt6-base-dev (>= 6.4),
+               qt6-serialport-dev
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+Homepage: https://github.com/roge-rm/frondly
+
+Package: frondly
+Architecture: amd64
+Depends: ${shlibs:Depends}, ${misc:Depends}, ca-certificates, qt6-qpa-plugins
+Recommends: evolution-data-server, qt6-wayland, xdg-utils
+Suggests: wine
+Description: desktop sync for Palm and Windows Mobile handhelds
+ Sync contacts, calendars, tasks and memos with a handheld. Frondly
+ also handles file exchange, Palm backups and application installation.
+ It supports HotSync and ActiveSync over the connections listed in
+ the Frondly README.
+ .
+ Keep your records in Frondly or sync with Evolution, CardDAV, CalDAV
+ or Google. Wine supports compatible Windows installers and lets
+ Frondly sync plain-text OneNote notes with a Frond emulator.

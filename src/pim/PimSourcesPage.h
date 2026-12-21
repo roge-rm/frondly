@@ -1,0 +1,77 @@
+#pragma once
+
+#include <QFrame>
+#include <QHash>
+
+#include <functional>
+
+#include "PimDesktopSync.h"
+#ifdef FRONDLY_PIM_GOOGLE
+#include "google/GoogleOAuth.h"
+#endif
+
+class QCheckBox;
+class QComboBox;
+class QLabel;
+class QLineEdit;
+class QPushButton;
+class QThread;
+class QWidget;
+
+namespace frondly::pim {
+
+class SourcesPage : public QFrame {
+ public:
+    explicit SourcesPage(QWidget* parent = nullptr);
+    ~SourcesPage() override;
+
+    void setProfile(const Profile& selected, const QString& name);
+    std::function<void()> recordsChanged;
+
+ private:
+    struct Credentials {
+        QString provider;
+        QJsonObject settings;
+        QString secret;
+        frondSync::PimKind kind{frondSync::PimKind::memos};
+    };
+    struct Discovery {
+        Error error;
+        QString account;
+        QList<Collection> collections;
+    };
+
+    frondSync::PimKind currentKind() const;
+    void refresh();
+    void refreshControls();
+    void discover();
+    void selectSource();
+    void preview();
+    void showPreview(const Preview& changes, const Source& source, const Credentials& credentials, bool deletions);
+    void apply(const Preview& changes, const Source& source, const Credentials& credentials, bool deletions);
+    std::optional<Credentials> credentials(const QString& provider, const QJsonObject& settings);
+    void setBusy(QThread* thread);
+    void report(const Error& error);
+#ifdef FRONDLY_PIM_GOOGLE
+    QString authorizeGoogle(frondSync::PimKind kind);
+    QString googleClientFile;
+    QHash<int, google::Session> googleSessions;
+    QPushButton* googleAccountButton{};
+#endif
+
+    Profile profile;
+    std::optional<Source> activeSource;
+    Credentials discoveredWith;
+    Discovery discovered;
+    QHash<QString, QString> passwords;
+
+    QLabel *profileLabel, *selectedLabel, *statusLabel, *endpointLabel, *usernameLabel;
+    QLabel* evolutionNotice{};
+    QComboBox *kindBox, *providerBox, *collectionBox;
+    QLineEdit *endpointBox, *usernameBox;
+    QPushButton *findButton, *selectButton, *previewButton;
+    QCheckBox* deletionsBox;
+    QThread* worker{};
+};
+
+}  // namespace frondly::pim

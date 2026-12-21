@@ -2,18 +2,25 @@
 
 #include <QDateTime>
 #include <QDesktopServices>
+#include <QDialogButtonBox>
 #include <QFrame>
 #include <QLabel>
 #include <QListWidget>
 #include <QLocale>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QStackedWidget>
+#include <QTabBar>
+#include <QTabWidget>
+#include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
 
 #include "SyncWindow.h"
+#include "onenote/OneNotePage.h"
+#include "pim/PimSourcesPage.h"
 #include "sync/SyncStore.h"
 
 namespace {
@@ -24,6 +31,9 @@ class ProfileWindow : public SyncWindow {
  public:
     using SyncWindow::SyncWindow;
     void reject() override {}
+    void hideProfileBar() {
+        if (auto* bar = findChild<QWidget*>(QStringLiteral("syncProfileBar"))) bar->hide();
+    }
 };
 
 QLabel* label(const QString& text = {}, const char* style = nullptr) {
@@ -69,12 +79,17 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     setStyleSheet(R"(
         QWidget#appWindow { background: #f5f7f3; color: #172c24; }
         QFrame#sidebar { background: #18342b; }
-        QLabel#wordmark { color: #f6fbf4; font-size: 27px; font-weight: 700; }
         QListWidget#navigation { background: #18342b; color: #d3e4d8; border: none; outline: 0; }
         QListWidget#navigation::item { padding-left: 12px; border-radius: 6px; }
         QListWidget#navigation::item:hover { background: #26493c; }
         QListWidget#navigation::item:selected { background: #355746; color: white; font-weight: 600; }
         QListWidget#navigation::item:focus { border: 1px solid #9ad9af; }
+        QTabBar#sectionTabs::tab { color: #4b6357; padding: 8px 12px;
+                                  border-bottom: 2px solid transparent; }
+        QTabBar#sectionTabs::tab:hover { background: #eaf2e9; }
+        QTabBar#sectionTabs::tab:selected { color: #172c24; font-weight: 600;
+                                           border-bottom-color: #266445; }
+        QTabBar#sectionTabs::tab:focus { background: #e0eee3; }
         QLabel#pageTitle { color: #172c24; font-size: 33px; font-weight: 700; }
         QLabel#deviceTitle { color: #172c24; font-size: 23px; font-weight: 650; }
         QLabel#muted { color: #4b6357; }
@@ -102,19 +117,15 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     layout->setSpacing(0);
     auto* sidebar = new QFrame;
     sidebar->setObjectName("sidebar");
-    sidebar->setFixedWidth(198);
+    sidebar->setFixedWidth(164);
     auto* side = new QVBoxLayout(sidebar);
     side->setContentsMargins(12, 24, 12, 16);
-    auto* wordmark = label(tr("Frondly"), "wordmark");
-    wordmark->setContentsMargins(12, 0, 0, 15);
-    side->addWidget(wordmark);
 
     navigation = new QListWidget;
     navigation->setObjectName("navigation");
     navigation->setFrameShape(QFrame::NoFrame);
     navigation->setAccessibleName(tr("Navigation"));
-    navigation->addItems({tr("Devices"), tr("Contacts"), tr("Calendar"), tr("Tasks"), tr("Memos"),
-                          tr("Files"), tr("Apps"), tr("Backups"), tr("Sync log"), tr("Sync sources")});
+    navigation->addItems({tr("Devices"), tr("Personal data"), tr("Sync sources")});
     for (int i = 0; i < navigation->count(); ++i) navigation->item(i)->setSizeHint(QSize(0, 37));
     side->addWidget(navigation, 1);
     layout->addWidget(sidebar);
@@ -141,8 +152,8 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     deviceList = new QListWidget;
     deviceList->setObjectName("deviceList");
     deviceList->setAccessibleName(tr("Saved devices"));
-    deviceList->setMinimumWidth(213);
-    deviceList->setMaximumWidth(290);
+    deviceList->setMinimumWidth(175);
+    deviceList->setMaximumWidth(235);
     homeLayout->addWidget(deviceList, 2);
 
     deviceDetail = new QStackedWidget;
@@ -150,8 +161,7 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     auto* emptyLayout = new QVBoxLayout(empty);
     emptyLayout->setContentsMargins(28, 24, 28, 24);
     emptyLayout->addStretch();
-    emptyLayout->addWidget(label(tr("Connect your first handheld"), "deviceTitle"));
-    emptyLayout->addWidget(label(tr("Add a Palm or Windows Mobile device, then choose how to connect it."), "muted"));
+    emptyLayout->addWidget(label(tr("No saved handhelds"), "deviceTitle"));
     auto* first = new QPushButton(tr("Add a device…"));
     first->setObjectName("primary");
     emptyLayout->addSpacing(12);
@@ -165,13 +175,8 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     details->setSpacing(10);
     deviceName = label({}, "deviceTitle");
     deviceDetails = label({}, "muted");
-    deviceStatus = label({}, "deviceStatus");
-    lastSync = label({}, "muted");
     details->addWidget(deviceName);
     details->addWidget(deviceDetails);
-    details->addSpacing(15);
-    details->addWidget(deviceStatus);
-    details->addWidget(lastSync);
     auto* actions = new QHBoxLayout;
     connectDevice = new QPushButton;
     connectDevice->setObjectName("primary");
@@ -179,47 +184,94 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     actions->addWidget(connectDevice);
     actions->addWidget(disconnect);
     actions->addStretch();
-    details->addLayout(actions);
-    details->addStretch();
-    auto* management = new QHBoxLayout;
     edit = new QPushButton(tr("Edit device…"));
     remove = new QPushButton(tr("Remove device…"));
-    management->addWidget(edit);
-    management->addWidget(remove);
-    management->addStretch();
-    details->addLayout(management);
-    deviceDetail->addWidget(current);
-    homeLayout->addWidget(deviceDetail, 4);
-    pages->addWidget(home);
+    actions->addWidget(edit);
+    actions->addWidget(remove);
+    details->addLayout(actions);
 
-    profiles = new ProfileWindow;
-    profiles->setWindowFlags(Qt::Widget);
-    pages->addWidget(profiles);
-    profiles->refresh();
-    std::string error;
-    if (!library.Open(root.toStdString(), error))
-        QMessageBox::warning(this, tr("Profiles"), QString::fromStdString(error));
+    deviceTabs = new QTabBar;
+    deviceTabs->setObjectName("sectionTabs");
+    deviceTabs->setAccessibleName(tr("Device sections"));
+    deviceTabs->setExpanding(false);
+    details->addWidget(deviceTabs);
+    devicePanels = new QStackedWidget;
+    details->addWidget(devicePanels, 1);
 
-    auto* files = card();
+    auto* overview = new QWidget;
+    auto* overviewLayout = new QVBoxLayout(overview);
+    overviewLayout->setContentsMargins(0, 6, 0, 0);
+    deviceStatus = label({}, "deviceStatus");
+    lastSync = label({}, "muted");
+    overviewLayout->addWidget(deviceStatus);
+    overviewLayout->addWidget(lastSync);
+    overviewLayout->addStretch();
+    devicePanels->addWidget(overview);
+
+    auto* files = new QWidget;
     auto* fileLayout = new QVBoxLayout(files);
-    fileLayout->setContentsMargins(26, 23, 26, 23);
-    fileLayout->addWidget(label(tr("Windows Mobile file exchange"), "deviceTitle"));
+    fileLayout->setContentsMargins(0, 6, 0, 0);
     filesInfo = label({}, "muted");
     fileLayout->addWidget(filesInfo);
     openFolder = new QPushButton(tr("Open sync folder…"));
     openFolder->setObjectName("primary");
     fileLayout->addWidget(openFolder, 0, Qt::AlignLeft);
     fileLayout->addStretch();
-    pages->addWidget(files);
+    devicePanels->addWidget(files);
 
-    auto* sources = card();
-    auto* sourceLayout = new QVBoxLayout(sources);
-    sourceLayout->setContentsMargins(26, 23, 26, 23);
-    sourceLayout->addWidget(label(tr("Local profile"), "deviceTitle"));
-    sourceProfile = label({}, "muted");
-    sourceLayout->addWidget(sourceProfile);
-    sourceLayout->addStretch();
-    pages->addWidget(sources);
+    auto* tools = new ProfileWindow;
+    deviceTools = tools;
+    deviceTools->setWindowFlags(Qt::Widget);
+    tools->hideProfileBar();
+    devicePanels->addWidget(deviceTools);
+    deviceDetail->addWidget(current);
+    homeLayout->addWidget(deviceDetail, 4);
+    pages->addWidget(home);
+
+    auto* personal = new QWidget;
+    auto* personalLayout = new QVBoxLayout(personal);
+    personalLayout->setContentsMargins(0, 0, 0, 0);
+    auto* personalTabs = new QTabBar;
+    personalTabs->setObjectName("sectionTabs");
+    personalTabs->setAccessibleName(tr("Personal data types"));
+    personalTabs->setExpanding(false);
+    for (const auto& name : {tr("Contacts"), tr("Calendar"), tr("Tasks"), tr("Memos")})
+        personalTabs->addTab(name);
+    auto* personalActions = new QHBoxLayout;
+    personalActions->addWidget(personalTabs);
+    personalActions->addStretch();
+    profileTools = new QToolButton;
+    profileTools->setText(tr("Profile tools"));
+    profileTools->setPopupMode(QToolButton::InstantPopup);
+    auto* profileMenu = new QMenu(profileTools);
+    const auto backups = tr("Backups");
+    const auto apps = tr("Apps");
+    const auto log = tr("Sync log");
+    profileMenu->addAction(backups, this, [this, backups] { showProfileTool(1, backups); });
+    profileMenu->addAction(apps, this, [this, apps] { showProfileTool(2, apps); });
+    profileMenu->addAction(log, this, [this, log] { showProfileTool(3, log); });
+    profileTools->setMenu(profileMenu);
+    personalActions->addWidget(profileTools);
+    personalLayout->addLayout(personalActions);
+    profiles = new ProfileWindow;
+    profiles->setWindowFlags(Qt::Widget);
+    personalLayout->addWidget(profiles, 1);
+    pages->addWidget(personal);
+    profiles->refresh();
+    std::string error;
+    if (!library.Open(root.toStdString(), error))
+        QMessageBox::warning(this, tr("Profiles"), QString::fromStdString(error));
+
+    auto* sourceTabs = new QTabWidget;
+    sourceTabs->tabBar()->setObjectName("sectionTabs");
+    sourceTabs->tabBar()->setAccessibleName(tr("Sync source sections"));
+    sourceTabs->setDocumentMode(true);
+    sourceTabs->setTabBarAutoHide(true);
+    sources = new frondly::pim::SourcesPage;
+    sources->recordsChanged = [this] { profiles->refresh(); };
+    sourceTabs->addTab(sources, tr("Desktop PIM"));
+    if (oneNote::available()) sourceTabs->addTab(new OneNotePage, tr("OneNote"));
+    pages->addWidget(sourceTabs);
 
     partnership = new QMessageBox(QMessageBox::Question, tr("ActiveSync partnership"),
         tr("Set up a partnership with this handheld?"), QMessageBox::Yes | QMessageBox::No, this);
@@ -242,8 +294,10 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     });
 
     connect(navigation, &QListWidget::currentRowChanged, this, &AppWindow::showPage);
-    connect(profiles, &SyncWindow::sectionRequested, this, [this](int section) {
-        if (section == 2) navigation->setCurrentRow(appsPage);
+    connect(personalTabs, &QTabBar::currentChanged, this, [this](int kind) { profiles->showSection(0, kind); });
+    connect(deviceTabs, &QTabBar::currentChanged, this, &AppWindow::showDeviceTab);
+    connect(deviceTools, &SyncWindow::sectionRequested, this, [this](int section) {
+        if (section == 2) deviceTabs->setCurrentIndex(deviceTabIndex(appsTab));
     });
     connect(deviceList, &QListWidget::currentRowChanged, this, [this] {
         if (const auto* device = selectedDevice(); device && !deviceProfileName(library, *device).isEmpty())
@@ -251,10 +305,8 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
         showDevice();
     });
     connect(profiles, &SyncWindow::profileChanged, this, [this] {
-        refreshDeviceLabels();
-        sourceProfile->setText(profiles->selectedProfile().isEmpty()
-            ? tr("Create a profile in Contacts to store records on this computer.")
-            : tr("%1 stores its contacts, calendar, tasks and memos on this computer.").arg(profiles->selectedProfile()));
+        showDevice();
+        updateSources();
     });
     connect(add, &QPushButton::clicked, this, [this] { editDevice(false); });
     connect(first, &QPushButton::clicked, this, [this] { editDevice(false); });
@@ -263,7 +315,8 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     connect(connectDevice, &QPushButton::clicked, this, &AppWindow::startConnection);
     connect(disconnect, &QPushButton::clicked, &connection, &DeviceConnection::stop);
     connect(openFolder, &QPushButton::clicked, this, [this] {
-        if (const auto* device = selectedDevice(); device && !deviceProfileName(library, *device).isEmpty()) {
+        if (const auto* device = selectedDevice(); !connected && device && device->mode == Mode::activeSync &&
+            !deviceProfileName(library, *device).isEmpty()) {
             const auto error = openFiles(library, device->profileId);
             if (!error.isEmpty()) QMessageBox::warning(this, tr("Files"), error);
         }
@@ -279,31 +332,102 @@ AppWindow::~AppWindow() {
 }
 
 void AppWindow::showPage(int page) {
+    if (page < 0) return;
     title->setText(navigation->item(page)->text());
     add->setVisible(page == devicesPage && !devices.isEmpty());
-    if (page == devicesPage) {
-        pages->setCurrentIndex(0);
-        showDevice();
-    } else if (page == filesPage) {
-        pages->setCurrentIndex(2);
-        const auto* device = selectedDevice();
-        const auto name = device && device->mode == Mode::activeSync ? deviceProfileName(library, *device) : QString{};
-        openFolder->setEnabled(!connected && !name.isEmpty());
-        filesInfo->setText(name.isEmpty()
-            ? tr("Select a Windows Mobile device on the Devices page to open its sync folder.")
-            : tr("Files in the %1 profile folder sync with My Documents/Frond Sync on %2.").arg(name, device->name));
-    } else if (page == sourcesPage) {
-        pages->setCurrentIndex(3);
-        sourceProfile->setText(profiles->selectedProfile().isEmpty()
-            ? tr("Create a profile in Contacts to store records on this computer.")
-            : tr("%1 stores its contacts, calendar, tasks and memos on this computer.").arg(profiles->selectedProfile()));
-    } else {
-        pages->setCurrentIndex(1);
-        if (page == backupsPage) profiles->showSection(1);
-        else if (page == appsPage) profiles->showSection(2);
-        else if (page == logPage) profiles->showSection(3);
-        else profiles->showSection(0, page - contactsPage);
+    pages->setCurrentIndex(page);
+    if (page == devicesPage) showDevice();
+    else deviceTools->selectProfile(0);
+    if (page == sourcesPage) updateSources();
+}
+
+int AppWindow::deviceTabIndex(DeviceTab tab) const {
+    for (int index = 0; index < deviceTabs->count(); ++index)
+        if (deviceTabs->tabData(index).toInt() == tab) return index;
+    return -1;
+}
+
+void AppWindow::showDeviceTab(int index) {
+    const auto tab = DeviceTab(deviceTabs->tabData(index).toInt());
+    const auto* device = selectedDevice();
+    const auto profile = device ? deviceProfileName(library, *device) : QString{};
+    if (tab <= overviewTab || profile.isEmpty()) {
+        devicePanels->setCurrentIndex(overviewTab);
+        deviceTools->selectProfile(0);
+        return;
     }
+    if (tab == filesTab) {
+        devicePanels->setCurrentIndex(filesTab);
+        deviceTools->selectProfile(0);
+        openFolder->setEnabled(!connected);
+        filesInfo->setText(tr("The %1 folder syncs with My Documents/Frond Sync on %2.").arg(profile, device->name));
+        return;
+    }
+    devicePanels->setCurrentWidget(deviceTools);
+    deviceTools->refresh();
+    deviceTools->selectProfile(device->profileId);
+    deviceTools->setEnabled(deviceTools->selectedProfileId() == device->profileId);
+    deviceTools->setDeviceKind(device->mode == Mode::activeSync ? "winmo" : "palm");
+    if (tab == appsTab) deviceTools->showSection(2);
+    else if (tab == backupsTab) deviceTools->showSection(1);
+    else if (tab == logTab) deviceTools->showSection(3);
+}
+
+void AppWindow::showProfileTool(int section, const QString& heading) {
+    const auto id = profiles->selectedProfileId();
+    if (connected || !id) return;
+    QDialog dialog(this);
+    dialog.setWindowTitle(heading);
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* tools = new ProfileWindow(&dialog);
+    tools->setWindowFlags(Qt::Widget);
+    tools->hideProfileBar();
+    tools->refresh();
+    tools->selectProfile(id);
+    if (tools->selectedProfileId() != id) return;
+    tools->showSection(section);
+    connect(tools, &SyncWindow::sectionRequested, &dialog, [this, &dialog, tools](int next) {
+        if (next == 2) {
+            dialog.setWindowTitle(tr("Apps"));
+            tools->showSection(next);
+        }
+    });
+    layout->addWidget(tools, 1);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    dialog.resize(680, 440);
+    dialog.exec();
+}
+
+void AppWindow::updateSources() {
+    const auto name = profiles->selectedProfile();
+    const auto profile = library.FindProfile(name.toStdString());
+    const auto id = profile ? profile->id : 0;
+    bool hasHandheld = false;
+    bool hasPalm = false;
+    for (const auto& device : devices) {
+        if (device.profileId != id || deviceProfileName(library, device).isEmpty()) continue;
+        hasHandheld = true;
+        hasPalm = device.mode != Mode::activeSync;
+        if (hasPalm) break;
+    }
+    bool hasRetainedBackups = false;
+    if (profile && hasHandheld && !hasPalm) {
+        frondSync::SyncProfile store;
+        std::string error;
+        if (store.Open(library.ProfilePath(*profile), error)) hasRetainedBackups = !store.BackupDevices(true).empty();
+    }
+    profileTools->setVisible(id && (!hasHandheld || hasRetainedBackups));
+    sources->setProfile({root, id, [syncRoot = root, id](uint32_t pcId) {
+        bool windowsMobile = false;
+        for (const auto& device : loadDevices(syncRoot)) {
+            if (device.profileId != id || device.profilePcId != pcId) continue;
+            if (device.mode != Mode::activeSync) return false;
+            windowsMobile = true;
+        }
+        return windowsMobile;
+    }}, name);
 }
 
 void AppWindow::refreshDeviceLabels() {
@@ -334,8 +458,9 @@ void AppWindow::refreshDevices(const QString& select) {
     }
     if (!devices.isEmpty()) deviceList->setCurrentRow(row);
     if (const auto* device = selectedDevice(); device && !deviceProfileName(library, *device).isEmpty())
-            profiles->selectProfile(device->profileId);
+        profiles->selectProfile(device->profileId);
     showDevice();
+    updateSources();
 }
 
 void AppWindow::showDevice() {
@@ -347,8 +472,26 @@ void AppWindow::showDevice() {
     add->setEnabled(!connected);
     deviceList->setEnabled(!connected);
     profiles->setEnabled(!connected);
+    profileTools->setEnabled(!connected);
     if (!device) return;
     const auto profile = deviceProfileName(library, *device);
+    {
+        const QSignalBlocker block(deviceTabs);
+        const auto selected = DeviceTab(deviceTabs->tabData(deviceTabs->currentIndex()).toInt());
+        const auto windowsMobile = device->mode == Mode::activeSync;
+        const auto tabs = profile.isEmpty() ? QList<DeviceTab>{overviewTab} : windowsMobile
+            ? QList<DeviceTab>{overviewTab, filesTab, appsTab, logTab}
+            : QList<DeviceTab>{overviewTab, appsTab, backupsTab, logTab};
+        QList<DeviceTab> current;
+        for (int i = 0; i < deviceTabs->count(); ++i) current.append(DeviceTab(deviceTabs->tabData(i).toInt()));
+        if (tabs != current) {
+            const QStringList labels{tr("Overview"), tr("Files"), tr("Apps"), tr("Backups"), tr("Sync log")};
+            while (deviceTabs->count()) deviceTabs->removeTab(deviceTabs->count() - 1);
+            for (const auto tab : tabs) deviceTabs->setTabData(deviceTabs->addTab(labels.at(tab)), int(tab));
+        }
+        for (int i = 1; i < deviceTabs->count(); ++i) deviceTabs->setTabEnabled(i, !connected);
+        deviceTabs->setCurrentIndex(!connected && tabs.contains(selected) ? deviceTabIndex(selected) : 0);
+    }
     deviceName->setText(device->name);
     const auto address = device->mode == Mode::palmSerial ? device->serialPort : device->peer;
     deviceDetails->setText(tr("%1 (%2)  ·  %3").arg(deviceConnectionName(device->mode), address,
@@ -363,6 +506,7 @@ void AppWindow::showDevice() {
     edit->setEnabled(!connected);
     remove->setEnabled(!connected);
     if (!connected) deviceStatus->setText(profile.isEmpty() ? tr("Choose a profile in Edit device.") : tr("Disconnected"));
+    if (navigation->currentRow() == devicesPage) showDeviceTab(deviceTabs->currentIndex());
 }
 
 void AppWindow::editDevice(bool existing) {
@@ -381,7 +525,7 @@ void AppWindow::editDevice(bool existing) {
 void AppWindow::removeDevice() {
     const auto* device = selectedDevice();
     if (!device || QMessageBox::question(this, tr("Remove device"),
-        tr("Remove %1 from the Devices list? Its sync profile will be kept.").arg(device->name)) != QMessageBox::Yes) return;
+        tr("Remove %1 from Devices? Its sync profile stays.").arg(device->name)) != QMessageBox::Yes) return;
     auto updated = changeDevices(root, *device, DeviceChange::remove);
     if (!updated) {
         QMessageBox::warning(this, tr("Devices"), tr("Could not save the device settings."));
@@ -426,7 +570,7 @@ void AppWindow::updateStatus(const QString& text) {
     } else if (device->mode == Mode::activeSync) {
         message = tr("Connecting to %1…").arg(device->name);
     } else {
-        message = tr("Waiting for you to press HotSync");
+        message = tr("Press HotSync on the handheld");
     }
     if (deviceStatus->text() != message) deviceStatus->setText(message);
 }

@@ -9,8 +9,11 @@ class QLabel;
 class QListWidget;
 class QPushButton;
 class QStackedWidget;
+class QTabBar;
+class QToolButton;
 class SyncWindow;
 class QMessageBox;
+namespace frondly::pim { class SourcesPage; }
 
 class AppWindow : public QWidget {
  public:
@@ -18,10 +21,13 @@ class AppWindow : public QWidget {
     ~AppWindow() override;
 
  private:
-    enum Page { devicesPage, contactsPage, calendarPage, tasksPage, memosPage,
-                filesPage, appsPage, backupsPage, logPage, sourcesPage };
+    enum Page { devicesPage, personalPage, sourcesPage };
+    enum DeviceTab { overviewTab, filesTab, appsTab, backupsTab, logTab };
 
     void showPage(int page);
+    void showDeviceTab(int tab);
+    int deviceTabIndex(DeviceTab tab) const;
+    void showProfileTool(int section, const QString& heading);
     void refreshDevices(const QString& select);
     void showDevice();
     void refreshDeviceLabels();
@@ -30,6 +36,7 @@ class AppWindow : public QWidget {
     void startConnection();
     void updateStatus(const QString& text);
     void rememberSync();
+    void updateSources();
     const SavedDevice* selectedDevice() const;
 
     QString root;
@@ -40,9 +47,12 @@ class AppWindow : public QWidget {
     uint64_t lastSyncCount{0}, savedSyncCount{0};
 
     QListWidget *navigation, *deviceList;
-    QStackedWidget *pages, *deviceDetail;
-    SyncWindow* profiles;
-    QLabel *title, *deviceName, *deviceDetails, *deviceStatus, *lastSync, *filesInfo, *sourceProfile;
+    QStackedWidget *pages, *deviceDetail, *devicePanels;
+    QTabBar* deviceTabs;
+    SyncWindow *profiles, *deviceTools;
+    frondly::pim::SourcesPage* sources;
+    QLabel *title, *deviceName, *deviceDetails, *deviceStatus, *lastSync, *filesInfo;
     QPushButton *add, *edit, *remove, *connectDevice, *disconnect, *openFolder;
+    QToolButton* profileTools;
     QMessageBox* partnership;
 };

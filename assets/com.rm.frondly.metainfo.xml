@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.rm.frondly</id>
+  <name>Frondly</name>
+  <summary>Sync Palm and Windows Mobile handhelds</summary>
+  <metadata_license>FSFAP</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <description>
+    <p>Sync contacts, calendars, tasks and memos with Palm and Windows Mobile handhelds over serial or a network.</p>
+    <p>Back up Palm databases, copy Windows Mobile files and queue app installs.</p>
+  </description>
+  <developer id="ws.hunke">
+    <name>Dan</name>
+  </developer>
+  <launchable type="desktop-id">com.rm.frondly.desktop</launchable>
+  <url type="homepage">https://github.com/roge-rm/frondly</url>
+  <releases>
+    <release version="0.5.0" date="2026-12-21"/>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>

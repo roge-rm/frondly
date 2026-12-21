@@ -169,7 +169,7 @@
 +
 +void SyncWindow::selectProfile(int64_t id) {
 +    const int index = profiles->findData(QVariant::fromValue<qlonglong>(id));
-+    if (index >= 0) profiles->setCurrentIndex(index);
++    if (id == 0 || index >= 0) profiles->setCurrentIndex(index);
 +}
 +
 +void SyncWindow::showSection(int section, int recordType) {
@@ -203,7 +203,24 @@
  void SyncWindow::showQueue() {
 --- a/InstallerRunner.cpp
 +++ b/InstallerRunner.cpp
-@@ -60,7 +60,7 @@
+@@ -53,14 +53,23 @@
+ #endif
++#ifdef FRONDLY_STANDALONE
++#include "HelperPaths.h"
++#endif
+
+ namespace frondInstallerRunner {
+ namespace {
+
+-QString shims() { return QCoreApplication::applicationDirPath() + "/installer-shims"; }
++QString shims() {
++#ifdef FRONDLY_STANDALONE
++    return frondlyHelperDirectory("installer-shims");
++#else
++    return QCoreApplication::applicationDirPath() + "/installer-shims";
++#endif
++}
+
  QString runtime(const QString& folder) {
  #ifdef Q_OS_WIN
      return folder + "/RunInstaller.exe";

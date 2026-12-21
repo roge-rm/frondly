@@ -1,51 +1,124 @@
 # Frondly
 
-Frondly syncs physical handhelds with a computer. It uses Frond’s Sync Manager for local contacts, calendars, tasks, memos, backups and app installs, with a desktop app for Linux, Windows and macOS.
+Frondly syncs Palm and Windows Mobile handhelds over serial or a network. It runs on Linux, Windows and macOS and uses Frond’s Sync Manager.
 
-[Quick start](#quick-start) · [Device connections](#device-connections) · [Copy files](#copy-files) · [Install applications](#install-applications) · [Sync with other desktop software](#sync-with-other-desktop-software) · [Open OneNote 2010 in Wine](#open-onenote-2010-in-wine) · [Build from source](#build-from-source)
+[Quick start](#quick-start) · [Install on Linux](#install-on-linux) · [Device connections](#device-connections) · [Copy files](#copy-files) · [Install applications](#install-applications) · [Sync PIM on Linux](#sync-pim-on-linux) · [Sync OneNote](#sync-onenote) · [Build from source](#build-from-source)
 
 ## Quick start
 
-1. [Build Frondly](#build-from-source) and open it.
-2. Open **Devices** and click **Add a device…**. Choose a Palm or Windows Mobile handheld and enter its [connection settings](#device-connections).
-3. Choose a sync profile or create one in the setup dialog. Its records and queued installs live on this computer.
+1. [Install Frondly](#install-on-linux) or [build it](#build-from-source), then open it.
+2. Open **Devices** and click **Add a device…**. Choose your handheld and enter its [connection settings](#device-connections).
+3. Choose or create a sync profile. It stores records and queued installs on this computer.
 4. For Palm, click **Listen for HotSync** and start HotSync on the handheld. For Windows Mobile, click **Connect** and accept the partnership to sync Pocket Outlook.
+
+## Install on Linux
+
+Download the package for your distribution from [GitHub Releases](https://github.com/roge-rm/frondly/releases). The packages are for Debian 13 Trixie and Fedora 44 and 45 on 64-bit PCs.
+
+### Debian
+
+Install the `.deb` with APT.
+
+```sh
+sudo apt install ./frondly_0.5.0-1_amd64.deb
+```
+
+### Fedora
+
+Download `frondly-release-key.asc` from the release and import it.
+
+```sh
+sudo rpmkeys --import frondly-release-key.asc
+```
+
+Install the RPM for your Fedora version. This is the Fedora 45 command.
+
+```sh
+sudo dnf install ./frondly-0.5.0-1.fc45.x86_64.rpm
+```
 
 ## Device connections
 
 | Handheld | Connection | What syncs |
 |---|---|---|
-| Palm OS | Serial cradle or serial adapter exposed as a computer port, or Network HotSync | Contacts, calendar, tasks, memos, database backups and PRC/PDB installs |
-| Windows Mobile with the WM5-style ActiveSync IP connection | A device link with IPv4 connectivity, such as a USB network interface if the host exposes one | Pocket Outlook, profile files and CAB installs |
+| Palm OS | Serial cradle or adapter exposed as a serial port, or Network HotSync | Contacts, calendar, tasks, memos, database backups and PRC/PDB installs |
+| Windows Mobile with WM5-style ActiveSync | IPv4, including USB when the host exposes a network interface | Pocket Outlook, profile files and CAB installs |
 
-The Linux build has been checked with simulated Palm and ActiveSync connections. Physical handhelds and native Windows and macOS builds still need verification.
+The Linux build passed simulated Palm and ActiveSync tests. Physical handhelds and native Windows and macOS builds still need testing.
 
-For Network HotSync, set the Palm’s primary PC address to the computer address entered in Frondly. Use a link you control. Frondly accepts connections from the handheld address you enter.
+For Network HotSync, set the Palm’s primary PC address to the computer address in Frondly. Use a link you control. Frondly accepts connections from the handheld address you enter.
 
-For ActiveSync, the device needs to be able to reach TCP ports 990 and 26675 on the computer address. The computer sends the wakeup to UDP port 5679 on the device address. On Linux hosts that restrict low ports, you can have the host forward TCP 990 to a higher port on the same interface, then set Frondly’s listener with `--activesync-port`, for example `--activesync-port 19990`.
+For ActiveSync, the handheld connects to TCP ports 990 and 26675 on the computer. The computer wakes the handheld on UDP port 5679. If Linux restricts low ports, forward TCP 990 to a higher port on the same interface. Set Frondly’s port to match, for example `--activesync-port 19990`.
 
 ## Copy files
 
-- For Palm databases, use **Backups** to export a PRC or PDB after a HotSync. Use **Install queue** to send one to the Palm.
-- For Windows Mobile, select the handheld in **Devices**, open **Files** and choose **Open sync folder…** to enable and open the profile’s file folder. ActiveSync exchanges its contents with `My Documents\Frond Sync` on the device. Frond’s file exchange handles files up to 16 MB with portable ASCII names and keeps both versions when both sides change a file.
+- For Palm databases, select the handheld in **Devices**. Use **Backups** to export a PRC or PDB after a HotSync. Use **Apps** to send one to the Palm.
+- For Windows Mobile, select the handheld in **Devices**, then click **Open sync folder…** in **Files**. This enables file exchange with `My Documents\Frond Sync` on the handheld. Use portable ASCII names and files up to 16 MB. If both sides change a file, Frondly keeps both versions.
 
 ## Install applications
 
-In **Apps**, choose **Queue files…** for a Palm PRC/PDB, Windows Mobile CAB, or a supported installer archive. Connect the handheld and sync to send it. Finish CAB installs on the handheld when prompted.
+Select the handheld in **Devices** and open **Apps**. Click **Queue files…** to add a Palm PRC or PDB, Windows Mobile CAB or supported installer archive. Sync to send it. Finish CAB installs on the handheld when prompted.
 
-Choose **Run Windows installer…** for an installer that expects Palm Desktop or ActiveSync. Frondly uses Frond’s compatibility helpers to collect the files the installer hands over. On Unix, this also needs a working Wine installation with `wine` and `wineserver` on the PATH. The helpers need a Wine build that can run their Windows architecture.
+Click **Run Windows installer…** for installers that expect Palm Desktop or ActiveSync. Frond’s helpers collect the files the installer sends. On Unix, put `wine` and `wineserver` on `PATH` and use a Wine build that supports the helpers’ Windows architecture.
 
 ## Sync with other desktop software
 
-Open **Contacts**, **Calendar**, **Tasks** or **Memos** to view or edit the selected profile. **Sync sources** shows where the profile stores its data. Profiles use a local SQLite database and support import and export. Frond’s Palm conduit support can also run compatible third-party Palm conduits registered by an installer. Available conduits depend on the installer and Windows or Wine. Direct connections to external PIM services are open work.
+Open **Personal data** for **Contacts**, **Calendar**, **Tasks** and **Memos**. Profiles use SQLite and support import and export. Frondly can run compatible Palm conduits registered by an installer. Support depends on the installer and your Windows or Wine setup.
 
-Use `--sync-root FOLDER` to store profiles in a different folder. On Windows, use a path made up of ASCII characters if the default profile path fails to open.
+Use **Profile tools** for a profile without a saved handheld or with backups from a previous Palm.
+
+Use `--sync-root FOLDER` to change where profiles are stored. On Windows, try an ASCII path if the default folder fails to open.
+
+## Sync PIM on Linux
+
+Choose a profile in **Personal data**, then open **Desktop PIM** in **Sync sources**. Each record type can stay in Frondly or sync with one external collection. Start with a test address book or calendar.
+
+1. Pick **Contacts**, **Calendar**, **Tasks** or **Memos** and choose a source.
+2. Click **Load collections**, select a collection and click **Use source**.
+3. Click **Preview desktop sync…** to review changes and see both versions of any conflict. Click **Sync desktop changes** when ready.
+4. Sync your handheld. Run desktop sync again to send handheld edits back.
+
+Use **Include deletions** to sync deletions where the source supports them. Palm and unassigned profiles skip records that exceed Palm text, date, size or category limits. Windows Mobile-only profiles can keep those records.
+
+### Use Evolution or GNOME
+
+Choose **Evolution and GNOME** for local Evolution Data Server collections. Finish editing before syncing. In local calendars and some address books, a sync can overwrite an edit made after Frondly’s last check. Deleting a record on the handheld leaves the Evolution copy in place.
+
+### Use Thunderbird or Kontact
+
+Choose **CardDAV and CalDAV**. Enter the server URL and username from Thunderbird or Kontact. Frondly keeps your password for the session.
+
+Use HTTPS for remote servers. You can also use a local server such as Radicale. Tasks need a task collection. Memos need a collection that supports journal entries.
+
+### Use Google Contacts or Calendar
+
+Enable the People API or Calendar API in a Google Cloud project. Create a **Desktop app** OAuth client and download its JSON file. If the consent screen is in testing, add your account as a test user. [Google desktop OAuth setup](https://developers.google.com/identity/protocols/oauth2/native-app)
+
+Choose **Google** for **Contacts** or **Calendar** in **Sync sources**. Click **Load collections** and select the JSON file. Sign in with your browser. Frondly keeps the token in memory, so sign in again when it expires or you restart Frondly.
+
+Use Google to delete contacts, edit formatted addresses or change recurring event times. Frondly skips events with guests, attachments, detached recurrence exceptions or ambiguous local times.
+
+## Sync OneNote
+
+On Linux, sync existing plain-text notes from OneNote Mobile 2010 to a local section in OneNote 2010 in Wine. You'll need a Windows Mobile emulator with Office Mobile 2010 and a Frond build with private RAPI sockets.
+
+1. Start Frond with ActiveSync and `--rapi-listen unix:/path/to/private/frond-rapi.sock`. Open ActiveSync in Windows Mobile and let it connect.
+2. Open **OneNote** in **Sync sources**. Enter the socket path and select the Wine prefix for OneNote 2010.
+3. Open a local notebook in OneNote. In Frondly, click **Load sections**, choose a section and click **Sync notes**.
+
+Edit the note on either side and click **Sync notes** again. If both sides changed, Frondly keeps both versions. Open **View conflicts…** to see them.
+
+Plain notes can use printable ASCII, line breaks, visible Latin-1 characters such as é and ñ and the euro sign. Frondly skips other scripts, title changes, formatting, attachments, new desktop-only pages and deletions.
+
+Frondly remembers which page it created for each note, even if you change `--sync-root`. If the mapping is lost, Frondly skips notes that match an existing page’s title or sync marker.
+
+Finish editing before syncing. OneNote can reject a write with an older page timestamp. If Wine leaves out that timestamp, Frondly checks the page before writing. An edit after the check can still be overwritten.
 
 ### Open OneNote 2010 in Wine
 
-If OneNote 2010 says the Desktop Experience feature is missing, close OneNote and add the InkDisp type library registry value to the Wine prefix where Office is installed. This let OneNote finish first-run setup and create a local notebook in a 32-bit prefix on Wine 10.0. [Wine bug 47135, comment 11](https://bugs.winehq.org/show_bug.cgi?id=47135#c11)
+If OneNote 2010 says Desktop Experience is missing, close it and add the InkDisp registry value. This let OneNote finish setup and create a notebook in a 32-bit Wine 10.0 prefix. [Wine bug 47135, comment 11](https://bugs.winehq.org/show_bug.cgi?id=47135#c11)
 
-Replace `/path/to/office-prefix` with your existing Office prefix. Use `$HOME/.wine` if you installed Office in Wine’s default prefix.
+Replace `/path/to/office-prefix` with your Office prefix. Wine’s default is `$HOME/.wine`.
 
 ```sh
 WINEPREFIX="/path/to/office-prefix" wine reg add \
@@ -53,11 +126,21 @@ WINEPREFIX="/path/to/office-prefix" wine reg add \
   /ve /t REG_SZ /d '{7D868ACD-1A5D-4a47-A247-F39741353012}' /reg:32
 ```
 
-Open OneNote again using the same prefix. OneNote Mobile sync with Frondly is still being tested.
+If OneNote opens and crashes, set it to use Office’s RichEdit library. Wine 10.0 needed this too.
+
+```sh
+WINEPREFIX="/path/to/office-prefix" wine reg add \
+  'HKCU\Software\Wine\AppDefaults\ONENOTE.EXE\DllOverrides' \
+  /v riched20 /t REG_SZ /d native,builtin /f
+```
+
+Open OneNote again using the same prefix.
 
 ## Build from source
 
-Install CMake 3.20 or later, Git, a C++17 compiler and Qt 6.4 or later with Widgets and Network. Add Qt Serial Port for serial cradles. Use MinGW-w64 with Qt on Windows, and run the fetch script from a POSIX shell such as Git Bash. Building Windows installer helpers also needs GNU make and MinGW-w64. The 32-bit tools build the Palm conduit host and support older installers. Use checkout and build paths without spaces when building the installer helpers.
+Install CMake 3.20 or later, Git, a C++17 compiler and Qt 6.4 or later with Widgets, Network and XML. Add Qt Serial Port for serial cradles.
+
+On Windows, use MinGW-w64 with Qt. Run the fetch script in a POSIX shell such as Git Bash. Installer helpers need GNU make and MinGW-w64. The 32-bit tools build the Palm conduit host and support older installers. Use checkout and build paths without spaces for the helper build.
 
 ```sh
 tools/fetch-frond.sh
@@ -65,6 +148,12 @@ cmake -S . -B build
 cmake --build build
 ```
 
-Pass a local Frond checkout to `tools/fetch-frond.sh` to use its copy of the pinned revision. Frond is the upstream source for the sync engine and profile window. Update `frond-revision` to take an upstream revision, fetch it, and rebuild. CMake applies Frondly’s changes to build copies of the files that need them.
+Pass a local Frond checkout to `tools/fetch-frond.sh` to use its copy of the pinned revision. To update the sync engine and profile window, change `frond-revision`, fetch again and rebuild. CMake patches copies in the build folder.
+
+On Linux, desktop PIM needs `pkg-config` and the libical development package. Evolution sync also needs the development packages for libebook, libecal and libedataserver.
+
+On Linux, the OneNote helpers need Python 3, `i686-w64-mingw32-g++`, `clang-19`, `llvm-dlltool-19` and `lld-link-19`. Run `cmake --build build --target frondly-onenote-helpers` to build just the helpers. Set `-DFRONDLY_ONENOTE=OFF` to leave them out.
+
+The GPLv3 helper sources are in `tools/onenote`. The desktop helper uses the [OneNote Automation interface](https://learn.microsoft.com/en-us/office/client-developer/onenote/application-interface-onenote). The mobile helper uses Windows CE sync calls and the packet layout tested in Frond with OneNote Mobile 2010. It builds with the ARM assembly converter from Frond’s Windows CE autorun tool. Install Office and Office Mobile separately.
 
 Frondly uses Frond’s GPLv3 sync engine and desktop code. See [LICENSE](LICENSE) and [Frond](https://github.com/roge-rm/frond).

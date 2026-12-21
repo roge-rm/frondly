@@ -1,6 +1,7 @@
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QDir>
+#include <QIcon>
 #include <QMessageBox>
 #include <QStandardPaths>
 
@@ -10,11 +11,15 @@
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     app.setApplicationName("frondly");
+    app.setApplicationVersion(FRONDLY_VERSION);
     app.setOrganizationDomain("hunke.ws");
     app.setApplicationDisplayName("Frondly");
+    app.setDesktopFileName("com.rm.frondly");
+    app.setWindowIcon(QIcon(":/icons/frondly.png"));
 
     QCommandLineParser parser;
     parser.addHelpOption();
+    parser.addVersionOption();
     const QCommandLineOption syncRoot("sync-root", QObject::tr("Use this folder for sync profiles."), "folder",
         QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/sync");
     const QCommandLineOption controlPort("activesync-port", QObject::tr("Listen on this TCP port for ActiveSync."), "port", "990");

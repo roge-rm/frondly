@@ -289,7 +289,7 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
         device.mode = Mode(connection->currentData().toInt());
         device.serialPort = port->currentText().trimmed();
         device.profileId = profile->currentData().toLongLong();
-        if (device.name.isEmpty()) return fail(tr("Enter a name for this handheld."), name);
+        if (device.name.isEmpty()) return fail(tr("Enter a handheld name."), name);
         if (device.mode == Mode::palmSerial) {
 #ifndef FRONDLY_SERIAL
             return fail(tr("Choose a network connection. This build has no serial support."), connection);
@@ -306,7 +306,7 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
         if (device.profileId < 0) return fail(tr("Select a sync profile."), profile);
         if (device.profileId == 0) {
             const auto profileName = newProfile->text().trimmed();
-            if (profileName.isEmpty()) return fail(tr("Enter a name for the new sync profile."), newProfile);
+            if (profileName.isEmpty()) return fail(tr("Name the new profile."), newProfile);
             frondSync::ProfileInfo created;
             if (!library.CreateProfile(profileName.toStdString(), created, error))
                 return fail(QString::fromStdString(error), newProfile);
@@ -314,7 +314,7 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
         }
         const auto chosen = library.FindProfile(device.profileId);
         frondSync::SyncProfile store;
-        if (!chosen) return fail(tr("That sync profile has been removed. Reopen device setup to select another."), profile);
+        if (!chosen) return fail(tr("That profile was removed. Reopen device setup to choose another."), profile);
         if (!store.Open(library.ProfilePath(*chosen), error)) return fail(QString::fromStdString(error), profile);
         device.profilePcId = store.PcId();
         if (device.id.isEmpty()) device.id = QUuid::createUuid().toString(QUuid::WithoutBraces);

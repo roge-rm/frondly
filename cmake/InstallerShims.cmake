@@ -10,7 +10,7 @@ find_program(frond_shim_cxx_x64 NAMES x86_64-w64-mingw32-g++)
 find_program(frond_shim_windres_x64 NAMES x86_64-w64-mingw32-windres)
 
 set(shim_root "${CMAKE_CURRENT_BINARY_DIR}/installer-shims")
-set(shim_install_root "${CMAKE_INSTALL_BINDIR}/installer-shims")
+set(shim_install_root "${frondly_helper_install_dir}/installer-shims")
 if(APPLE)
     set(shim_root "${CMAKE_CURRENT_BINARY_DIR}/frondly.app/Contents/MacOS/installer-shims")
     set(shim_install_root "frondly.app/Contents/MacOS/installer-shims")

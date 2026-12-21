@@ -1,0 +1,23 @@
+#!/usr/bin/make -f
+
+export QT_QPA_PLATFORM = offscreen
+export CTEST_OUTPUT_ON_FAILURE = 1
+
+%:
+	dh $@ --buildsystem=cmake
+
+override_dh_auto_configure:
+	dh_auto_configure -- \
+		-DCMAKE_INSTALL_LIBEXECDIR=libexec \
+		-DFRONDLY_TEST_CONNECTION=ON \
+		-DFRONDLY_TEST_ONENOTE=ON \
+		-DFRONDLY_TEST_PIM=ON
+
+execute_after_dh_auto_install:
+	desktop-file-validate debian/frondly/usr/share/applications/com.rm.frondly.desktop
+	appstreamcli validate --no-net debian/frondly/usr/share/metainfo/com.rm.frondly.metainfo.xml
+	test -f debian/frondly/usr/share/icons/hicolor/256x256/apps/com.rm.frondly.png
+	test -f debian/frondly/usr/libexec/frondly/installer-shims/RunInstaller.exe
+	test -f debian/frondly/usr/libexec/frondly/installer-shims/x86/PalmConduitHost.exe
+	test -f debian/frondly/usr/libexec/frondly/onenote-helpers/desktop.exe
+	test -f debian/frondly/usr/libexec/frondly/onenote-helpers/mobile.exe

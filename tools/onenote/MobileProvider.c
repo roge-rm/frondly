@@ -1,0 +1,256 @@
+typedef unsigned int Dword;
+typedef int Bool;
+typedef int Result;
+typedef void* Handle;
+typedef const __WCHAR_TYPE__* Path;
+typedef unsigned char Byte;
+
+extern Handle (*__imp_LoadLibraryW)(Path);
+extern void* (*__imp_GetProcAddressW)(Handle, Path);
+extern Handle (*__imp_CreateFileW)(Path, Dword, Dword, void*, Dword, Dword, Handle);
+extern Bool (*__imp_ReadFile)(Handle, void*, Dword, Dword*, void*);
+extern Bool (*__imp_WriteFile)(Handle, const void*, Dword, Dword*, void*);
+extern Bool (*__imp_CloseHandle)(Handle);
+extern Dword (*__imp_GetLastError)(void);
+extern Bool (*__imp_MoveFileW)(Path, Path);
+extern Path (*__imp_GetCommandLineW)(void);
+
+enum { handshake = 0, enumerate = 1, download = 2, upload = 3 };
+enum { max_packet = 16384, last_packet = 0x00140001 };
+enum { changed_before_write = 0x80040001, unsupported_packet = 0x80040002 };
+
+typedef struct {
+    __WCHAR_TYPE__ object_type[100];
+    Bool set;
+    Dword code;
+    void* data;
+    Dword size;
+} SyncRequest;
+
+typedef struct {
+    Dword flags;
+    __WCHAR_TYPE__ object_type[100];
+    Dword *ids;
+    Dword unchanged, changed;
+    void *volume;
+    Dword volume_size;
+    void *user;
+} FindInfo;
+
+typedef struct {
+    Dword size;
+    Bool reading;
+    Dword flags;
+    Result result;
+    __WCHAR_TYPE__ object_type[100];
+    void *notify;
+    Dword oid, new_oid;
+    void *volume;
+    Dword volume_size;
+} Setup;
+
+typedef struct Handler Handler;
+typedef struct {
+    void *query_interface, *add_ref;
+    Dword (*release)(Handler*);
+    Result (*setup)(Handler*, Setup*);
+    Result (*reset)(Handler*, Setup*);
+    Result (*get_packet)(Handler*, Byte**, Dword*, Dword);
+    Result (*set_packet)(Handler*, Byte*, Dword);
+} VTable;
+struct Handler { VTable *methods; };
+
+typedef Result (*SyncData)(SyncRequest*);
+typedef Result (*FindObjects)(FindInfo*);
+typedef Bool (*InitObjType)(Path, Handler**, Dword);
+typedef Bool (*ReportStatus)(Path, Dword, Dword);
+
+static SyncRequest request = {.object_type = L"OneNote Note"};
+static FindInfo find = {.object_type = L"OneNote Note"};
+static Setup setup = {.size = sizeof(Setup), .object_type = L"OneNote Note"};
+_Static_assert(__builtin_offsetof(SyncRequest, set) == 200, "SDREQUEST");
+_Static_assert(__builtin_offsetof(FindInfo, ids) == 204, "FINDOBJINFO");
+_Static_assert(sizeof(Setup) == 236, "REPLSETUP on CE");
+
+static struct {
+    Dword action, oid, partner, request[4];
+} command;
+
+static struct {
+    Dword magic, stage, error, reply[5], count, unchanged, changed, ids[32];
+    Result set, size, get, start, find, setup, packet, reset, cleanup;
+    Dword new_oid;
+} report = {.magic = 0x4f4e4652};
+
+static Byte buffer[max_packet];
+static __WCHAR_TYPE__ input_path[] = L"\\Temp\\frondly-note-00000000000000000000000000000000.in";
+static __WCHAR_TYPE__ temp_path[] = L"\\Temp\\frondly-note-00000000000000000000000000000000.tmp";
+static __WCHAR_TYPE__ result_path[] = L"\\Temp\\frondly-note-00000000000000000000000000000000.out";
+
+static Bool read_token(void) {
+    Path command = __imp_GetCommandLineW();
+    Path end = command;
+    while (*end) ++end;
+    while (end > command && end[-1] == ' ') --end;
+    if (end - command < 32 || (end - command > 32 && end[-33] != ' ')) return 0;
+    Path token = end - 32;
+    for (unsigned i = 0; i < 32; ++i) {
+        __WCHAR_TYPE__ c = token[i];
+        if ((c < '0' || c > '9') && (c < 'a' || c > 'f')) return 0;
+        const unsigned start = sizeof(L"\\Temp\\frondly-note-") / sizeof(c) - 1;
+        input_path[start + i] = temp_path[start + i] = result_path[start + i] = c;
+    }
+    return 1;
+}
+
+static Bool read_data(Handle file, void *dest, Dword size) {
+    Dword count = 0;
+    return __imp_ReadFile(file, dest, size, &count, 0) && count == size;
+}
+
+static Bool write_data(Handle file, const void *data, Dword size) {
+    Dword count = 0;
+    return __imp_WriteFile(file, data, size, &count, 0) && count == size;
+}
+
+static void stage(Dword mark) {
+    report.stage = mark;
+}
+
+// Verify the exact mobile packet on the device immediately before sending a write.
+static Bool matches_current(Handler *handler, Handle input) {
+    Dword expected_length = 0;
+    if (!read_data(input, &expected_length, sizeof expected_length) ||
+        !expected_length || expected_length > max_packet ||
+        !read_data(input, buffer, expected_length)) return 0;
+    setup.reading = 1;
+    if (handler->methods->setup(handler, &setup) < 0) return 0;
+    Byte *bytes = 0;
+    Dword length = 0;
+    Result status = handler->methods->get_packet(handler, &bytes, &length, max_packet);
+    Bool matches = status == last_packet && length == expected_length && bytes;
+    if (matches) {
+        for (Dword i = 0; i < length; ++i) {
+            if (bytes[i] != buffer[i]) { matches = 0; break; }
+        }
+    }
+    return handler->methods->reset(handler, &setup) >= 0 && matches;
+}
+
+static void exchange(Handle input, Handle output) {
+    stage(1);
+    if (!read_data(input, &command, sizeof command)) return;
+    stage(11);
+    Handle dll = __imp_LoadLibraryW(L"\\Windows\\OneNoteSyncDevice.dll");
+    if (!dll) {
+        report.start = __imp_GetLastError();
+        dll = __imp_LoadLibraryW(L"OneNoteSyncDevice.dll");
+        if (!dll) return;
+    }
+    stage(2);
+    SyncData sync = (SyncData)__imp_GetProcAddressW(dll, (Path)6);
+    if (!sync) return;
+    stage(3);
+    request.set = 1;
+    request.code = 1;
+    request.data = command.request;
+    request.size = sizeof command.request;
+    report.set = sync(&request);
+    request.set = 0;
+    request.code = 2;
+    request.data = 0;
+    request.size = 0;
+    report.size = sync(&request);
+    if (report.set || report.size || request.size != sizeof report.reply) return;
+    request.data = report.reply;
+    report.get = sync(&request);
+    if (report.get) return;
+    stage(4);
+    if (command.action == handshake) return;
+
+    InitObjType init = (InitObjType)__imp_GetProcAddressW(dll, (Path)3);
+    ReportStatus status = (ReportStatus)__imp_GetProcAddressW(dll, (Path)5);
+    if (!init || !status) return;
+    Handler *handler = 0;
+    report.start = init(request.object_type, &handler, command.partner);
+    if (!report.start || !handler) return;
+    stage(5);
+    status(request.object_type, 1, 0);
+    if (command.action == enumerate) {
+        FindObjects find_objects = (FindObjects)__imp_GetProcAddressW(dll, (Path)1);
+        if (find_objects) {
+            report.find = find_objects(&find);
+            report.unchanged = find.unchanged;
+            report.changed = find.changed;
+            Dword count = find.unchanged + find.changed;
+            if (count > 32) count = 32;
+            if (find.ids) {
+                for (Dword i = 0; i < count; ++i)
+                    report.ids[i] = find.ids[i];
+                find.flags = 2;
+                report.cleanup = find_objects(&find);
+            } else if (count) {
+                report.find = -1;
+            }
+            stage(6);
+        }
+    } else if (command.action == download || command.action == upload) {
+        setup.oid = command.oid;
+        if (command.action == upload && !matches_current(handler, input)) {
+            report.setup = changed_before_write;
+            goto done;
+        }
+        setup.oid = command.oid;
+        setup.new_oid = 0;
+        setup.reading = command.action == download;
+        stage(7);
+        report.setup = handler->methods->setup(handler, &setup);
+        if (report.setup >= 0) {
+            stage(8);
+            do {
+                Dword length = 0;
+                if (setup.reading) {
+                    Byte *bytes = 0;
+                    report.packet = handler->methods->get_packet(handler, &bytes, &length, max_packet);
+                    if (report.packet == 0 || report.packet == (Result)0x8007000e ||
+                        report.packet == (Result)0x8007007a || length > max_packet) {
+                        report.packet = unsupported_packet;
+                        break;
+                    }
+                    if (report.packet < 0 || length > max_packet || (length && !bytes)) break;
+                    if (!write_data(output, &length, sizeof length) || !write_data(output, bytes, length)) break;
+                    ++report.count;
+                } else {
+                    if (!read_data(input, &length, sizeof length)) break;
+                    if (!length || length > max_packet || !read_data(input, buffer, length)) break;
+                    report.packet = handler->methods->set_packet(handler, buffer, length);
+                    if (report.packet < 0) break;
+                    ++report.count;
+                }
+            } while (0);
+            stage(9);
+            report.reset = handler->methods->reset(handler, &setup);
+            report.new_oid = setup.new_oid;
+            stage(10);
+        }
+    }
+done:
+    status(request.object_type, 2, 0);
+    handler->methods->release(handler);
+    init(0, &handler, command.partner);
+}
+
+int autorun(void) {
+    if (!read_token()) return 4;
+    Handle invalid = (Handle)-1;
+    Handle input = __imp_CreateFileW(input_path, 0x80000000, 1, 0, 3, 0x80, 0);
+    if (input == invalid) return 1;
+    Handle output = __imp_CreateFileW(temp_path, 0x40000000, 0, 0, 1, 0x80, 0);
+    if (output == invalid) { __imp_CloseHandle(input); return 2; }
+    exchange(input, output);
+    report.error = __imp_GetLastError();
+    write_data(output, &report, sizeof report);
+    __imp_CloseHandle(output);
+    __imp_CloseHandle(input);
+    return __imp_MoveFileW(temp_path, result_path) ? 0 : 3;
+}

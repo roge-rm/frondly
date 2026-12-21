@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Frondly VERSION 0.1.0 LANGUAGES C CXX)
+project(Frondly VERSION 0.5.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,7 +16,7 @@ endif()
 
 find_package(Git REQUIRED)
 find_package(Threads REQUIRED)
-find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets Network OPTIONAL_COMPONENTS SerialPort)
+find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets Network Xml OPTIONAL_COMPONENTS SerialPort)
 
 # Apply the desktop changes to build copies so the fetched Frond tree stays usable as-is.
 set(adapted "${CMAKE_CURRENT_BINARY_DIR}/frond-adapted")
@@ -64,12 +64,21 @@ add_library(frond-sync STATIC
 target_include_directories(frond-sync PUBLIC "${frond_common}" PRIVATE "${frond_sync}" src)
 target_link_libraries(frond-sync PRIVATE Threads::Threads)
 
+add_library(frondly-pim STATIC src/pim/PimDesktopSync.cpp)
+target_include_directories(frondly-pim PUBLIC src)
+target_link_libraries(frondly-pim PUBLIC frond-sync Qt6::Core)
+include(cmake/PimProviders.cmake)
+
 qt_add_executable(frondly WIN32 MACOSX_BUNDLE
     src/main.cpp
     src/AppWindow.cpp
     src/DeviceSetup.cpp
     src/DeviceConnection.cpp
     src/DeviceConnection.h
+    src/pim/PimSourcesPage.cpp
+    src/onenote/OneNoteCodec.cpp
+    src/onenote/OneNotePage.cpp
+    src/onenote/OneNoteSync.cpp
     "${adapted}/InstallerRunner.cpp"
     "${adapted}/SyncWindow.cpp"
     "${adapted}/SyncWindow.h"
@@ -79,12 +88,19 @@ set_target_properties(frondly PROPERTIES
     AUTOMOC ON
     MACOSX_BUNDLE_GUI_IDENTIFIER "com.rm.frondly"
     MACOSX_BUNDLE_BUNDLE_NAME "Frondly"
+    MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
     MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<0:unused>"
 )
 target_compile_definitions(frondly PRIVATE FRONDLY_STANDALONE)
+set_property(SOURCE src/main.cpp APPEND PROPERTY COMPILE_DEFINITIONS FRONDLY_VERSION="${PROJECT_VERSION}")
+qt_add_resources(frondly frondly_icons
+    PREFIX "/icons"
+    BASE "${CMAKE_CURRENT_SOURCE_DIR}/assets"
+    FILES assets/frondly.png
+)
 target_include_directories(frondly PRIVATE "${adapted}" "${frond_desktop}")
-target_link_libraries(frondly PRIVATE frond-sync Qt6::Widgets Qt6::Network)
+target_link_libraries(frondly PRIVATE frondly-pim Qt6::Widgets Qt6::Network Qt6::Xml)
 if(TARGET Qt6::SerialPort)
     target_compile_definitions(frondly PRIVATE FRONDLY_SERIAL)
     target_link_libraries(frondly PRIVATE Qt6::SerialPort)
@@ -100,7 +116,19 @@ endif()
 
 include(GNUInstallDirs)
 install(TARGETS frondly BUNDLE DESTINATION . RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+set(frondly_helper_install_dir "${CMAKE_INSTALL_BINDIR}")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(frondly_helper_install_dir "${CMAKE_INSTALL_LIBEXECDIR}/frondly")
+    file(RELATIVE_PATH frondly_helpers_from_bin
+        "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBEXECDIR}/frondly")
+    target_compile_definitions(frondly PRIVATE FRONDLY_HELPER_DIR="${frondly_helpers_from_bin}")
+    install(FILES assets/com.rm.frondly.desktop DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
+    install(FILES assets/com.rm.frondly.metainfo.xml DESTINATION "${CMAKE_INSTALL_DATADIR}/metainfo")
+    install(FILES assets/frondly-256.png DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/256x256/apps"
+            RENAME com.rm.frondly.png)
+endif()
 include(cmake/InstallerShims.cmake)
+include(cmake/OneNoteHelpers.cmake)
 
 set(licence_dir "${CMAKE_INSTALL_DOCDIR}")
 if(APPLE)
@@ -129,4 +157,34 @@ if(FRONDLY_TEST_CONNECTION)
         target_link_options(test-connection PRIVATE -Wl,--wrap=rename)
     endif()
     add_test(NAME device-connection COMMAND test-connection)
+endif()
+
+option(FRONDLY_TEST_ONENOTE "Build the focused OneNote sync regression test" OFF)
+if(FRONDLY_TEST_ONENOTE)
+    enable_testing()
+    add_executable(test-onenote tests/OneNoteSyncTest.cpp src/onenote/OneNoteCodec.cpp)
+    target_include_directories(test-onenote PRIVATE src)
+    target_link_libraries(test-onenote PRIVATE Qt6::Core)
+    add_test(NAME onenote-sync COMMAND test-onenote)
+endif()
+
+option(FRONDLY_TEST_PIM "Build the focused desktop PIM sync regression test" OFF)
+if(FRONDLY_TEST_PIM)
+    enable_testing()
+    add_executable(test-desktop-pim tests/PimDesktopSyncTest.cpp)
+    target_link_libraries(test-desktop-pim PRIVATE frondly-pim)
+    if(MINGW)
+        target_link_options(test-desktop-pim PRIVATE -Wl,--wrap=rename)
+    endif()
+    add_test(NAME desktop-pim COMMAND test-desktop-pim)
+    if(FRONDLY_PIM_EVOLUTION AND TARGET PkgConfig::FRONDLY_ICAL AND TARGET PkgConfig::FRONDLY_EDS)
+        add_executable(test-evolution-pim tests/EvolutionPimTest.cpp)
+        target_link_libraries(test-evolution-pim PRIVATE frondly-pim PkgConfig::FRONDLY_EDS)
+        add_test(NAME evolution-pim COMMAND test-evolution-pim)
+    endif()
+    if(FRONDLY_PIM_GOOGLE AND TARGET PkgConfig::FRONDLY_ICAL)
+        add_executable(test-google-pim tests/GooglePimTest.cpp)
+        target_link_libraries(test-google-pim PRIVATE frondly-pim Qt6::Network)
+        add_test(NAME google-pim COMMAND test-google-pim)
+    endif()
 endif()

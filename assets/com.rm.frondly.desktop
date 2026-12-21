@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Frondly
+Comment=Sync Palm and Windows Mobile handhelds
+Exec=frondly
+Icon=com.rm.frondly
+Terminal=false
+Categories=Utility;Qt;
+Keywords=Palm;HotSync;ActiveSync;Windows Mobile;
+StartupNotify=true
+StartupWMClass=frondly
