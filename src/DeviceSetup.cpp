@@ -1,0 +1,337 @@
+#include "DeviceSetup.h"
+
+#include <QComboBox>
+#include <QCoreApplication>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QDir>
+#include <QFile>
+#include <QFormLayout>
+#include <QHBoxLayout>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLabel>
+#include <QLineEdit>
+#include <QLockFile>
+
+#include <algorithm>
+#include <QPushButton>
+#include <QSaveFile>
+#include <QSet>
+#include <QUuid>
+#include <QVBoxLayout>
+#ifdef FRONDLY_SERIAL
+#include <QSerialPortInfo>
+#endif
+
+#include "sync/SyncStore.h"
+
+namespace {
+
+using Mode = DeviceConnection::Mode;
+
+QString deviceFile(const QString& syncRoot) {
+    return QDir(syncRoot).filePath("devices.json");
+}
+
+QString modeKey(Mode mode) {
+    switch (mode) {
+        case Mode::palmSerial: return "palm-serial";
+        case Mode::activeSync: return "active-sync";
+        case Mode::palmNetwork: return "palm-network";
+    }
+    return {};
+}
+
+std::optional<Mode> readMode(const QString& key) {
+    for (const auto mode : {Mode::palmNetwork, Mode::palmSerial, Mode::activeSync}) {
+        if (key == modeKey(mode)) return mode;
+    }
+    return std::nullopt;
+}
+
+bool validAddress(const QHostAddress& address) {
+    return address.protocol() == QAbstractSocket::IPv4Protocol && address != QHostAddress::AnyIPv4 &&
+           !address.isMulticast() && address != QHostAddress::Broadcast;
+}
+
+std::optional<QList<SavedDevice>> readDevices(const QString& syncRoot) {
+    QFile file(deviceFile(syncRoot));
+    if (!file.exists()) return QList<SavedDevice>{};
+    if (!file.open(QIODevice::ReadOnly)) return std::nullopt;
+    const auto data = QJsonDocument::fromJson(file.readAll()).object();
+    if (data.value("version").toInt() != 1 || !data.value("devices").isArray()) return std::nullopt;
+
+    QList<SavedDevice> devices;
+    QSet<QString> ids;
+    for (const auto& value : data.value("devices").toArray()) {
+        const auto row = value.toObject();
+        const auto mode = readMode(row.value("mode").toString());
+        SavedDevice device;
+        device.id = row.value("id").toString();
+        device.name = row.value("name").toString();
+        device.profileId = row.value("profileId").toInteger();
+        device.profilePcId = uint32_t(row.value("profilePcId").toInteger());
+        if (!mode || device.id.isEmpty() || device.name.isEmpty() || device.profileId <= 0 || ids.contains(device.id))
+            return std::nullopt;
+        device.mode = *mode;
+        device.serialPort = row.value("serialPort").toString();
+        device.host = row.value("host").toString();
+        device.peer = row.value("peer").toString();
+        device.lastSync = QDateTime::fromString(row.value("lastSync").toString(), Qt::ISODate);
+        ids.insert(device.id);
+        devices.append(device);
+    }
+    return devices;
+}
+
+}  // namespace
+
+QString deviceConnectionName(DeviceConnection::Mode mode) {
+    switch (mode) {
+        case Mode::palmSerial: return QObject::tr("Serial cradle");
+        case Mode::activeSync: return QObject::tr("ActiveSync over IP");
+        case Mode::palmNetwork: return QObject::tr("Network HotSync");
+    }
+    return {};
+}
+
+QList<SavedDevice> loadDevices(const QString& syncRoot) {
+    return readDevices(syncRoot).value_or(QList<SavedDevice>{});
+}
+
+std::optional<QList<SavedDevice>> changeDevices(const QString& syncRoot, const SavedDevice& device, DeviceChange change) {
+    if (!QDir().mkpath(syncRoot)) return std::nullopt;
+    QLockFile lock(deviceFile(syncRoot) + ".lock");
+    if (!lock.tryLock(100)) return std::nullopt;
+    auto devices = readDevices(syncRoot);
+    if (!devices) return std::nullopt;
+    auto row = std::find_if(devices->begin(), devices->end(), [&](const auto& saved) { return saved.id == device.id; });
+    if (change == DeviceChange::add) {
+        if (row != devices->end()) return std::nullopt;
+        devices->append(device);
+    } else {
+        if (row == devices->end()) return std::nullopt;
+        switch (change) {
+        case DeviceChange::edit: {
+            auto edited = device;
+            if (row->profilePcId == device.profilePcId && row->mode == device.mode &&
+                row->serialPort == device.serialPort && row->host == device.host && row->peer == device.peer)
+                edited.lastSync = row->lastSync;
+            else edited.lastSync = {};
+            *row = std::move(edited);
+            break;
+        }
+        case DeviceChange::remove: devices->erase(row); break;
+        case DeviceChange::rememberSync:
+            if (row->profileId != device.profileId || row->profilePcId != device.profilePcId || row->mode != device.mode ||
+                row->serialPort != device.serialPort || row->host != device.host || row->peer != device.peer)
+                return std::nullopt;
+            if (!row->lastSync.isValid() || row->lastSync < device.lastSync) row->lastSync = device.lastSync;
+            break;
+        case DeviceChange::add: break;
+        }
+    }
+    QJsonArray rows;
+    for (const auto& device : *devices) {
+        rows.append(QJsonObject{
+            {"id", device.id}, {"name", device.name}, {"mode", modeKey(device.mode)},
+            {"profileId", device.profileId}, {"profilePcId", qint64(device.profilePcId)}, {"serialPort", device.serialPort},
+            {"host", device.host}, {"peer", device.peer}, {"lastSync", device.lastSync.toUTC().toString(Qt::ISODate)}
+        });
+    }
+    QSaveFile file(deviceFile(syncRoot));
+    const auto bytes = QJsonDocument(QJsonObject{{"version", 1}, {"devices", rows}}).toJson();
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) return std::nullopt;
+    return devices;
+}
+
+std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncRoot, const SavedDevice* existing) {
+    const auto tr = [](const char* text) { return QCoreApplication::translate("DeviceSetup", text); };
+    QDialog dialog(parent);
+    dialog.setWindowTitle(existing ? tr("Edit device") : tr("Add device"));
+    dialog.setMinimumWidth(470);
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* form = new QFormLayout;
+    layout->addLayout(form);
+
+    auto* family = new QComboBox(&dialog);
+    family->setObjectName("deviceFamily");
+    family->addItem(tr("Palm"));
+    family->addItem(tr("Windows Mobile"));
+    form->addRow(tr("&Handheld"), family);
+
+    auto* name = new QLineEdit(&dialog);
+    name->setObjectName("deviceName");
+    form->addRow(tr("&Device name"), name);
+
+    auto* connection = new QComboBox(&dialog);
+    connection->setObjectName("deviceConnection");
+    form->addRow(tr("&Connection"), connection);
+
+    auto* portRow = new QWidget(&dialog);
+    auto* portLayout = new QHBoxLayout(portRow);
+    portLayout->setContentsMargins(0, 0, 0, 0);
+    auto* port = new QComboBox(portRow);
+    port->setEditable(true);
+    port->setObjectName("deviceSerialPort");
+    auto* refreshPorts = new QPushButton(tr("Refresh ports"), portRow);
+    portLayout->addWidget(port, 1);
+    portLayout->addWidget(refreshPorts);
+    form->addRow(tr("Serial &port"), portRow);
+    if (auto* label = qobject_cast<QLabel*>(form->labelForField(portRow))) label->setBuddy(port);
+
+    const auto refresh = [=] {
+        const auto current = port->currentText();
+        port->clear();
+#ifdef FRONDLY_SERIAL
+        for (const auto& info : QSerialPortInfo::availablePorts()) port->addItem(info.portName());
+#endif
+        if (!current.isEmpty()) port->setCurrentText(current);
+    };
+    QObject::connect(refreshPorts, &QPushButton::clicked, &dialog, refresh);
+    refresh();
+
+    auto* host = new QLineEdit(&dialog);
+    host->setObjectName("deviceHost");
+    form->addRow(tr("Computer &IPv4 address"), host);
+    auto* peer = new QLineEdit(&dialog);
+    peer->setObjectName("devicePeer");
+    form->addRow(tr("Handheld IPv4 &address"), peer);
+
+    auto* profile = new QComboBox(&dialog);
+    profile->setObjectName("deviceProfile");
+    form->addRow(tr("Sync pro&file"), profile);
+    auto* newProfile = new QLineEdit(&dialog);
+    newProfile->setObjectName("newDeviceProfile");
+    form->addRow(tr("New profile &name"), newProfile);
+
+    auto* errorLabel = new QLabel(&dialog);
+    errorLabel->setWordWrap(true);
+    errorLabel->setTextFormat(Qt::PlainText);
+    errorLabel->setObjectName("deviceSetupError");
+    errorLabel->hide();
+    layout->addWidget(errorLabel);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
+    layout->addWidget(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    const auto fail = [=](const QString& error, QWidget* input = nullptr) {
+        errorLabel->setText(error);
+        errorLabel->show();
+        if (input) input->setFocus();
+    };
+
+    frondSync::SyncLibrary library;
+    std::string error;
+    if (!library.Open(syncRoot.toStdString(), error)) {
+        fail(QString::fromStdString(error));
+        buttons->button(QDialogButtonBox::Save)->setEnabled(false);
+    } else {
+        for (const auto& item : library.Profiles())
+            profile->addItem(QString::fromStdString(item.name), qlonglong(item.id));
+    }
+    profile->addItem(tr("New profile…"), qlonglong(0));
+    if (existing) {
+        name->setText(existing->name);
+        host->setText(existing->host);
+        peer->setText(existing->peer);
+        if (!existing->serialPort.isEmpty()) port->setCurrentText(existing->serialPort);
+        family->setCurrentIndex(existing->mode == Mode::activeSync ? 1 : 0);
+        const int index = profile->findData(qlonglong(existing->profileId));
+        if (index >= 0 && !deviceProfileName(library, *existing).isEmpty()) profile->setCurrentIndex(index);
+        else {
+            profile->insertItem(0, tr("Select a profile"), qlonglong(-1));
+            profile->setCurrentIndex(0);
+        }
+    }
+
+    const auto updateProfile = [=] { form->setRowVisible(newProfile, profile->currentData().toLongLong() == 0); };
+    const auto updateConnection = [=] {
+        const bool serial = Mode(connection->currentData().toInt()) == Mode::palmSerial;
+        form->setRowVisible(portRow, serial);
+        form->setRowVisible(host, !serial);
+        form->setRowVisible(peer, !serial);
+    };
+    const auto fillConnections = [=] {
+        connection->clear();
+        if (family->currentIndex() == 1) {
+            connection->addItem(deviceConnectionName(Mode::activeSync), int(Mode::activeSync));
+        } else {
+#ifdef FRONDLY_SERIAL
+            connection->addItem(deviceConnectionName(Mode::palmSerial), int(Mode::palmSerial));
+#endif
+            connection->addItem(deviceConnectionName(Mode::palmNetwork), int(Mode::palmNetwork));
+        }
+        updateConnection();
+    };
+    fillConnections();
+    if (existing) {
+        const int index = connection->findData(int(existing->mode));
+        if (index >= 0) connection->setCurrentIndex(index);
+#ifndef FRONDLY_SERIAL
+        else if (existing->mode == Mode::palmSerial) {
+            connection->addItem(deviceConnectionName(Mode::palmSerial), int(Mode::palmSerial));
+            connection->setCurrentIndex(connection->count() - 1);
+        }
+#endif
+    }
+    updateConnection();
+    updateProfile();
+    QObject::connect(family, &QComboBox::currentIndexChanged, &dialog, fillConnections);
+    QObject::connect(connection, &QComboBox::currentIndexChanged, &dialog, updateConnection);
+    QObject::connect(profile, &QComboBox::currentIndexChanged, &dialog, updateProfile);
+
+    std::optional<SavedDevice> result;
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        SavedDevice device = existing ? *existing : SavedDevice{};
+        device.name = name->text().trimmed();
+        device.mode = Mode(connection->currentData().toInt());
+        device.serialPort = port->currentText().trimmed();
+        device.profileId = profile->currentData().toLongLong();
+        if (device.name.isEmpty()) return fail(tr("Enter a name for this handheld."), name);
+        if (device.mode == Mode::palmSerial) {
+#ifndef FRONDLY_SERIAL
+            return fail(tr("Choose a network connection. This build has no serial support."), connection);
+#else
+            if (device.serialPort.isEmpty()) return fail(tr("Select a serial port."), port);
+#endif
+        } else {
+            const QHostAddress computer(host->text().trimmed()), handheld(peer->text().trimmed());
+            if (!validAddress(computer)) return fail(tr("Enter the computer’s IPv4 address."), host);
+            if (!validAddress(handheld)) return fail(tr("Enter the handheld’s IPv4 address."), peer);
+            device.host = computer.toString();
+            device.peer = handheld.toString();
+        }
+        if (device.profileId < 0) return fail(tr("Select a sync profile."), profile);
+        if (device.profileId == 0) {
+            const auto profileName = newProfile->text().trimmed();
+            if (profileName.isEmpty()) return fail(tr("Enter a name for the new sync profile."), newProfile);
+            frondSync::ProfileInfo created;
+            if (!library.CreateProfile(profileName.toStdString(), created, error))
+                return fail(QString::fromStdString(error), newProfile);
+            device.profileId = created.id;
+        }
+        const auto chosen = library.FindProfile(device.profileId);
+        frondSync::SyncProfile store;
+        if (!chosen) return fail(tr("That sync profile has been removed. Reopen device setup to select another."), profile);
+        if (!store.Open(library.ProfilePath(*chosen), error)) return fail(QString::fromStdString(error), profile);
+        device.profilePcId = store.PcId();
+        if (device.id.isEmpty()) device.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        result = device;
+        dialog.accept();
+    });
+    name->setFocus();
+    dialog.exec();
+    return result;
+}
+
+QString deviceProfileName(frondSync::SyncLibrary& library, const SavedDevice& device) {
+    if (!device.profilePcId) return {};
+    const auto entry = library.FindProfile(device.profileId);
+    if (!entry) return {};
+    frondSync::SyncProfile profile;
+    std::string error;
+    if (!profile.Open(library.ProfilePath(*entry), error) || profile.PcId() != device.profilePcId) return {};
+    return QString::fromStdString(entry->name);
+}

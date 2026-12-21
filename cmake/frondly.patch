@@ -1,0 +1,439 @@
+--- a/SyncWindow.h
++++ b/SyncWindow.h
+@@ -4,7 +4,9 @@
+ #include <QHash>
+ #include <QString>
+ 
++#ifndef FRONDLY_STANDALONE
+ #include "FirmwareInput.h"
++#endif
+ #include "sync/SyncStore.h"
+ #include "sync/InstallerFiles.h"
+ 
+@@ -15,6 +17,7 @@
+ class QTabWidget;
+ 
+ namespace frondDesktopSync {
++#ifndef FRONDLY_STANDALONE
+ enum class Protocol { none, hotSync, activeSync, psion };
+ // HotSync on a Palm OS device over USB, serial or infrared, ActiveSync on supported iPAQs, the
+ // Psion's Contacts and Agenda over its PLP link (psion-sync) on a Revo.
+@@ -29,8 +32,9 @@
+ bool available(Protocol protocol);
+ QString readMachineId(const QString& session);
+ QString machineId(const QString& session, QString& error);  // the caller owns the session lock
++bool editMachine(QWidget* parent, const QString& machineId, Protocol protocol, bool networkHotSync, bool hasContacts, bool machineTransport = false);
++#endif
+ bool openLibrary(frondSync::SyncLibrary& library, QString& error);
+-bool editMachine(QWidget* parent, const QString& machineId, Protocol protocol, bool networkHotSync, bool hasContacts, bool machineTransport = false);
+ }
+ 
+ class SyncWindow : public QDialog {
+@@ -39,9 +43,17 @@
+  public:
+     explicit SyncWindow(QWidget* parent = nullptr);
+     void refresh();
++    QString selectedProfile() const;
++    int64_t selectedProfileId() const;
++    void selectProfile(int64_t id);
++    void showSection(int section, int recordType = 0);
+     // The device the window is for: palm, winmo or psion. Empty shows the whole profile.
+     void setDeviceKind(const std::string& kind);
+     QHash<QString, QString> machineNames;
++
++ signals:
++    void profileChanged();
++    void sectionRequested(int section);
+ 
+  private:
+     void changeProfile();
+--- a/SyncWindow.cpp
++++ b/SyncWindow.cpp
+@@ -26,6 +26,7 @@
+ #include <QScrollArea>
+ #include <QSignalBlocker>
+ #include <QTableWidget>
++#include <QTabBar>
+ #include <QTabWidget>
+ #include <QUrl>
+ #include <QUuid>
+@@ -35,7 +36,11 @@
+ #include "InstallerRunner.h"
+ #include "sync/InstallerFiles.h"
+ #include "sync/PalmConduitStorage.h"
++#ifdef FRONDLY_STANDALONE
++#include "sync/SyncManager.h"
++#else
+ #include "SessionStore.h"
++#endif
+ 
+ using namespace frondSync;
+ 
+@@ -52,9 +57,11 @@
+ const std::array<const char*, 4> kindNames{
+     QT_TRANSLATE_NOOP("SyncWindow", "Contacts"), QT_TRANSLATE_NOOP("SyncWindow", "Calendar"),
+     QT_TRANSLATE_NOOP("SyncWindow", "Tasks"), QT_TRANSLATE_NOOP("SyncWindow", "Memos")};
++#ifndef FRONDLY_STANDALONE
+ const std::array<const char*, 4> actionNames{
+     QT_TRANSLATE_NOOP("SyncWindow", "Synchronise"), QT_TRANSLATE_NOOP("SyncWindow", "Profile overwrites device"),
+     QT_TRANSLATE_NOOP("SyncWindow", "Device overwrites profile"), QT_TRANSLATE_NOOP("SyncWindow", "Skip")};
++#endif
+ 
+ QString kindName(PimKind kind) { return QCoreApplication::translate("SyncWindow", kindNames[size_t(kind)]); }
+ 
+@@ -304,6 +311,7 @@
+ 
+ namespace frondDesktopSync {
+ 
++#ifndef FRONDLY_STANDALONE
+ Protocol protocol(frondFirmware::Device device) {
+     if (device == frondFirmware::Device::automatic) return Protocol::none;
+     if (int(device) == deviceTypeRx1950 || int(device) == deviceTypeIpaq210 ||
+@@ -364,13 +372,21 @@
+     return id;
+ }
+ 
++#endif
++
+ bool openLibrary(SyncLibrary& library, QString& error) {
+     std::string problem;
+-    if (library.Open(DefaultSyncRoot(), problem)) return true;
++#ifdef FRONDLY_STANDALONE
++    const auto root = SyncManager::Get().Root();
++#else
++    const auto root = DefaultSyncRoot();
++#endif
++    if (library.Open(root, problem)) return true;
+     error = text(problem);
+     return false;
+ }
+ 
++#ifndef FRONDLY_STANDALONE
+ bool editMachine(QWidget* parent, const QString& id, Protocol protocol, bool networkHotSync, bool hasContacts, bool machineTransport) {
+     if (id.isEmpty()) return false;
+     SyncLibrary library;
+@@ -562,15 +578,27 @@
+     });
+     return dialog.exec() == QDialog::Accepted;
+ }
++#endif
+ }  // namespace frondDesktopSync
+ 
+ SyncWindow::SyncWindow(QWidget* parent) : QDialog(parent) {
++#ifndef FRONDLY_STANDALONE
+     setAttribute(Qt::WA_DeleteOnClose);
++#endif
+     setWindowTitle(tr("Sync Manager"));
+     setObjectName("syncManager");
+     auto* layout = new QVBoxLayout(this);
++#ifdef FRONDLY_STANDALONE
++    layout->setContentsMargins(0, 0, 0, 0);
++    layout->setSpacing(12);
++    auto* profileBar = new QWidget(this);
++    profileBar->setObjectName("syncProfileBar");
++    layout->addWidget(profileBar);
++    auto* profileRow = new QHBoxLayout(profileBar);
++#else
+     auto* profileRow = new QHBoxLayout;
+     layout->addLayout(profileRow);
++#endif
+     auto* label = new QLabel(tr("&Profile"), this);
+     profileRow->addWidget(label);
+     profiles = new QComboBox(this);
+@@ -661,9 +689,14 @@
+     log->setObjectName("syncLog");
+     tabs->addTab(log, tr("Log"));
+ 
++#ifdef FRONDLY_STANDALONE
++    tabs->tabBar()->hide();
++    recordKind->hide();
++#else
+     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
+     layout->addWidget(buttons);
+     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::close);
++#endif
+     connect(profiles, &QComboBox::currentIndexChanged, this, &SyncWindow::changeProfile);
+     connect(recordKind, &QComboBox::currentIndexChanged, this, &SyncWindow::showRecords);
+     connect(showPrivate, &QCheckBox::toggled, this, &SyncWindow::showRecords);
+@@ -695,6 +728,25 @@
+ 
+ PimKind SyncWindow::kind() const { return PimKind(recordKind->currentIndex()); }
+ 
++QString SyncWindow::selectedProfile() const {
++    return profiles->currentText();
++}
++
++int64_t SyncWindow::selectedProfileId() const {
++    return profileId;
++}
++
++void SyncWindow::selectProfile(int64_t id) {
++    const int index = profiles->findData(QVariant::fromValue<qlonglong>(id));
++    if (index >= 0) profiles->setCurrentIndex(index);
++}
++
++void SyncWindow::showSection(int section, int recordType) {
++    if (section == 0 && recordType >= 0 && recordType < recordKind->count())
++        recordKind->setCurrentIndex(recordType);
++    tabs->setCurrentIndex(section);
++}
++
+ void SyncWindow::refresh() {
+     QString problem;
+     if (library.Root().empty() && !frondDesktopSync::openLibrary(library, problem)) {
+@@ -744,6 +796,7 @@
+     showRecoveryCopies();
+     showQueue();
+     showLog();
++    emit profileChanged();
+ }
+ 
+ void SyncWindow::nameProfile(bool editing) {
+@@ -974,7 +1027,11 @@
+     const auto count = profile.QueueRestore(source, keys[target->currentIndex()], error);
+     if (count <= 0) return showError(this, error.empty() ? tr("No backups to restore.") : text(error));
+     showQueue();
++#ifdef FRONDLY_STANDALONE
++    emit sectionRequested(2);
++#else
+     tabs->setCurrentIndex(2);
++#endif
+ }
+ 
+ void SyncWindow::showQueue() {
+--- a/InstallerRunner.cpp
++++ b/InstallerRunner.cpp
+@@ -60,7 +60,7 @@
+ QString runtime(const QString& folder) {
+ #ifdef Q_OS_WIN
+     return folder + "/RunInstaller.exe";
+-#elif defined(Q_OS_LINUX)
++#elif defined(Q_OS_UNIX)
+     Q_UNUSED(folder);
+     return QStandardPaths::findExecutable("wine");
+ #else
+@@ -116,7 +116,7 @@
+     waitForWorker(progress, std::forward<Work>(work));
+ }
+ 
+-#ifdef Q_OS_LINUX
++#ifdef Q_OS_UNIX
+ bool waitForExit(QProcess& process, int timeout) {
+     if (process.state() == QProcess::NotRunning) return true;
+     QEventLoop loop;
+@@ -753,7 +753,7 @@
+     return program.isEmpty() ? QStandardPaths::findExecutable("7zz") : program;
+ }
+ 
+-#ifdef Q_OS_LINUX
++#ifdef Q_OS_UNIX
+ bool legacyWinZipInstaller(const QString& installer) {
+     if (QFileInfo(installer).suffix().compare("exe", Qt::CaseInsensitive) != 0) return false;
+     QFile file(installer);
+@@ -957,7 +957,7 @@
+ 
+ bool available() {
+     const QDir helpers(shims());
+-#ifdef Q_OS_LINUX
++#ifdef Q_OS_UNIX
+     if (wineServer().isEmpty()) return false;
+ #endif
+     return !runtime(helpers.path()).isEmpty() && helpers.exists("RunInstaller.exe") && helpers.exists("InstAide.dll") &&
+@@ -967,7 +967,7 @@
+ QString unavailableReason() {
+     if (available()) return {};
+     const QDir helpers(shims());
+-#ifdef Q_OS_LINUX
++#ifdef Q_OS_UNIX
+     if (runtime(helpers.path()).isEmpty()) return QObject::tr("Run Windows installer needs Wine, which isn't installed.");
+     if (wineServer().isEmpty()) return QObject::tr("Run Windows installer needs wineserver, which isn't installed (it comes with Wine).");
+ #else
+@@ -975,7 +975,7 @@
+ #endif
+     for (const auto* name : {"RunInstaller.exe", "InstAide.dll", "Instapp.exe", "CEAppMgr.exe"})
+         if (!helpers.exists(QString::fromLatin1(name)))
+-            return QObject::tr("Run Windows installer needs the helper programs in %1. Build them with make installer-shims (needs the MinGW-w64 compilers), or use a Frond package that has them.").arg(QDir::toNativeSeparators(helpers.path()));
++            return QObject::tr("Run Windows installer needs the helper programs in %1. Build Frondly with the MinGW-w64 tools or install a package that includes them.").arg(QDir::toNativeSeparators(helpers.path()));
+     return QObject::tr("Run Windows installer isn't available.");
+ }
+ 
+@@ -1008,7 +1008,7 @@
+     }
+ 
+     auto launchPath = installer;
+-#ifdef Q_OS_LINUX
++#ifdef Q_OS_UNIX
+     if (legacyWinZipInstaller(installer)) {
+         finishOnWorker(parent, [&] {
+             const auto setup = stageLegacyWinZipSetup(installer, stage.path());
+@@ -1082,7 +1082,7 @@
+     if (manageConduits && conduitUserId) env.insert("FROND_INSTALL_USER_ID", QString::number(conduitUserId));
+     else env.remove("FROND_INSTALL_USER_ID");
+     QStringList args{windowsPath(launchPath)};
+-#ifdef Q_OS_LINUX
++#ifdef Q_OS_UNIX
+     // Palm conduits need their installed DLLs and desktop files on later syncs.
+     const auto prefix = manageConduits ? conduitFolder.filePath("wine") : stage.filePath("wine");
+     if (QFileInfo(prefix).isSymLink()) {
+@@ -1167,7 +1167,7 @@
+     process.setProcessEnvironment(env);
+     process.setStandardOutputFile(QProcess::nullDevice());
+     process.setStandardErrorFile(QProcess::nullDevice());
+-#ifdef Q_OS_LINUX
++#ifdef Q_OS_UNIX
+     process.setChildProcessModifier([] {
+         if (setpgid(0, 0) != 0) _exit(1);
+     });
+@@ -1185,13 +1185,13 @@
+     else if (process.exitStatus() == QProcess::CrashExit) report(QObject::tr("The installer launcher crashed."));
+ #ifdef Q_OS_WIN
+     else if (process.exitCode())
+-        report(QObject::tr("The installer exited with code %1. Some installers only finish when Frond runs as administrator.")
++        report(QObject::tr("The installer exited with code %1. Some installers only finish when Frondly runs as administrator.")
+                    .arg(process.exitCode()));
+ #else
+     else if (process.exitCode()) report(QObject::tr("The installer exited with code %1.").arg(process.exitCode()));
+ #endif
+ 
+-#ifdef Q_OS_LINUX
++#ifdef Q_OS_UNIX
+     if (cancelled && process.state() != QProcess::NotRunning) {
+         QFile stop(stage.filePath("stop"));
+         if (stop.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
+@@ -1213,7 +1213,7 @@
+ #endif
+     finishOnWorker(parent, [&] {
+         bool stopped = launcherStopped;
+-#ifdef Q_OS_LINUX
++#ifdef Q_OS_UNIX
+         const QFileInfo winePrefix(prefix);
+         if (winePrefix.isSymLink()) {
+             stopped = false;
+@@ -1277,7 +1277,7 @@
+         }
+         if (started && stopped && result.files.empty() && !result.conduitsChanged && !result.palmDesktopSaved &&
+             result.error.isEmpty()) report(QObject::tr("The installer supplied no files for this device."));
+-#ifdef Q_OS_LINUX
++#ifdef Q_OS_UNIX
+         if (stopped && freshConduitPrefix && !QFileInfo(conduitFolder.filePath("registered")).isDir() &&
+             !QDir(prefix).removeRecursively())
+             report(QObject::tr("Couldn't remove the installer's Wine folder."));
+--- a/Link.cpp
++++ b/Link.cpp
+@@ -1,4 +1,5 @@
+ #include "Link.h"
++#include "PalmNetwork.h"
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -9,6 +10,8 @@
+ namespace {
+ 
+ using Clock = std::chrono::steady_clock;
++
++std::atomic<uint32_t> networkHostAddress{0};
+ 
+ int MsLeft(Clock::time_point deadline) {
+     const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+@@ -274,7 +277,7 @@
+ 
+ // The desktop's two handshake messages after the handheld's first (type 0x90), taken from a
+ // standard desktop's exchange with a Palm OS 5 handheld. Bytes 30-33 of the first are the
+-// desktop's IPv4 address; Frond gives the virtual router's.
++// desktop's IPv4 address. The template holds Frond's virtual router address.
+ const uint8_t netSyncReply1[50] = {0x12, 0x01, 0, 0, 0, 0, 0, 0, 0, 0x20, 0, 0, 0, 0x24, 0xff, 0xff, 0xff, 0xff, 0x3c, 0x00, 0x3c, 0x00,
+                                    0, 0, 0, 0, 0, 0, 0, 0, 0x0a, 0x00, 0x02, 0x02, 0x04, 0x27, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+ const uint8_t netSyncReply2[46] = {0x13, 0x01, 0, 0, 0, 0, 0, 0, 0, 0x20, 0, 0, 0, 0x20, 0xff, 0xff, 0xff, 0xff,
+@@ -298,6 +301,10 @@
+ 
+ }  // namespace
+ 
++void SetPalmNetworkHostAddress(uint32_t address) {
++    networkHostAddress = address;
++}
++
+ uint16_t SlpCrc(const uint8_t* data, size_t size, uint16_t crc) {
+     for (size_t i = 0; i < size; ++i) {
+         crc ^= uint16_t(data[i]) << 8;
+@@ -344,14 +351,12 @@
+             const uint8_t* cmp = f.body.data() + 4;
+             if (cmp[0] != 1) continue;  // not a wakeup
+             auto padp = std::make_unique<PadpLink>(stream, in, uint8_t(0xff));
+-            // Acknowledge the wakeup, then answer it on its own ID. A serial line moves to the
+-            // handheld's top rate, as a desktop does; USB and the modem keep theirs.
++            // Acknowledge the wakeup, then answer on its own ID. The serial cradle stays at 9600 baud.
+             Bytes ack{padpAck, f.body[1], f.body[2], f.body[3]};
+             const auto packet = SlpPacket(f.src, f.dest, slpTypePadp, f.xid, ack);
+             stream.Write(packet.data(), packet.size());
+-            const uint32_t baud = Get32(cmp + 6);
+-            const bool change = transport == Transport::serial && baud > 9600;
+-            Bytes init{2, uint8_t(change ? 0x80 : 0), 1, 1, 0, 0, uint8_t(baud >> 24), uint8_t(baud >> 16), uint8_t(baud >> 8), uint8_t(baud)};
++            const uint32_t baud = transport == Transport::serial ? 9600 : Get32(cmp + 6);
++            Bytes init{2, 0, 1, 1, 0, 0, uint8_t(baud >> 24), uint8_t(baud >> 16), uint8_t(baud >> 8), uint8_t(baud)};
+             if (!padp->SendAs(init, f.xid)) {
+                 error = "The handheld didn't take the HotSync answer: " + padp->error;
+                 return nullptr;
+@@ -382,7 +387,14 @@
+             if (kind != 0x90) continue;
+             auto net = std::make_unique<NetSyncLink>(stream, in, transport);
+             Bytes message;
+-            if (!net->SendAs(Bytes(netSyncReply1, netSyncReply1 + sizeof(netSyncReply1)), 0xff) || !net->ReceiveHandshake(message) ||
++            Bytes firstReply(netSyncReply1, netSyncReply1 + sizeof(netSyncReply1));
++            if (const auto address = networkHostAddress.load(); transport == Transport::network && address) {
++                firstReply[30] = uint8_t(address >> 24);
++                firstReply[31] = uint8_t(address >> 16);
++                firstReply[32] = uint8_t(address >> 8);
++                firstReply[33] = uint8_t(address);
++            }
++            if (!net->SendAs(firstReply, 0xff) || !net->ReceiveHandshake(message) ||
+                 message.empty() || message[0] != 0x92 ||
+                 !net->SendAs(Bytes(netSyncReply2, netSyncReply2 + sizeof(netSyncReply2)), 0xff) || !net->ReceiveHandshake(message) ||
+                 message.empty() || message[0] != 0x93) {
+--- a/ActiveSync.cpp
++++ b/ActiveSync.cpp
+@@ -284,7 +284,7 @@
+         status = {};
+         status.syncs = count;
+         status.state = SyncStatus::State::syncing;
+-        status.transport = transport == Transport::dma ? "dma" : transport == Transport::serial ? "serial" : "usb";
++        status.transport = "network";
+         status.stage = "connecting";
+     });
+     running = true;
+@@ -376,8 +376,7 @@
+ 
+         // A device that has never chosen gets a partnership on its first sync, as desktop
+         // ActiveSync's setup does; without one the guest's ActiveSync shows no sync at all.
+-        // With a frontend there it asks first, holding the connection open like the desktop's
+-        // setup wizard; a guest connection stores "declined" so it isn't asked again.
++        // Wait for the desktop's choice on each connection that needs a partnership.
+         auto pairing = profile.ActiveSyncPairing(key);
+         bool partnershipMissing = false, paired = false, guest = false;
+         std::string pairingNote;
+@@ -391,13 +390,16 @@
+                 pairing = profile.ActiveSyncPairing(key);
+             }
+         }
+-        if (pairing == "requested" && options.askPartnership && profile.DeviceValue(key, "activesync-pair").empty()) {
++        if (!paired && options.askPartnership) {
+             const auto answer = manager.AskPartnership([this] { return pipes[0]->Ended() || pipes[1]->Ended(); });
+             if (!answer) throw std::runtime_error("ActiveSync ended before the partnership question was answered.");
+             if (!*answer) {
+                 if (!profile.RequestActiveSyncPairing(key, false, error)) throw std::runtime_error(error);
+                 pairing = profile.ActiveSyncPairing(key);
+                 guest = true;
++            } else if (pairing != "requested") {
++                if (!profile.RequestActiveSyncPairing(key, true, error)) throw std::runtime_error(error);
++                pairing = "requested";
+             }
+         }
+         if (pairing == "requested") {
+@@ -447,7 +449,7 @@
+         auto queue = profile.PendingInstalls(key);
+         queue.erase(std::remove_if(queue.begin(), queue.end(), [](const auto& item) { return item.target != "cab"; }), queue.end());
+         int sent = 0;
+-        // wceload presents its result on the emulated screen. Don't start several
++        // wceload presents its result on the handheld. Don't start several
+         // overlapping installs. The next queued CAB can be sent by the next sync.
+         if (!queue.empty()) {
+             const auto& item = queue.front();

@@ -1,0 +1,36 @@
+# Builds and fetched upstream source
+/build/
+/upstream/
+/cmake-build-*/
+/out/
+
+# Local handoffs and agent settings
+HANDOFF.md
+handoff.md
+AGENTS.md
+CLAUDE.md
+.agents/
+.claude/
+.codex/
+.aws/
+
+# Work in progress and lab evidence
+drafts/
+wip/
+work-in-progress/
+scratch/
+evidence/
+/debug/
+/lab/
+/notes/
+/tools/onenote-provider-probe.cpp
+/wine-prefix*/
+*.log
+*.iso
+*.ISO
+*.cab
+*.CAB
+*.msi
+*.msp
+.env
+.env.local

@@ -1,0 +1,210 @@
+#include "DeviceConnection.h"
+#include "PalmNetwork.h"
+
+#include <algorithm>
+#include <array>
+
+#include <QNetworkDatagram>
+#include <QTcpSocket>
+#ifdef FRONDLY_SERIAL
+#include <QSerialPort>
+#endif
+
+using namespace frondSync;
+
+namespace {
+constexpr quint16 palmWakeupPort = 14237;
+constexpr quint16 palmPort = 14238;
+constexpr quint16 activeSyncWakeupPort = 5679;
+constexpr quint16 airSyncPort = 26675;
+constexpr int airSyncChannels = 6;
+}
+
+DeviceConnection::DeviceConnection(quint16 activeSyncPort, QObject* parent)
+    : QObject(parent), activeSyncPort(activeSyncPort) {
+    listener.setMaxPendingConnections(4);
+    airListener.setMaxPendingConnections(airSyncChannels);
+    timer.setInterval(10);
+    connect(&timer, &QTimer::timeout, this, &DeviceConnection::poll);
+}
+
+DeviceConnection::~DeviceConnection() {
+    stop();
+}
+
+QString DeviceConnection::start(Mode next, const QString& profile, const QString& serialPort,
+                                const QHostAddress& host, const QHostAddress& peer) {
+    if (timer.isActive()) return tr("A connection is already open.");
+    if (profile.isEmpty()) return tr("Select a sync profile.");
+    mode = next;
+    device = peer;
+    auto& manager = SyncManager::Get();
+    auto options = manager.Options();
+    options.profile = profile.toStdString();
+    options.askPartnership = mode == Mode::activeSync;
+    manager.Configure(options);
+
+    if (mode == Mode::palmSerial) {
+#ifdef FRONDLY_SERIAL
+        auto serial = std::make_unique<QSerialPort>(serialPort);
+        serial->setReadBufferSize(SyncPipe::queueBytes);
+        if (!serial->setBaudRate(QSerialPort::Baud9600) || !serial->open(QIODevice::ReadWrite))
+            return tr("Could not open %1: %2").arg(serialPort, serial->errorString());
+        palm.Start(Transport::serial);
+        channels.push_back({serial.release(), palm.Pipe(), {}});
+#else
+        Q_UNUSED(serialPort);
+        return tr("Serial support requires Qt Serial Port.");
+#endif
+    } else {
+        if (host.protocol() != QAbstractSocket::IPv4Protocol || host == QHostAddress::AnyIPv4 ||
+            peer.protocol() != QAbstractSocket::IPv4Protocol || peer == QHostAddress::AnyIPv4 ||
+            peer.isMulticast() || peer == QHostAddress::Broadcast)
+            return tr("Enter the computer and handheld IPv4 addresses.");
+
+        const quint16 port = mode == Mode::palmNetwork ? palmPort : activeSyncPort;
+        if (!listener.listen(host, port))
+            return tr("Could not listen on port %1: %2").arg(port).arg(listener.errorString());
+        QString error;
+        if (mode == Mode::palmNetwork) {
+            if (!wakeup.bind(host, palmWakeupPort, QAbstractSocket::DontShareAddress))
+                error = tr("Could not listen for Palm HotSync wakeups: %1").arg(wakeup.errorString());
+            else SetPalmNetworkHostAddress(host.toIPv4Address());
+        } else {
+            if (!airListener.listen(host, airSyncPort))
+                error = tr("Could not listen for Pocket Outlook: %1").arg(airListener.errorString());
+            else if (!wakeup.bind(host, 0) ||
+                     wakeup.writeDatagram(QByteArray(1, '\x7f'), peer, activeSyncWakeupPort) != 1)
+                error = tr("Could not request an ActiveSync connection: %1").arg(wakeup.errorString());
+        }
+        if (!error.isEmpty()) {
+            listener.close();
+            airListener.close();
+            wakeup.close();
+            return error;
+        }
+        if (mode == Mode::activeSync) {
+            active = std::make_unique<ActiveSyncSession>();
+            active->Start();
+        }
+    }
+    timer.start();
+    emit statusChanged(tr("Waiting for the handheld…"));
+    return {};
+}
+
+void DeviceConnection::stop() {
+    const bool running = timer.isActive();
+    timer.stop();
+    for (auto* server : {&listener, &airListener}) {
+        server->close();
+        while (server->hasPendingConnections()) delete server->nextPendingConnection();
+    }
+    wakeup.close();
+    for (const auto& channel : channels) {
+        channel.pipe->Close();
+        delete channel.io;
+    }
+    channels.clear();
+    palm.Stop();
+    active.reset();
+    activeChannels = 0;
+    asked = false;
+    if (running) emit stopped();
+}
+
+void DeviceConnection::accept(QTcpServer& server, bool airSync) {
+    while (auto* pending = server.nextPendingConnection()) {
+        std::unique_ptr<QTcpSocket> socket(pending);
+        if (socket->peerAddress() != device) continue;
+        socket->setReadBufferSize(SyncPipe::queueBytes);
+        if (airSync) {
+            const auto open = std::count_if(channels.begin(), channels.end(),
+                                            [](const Channel& channel) { return bool(channel.keepAlive); });
+            if (open >= airSyncChannels) continue;
+            auto pipe = active->AcceptAirSync();
+            if (pipe) channels.push_back({socket.release(), pipe.get(), std::move(pipe)});
+        } else if (active) {
+            if (activeChannels < 2)
+                channels.push_back({socket.release(), &active->Pipe(activeChannels++), {}});
+        } else if (!palm.Running()) {
+            palm.Start(Transport::network);
+            channels.push_back({socket.release(), palm.Pipe(), {}});
+        }
+    }
+}
+
+bool DeviceConnection::pump(Channel& channel) {
+    auto& io = *channel.io;
+    auto& pipe = *channel.pipe;
+    std::array<uint8_t, 4096> bytes;
+    const auto room = pipe.RoomFromDevice();
+    if (room && io.bytesAvailable()) {
+        const auto count = io.read(reinterpret_cast<char*>(bytes.data()), std::min(room, bytes.size()));
+        if (count < 0) return false;
+        if (count) pipe.DeviceToHost(bytes.data(), size_t(count));
+    }
+    if (auto* socket = qobject_cast<QTcpSocket*>(&io); socket && socket->state() == QAbstractSocket::UnconnectedState) {
+        if (io.bytesAvailable()) return true;
+        pipe.FinishInput();
+        pipe.HostToDevice(bytes.data(), bytes.size());
+        return !pipe.Closed();
+    }
+    if (!io.isOpen()) return false;
+#ifdef FRONDLY_SERIAL
+    if (auto* serial = qobject_cast<QSerialPort*>(&io); serial && serial->error() == QSerialPort::ResourceError)
+        return false;
+#endif
+    if (io.bytesToWrite() < qint64(SyncPipe::queueBytes)) {
+        const auto count = pipe.HostToDevice(bytes.data(), bytes.size());
+        if (count && io.write(reinterpret_cast<const char*>(bytes.data()), count) != qint64(count))
+            return false;
+    }
+    return !pipe.Closed() || pipe.PendingToDevice() || io.bytesToWrite();
+}
+
+void DeviceConnection::poll() {
+    while (wakeup.hasPendingDatagrams()) {
+        const auto datagram = wakeup.receiveDatagram(1024);
+        auto payload = datagram.data();
+        if (mode == Mode::palmNetwork && datagram.senderAddress() == device && payload.size() >= 4 &&
+            (payload.startsWith(QByteArray::fromHex("fade")) || payload.startsWith(QByteArray::fromHex("defa"))) &&
+            payload.at(2) == 1) {
+            payload[2] = 2;
+            wakeup.writeDatagram(datagram.makeReply(payload));
+        }
+    }
+    accept(listener, false);
+    if (active) accept(airListener, true);
+
+    bool lost = false;
+    for (auto it = channels.begin(); it != channels.end();) {
+        if (pump(*it)) {
+            ++it;
+            continue;
+        }
+        lost |= !it->keepAlive && !it->pipe->Closed() && !(palm.Running() && palm.Finished());
+        it->pipe->Close();
+        delete it->io;
+        it = channels.erase(it);
+    }
+
+    auto* manager = &SyncManager::Get();
+    const auto status = manager->Status();
+    if (lost) {
+        stop();
+        emit statusChanged(tr("The handheld disconnected."));
+        return;
+    }
+    if (status.stage == "partnership-question" && !asked) {
+        asked = true;
+        emit partnershipRequested();
+    }
+    if (active || palm.Running())
+        emit statusChanged(QString::fromStdString(status.Describe()));
+    const bool drained = std::all_of(channels.begin(), channels.end(), [](const Channel& channel) {
+        return !channel.pipe->PendingToDevice() && !channel.io->bytesToWrite();
+    });
+    if (drained && ((active && !active->Running()) || (palm.Running() && palm.Finished())))
+        stop();
+}
