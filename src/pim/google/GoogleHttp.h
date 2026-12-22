@@ -21,6 +21,7 @@ struct HttpReply {
     int status{};
     QByteArray body;
     bool interrupted{};
+    bool unsent{};  // Google never saw the request.
 };
 
 using Exchange = std::function<HttpReply(const HttpRequest&)>;

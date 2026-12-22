@@ -67,6 +67,40 @@ RemoteRecord create(Provider& provider, const Collection& collection, const char
     return stored;
 }
 
+void testWriteErrors() {
+    const struct {
+        GQuark domain;
+        int code;
+        Status status;
+    } errors[]{
+        {E_CLIENT_ERROR, E_CLIENT_ERROR_PERMISSION_DENIED, Status::rejected},
+        {E_CLIENT_ERROR, E_CLIENT_ERROR_INVALID_ARG, Status::rejected},
+        {E_BOOK_CLIENT_ERROR, E_BOOK_CLIENT_ERROR_NO_SPACE, Status::rejected},
+        {E_CAL_CLIENT_ERROR, E_CAL_CLIENT_ERROR_INVALID_OBJECT, Status::rejected},
+        {E_CLIENT_ERROR, E_CLIENT_ERROR_OUT_OF_SYNC, Status::conflict},
+        {E_BOOK_CLIENT_ERROR, E_BOOK_CLIENT_ERROR_CONTACT_ID_ALREADY_EXISTS, Status::conflict},
+        {E_BOOK_CLIENT_ERROR, E_BOOK_CLIENT_ERROR_CONTACT_NOT_FOUND, Status::conflict},
+        {E_CAL_CLIENT_ERROR, E_CAL_CLIENT_ERROR_OBJECT_ID_ALREADY_EXISTS, Status::conflict},
+        {E_CAL_CLIENT_ERROR, E_CAL_CLIENT_ERROR_OBJECT_NOT_FOUND, Status::conflict},
+        {E_CLIENT_ERROR, E_CLIENT_ERROR_AUTHENTICATION_REQUIRED, Status::unauthorized},
+        {E_CLIENT_ERROR, E_CLIENT_ERROR_BUSY, Status::unavailable},
+        {E_CLIENT_ERROR, E_CLIENT_ERROR_REPOSITORY_OFFLINE, Status::unavailable},
+        {E_CLIENT_ERROR, E_CLIENT_ERROR_NOT_OPENED, Status::unavailable},
+        // The call may have finished.
+        {E_CLIENT_ERROR, E_CLIENT_ERROR_DBUS_ERROR, Status::retryLater},
+        {G_DBUS_ERROR, G_DBUS_ERROR_NO_REPLY, Status::retryLater},
+        {G_IO_ERROR, G_IO_ERROR_TIMED_OUT, Status::retryLater},
+        {G_IO_ERROR, G_IO_ERROR_CLOSED, Status::retryLater},
+        {E_CLIENT_ERROR, E_CLIENT_ERROR_OTHER_ERROR, Status::unconfirmed},
+    };
+    for (const auto& error : errors) {
+        const auto sorted = evolutionWriteError(g_error_new_literal(error.domain, error.code, "Test error"));
+        if (sorted.status != error.status) qCritical("%s %d", g_quark_to_string(error.domain), error.code);
+        check(sorted.status == error.status && sorted.message == "Test error", "Evolution write error sorted wrong");
+    }
+    check(evolutionWriteError(nullptr).status == Status::unconfirmed, "a write that failed without an error was sorted wrong");
+}
+
 void testGuardedContact(Provider& provider) {
     GError* error = nullptr;
     auto* registry = e_source_registry_new_sync(nullptr, &error);
@@ -224,6 +258,7 @@ void testCalendar(Provider& provider, const Collection& collection) {
 }
 
 void run() {
+    testWriteErrors();
     auto provider = makeEvolutionProvider();
     QString account;
     QList<Collection> sources;

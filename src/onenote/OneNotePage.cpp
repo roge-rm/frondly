@@ -6,7 +6,6 @@
 #include <QDir>
 #include <QFileDialog>
 #include <QFormLayout>
-#include <QFrame>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
@@ -17,16 +16,13 @@
 
 #include <memory>
 
+#include "Theme.h"
+
 OneNotePage::OneNotePage(QWidget* parent) : QWidget(parent) {
     setObjectName("oneNotePage");
-    auto* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(0, 0, 0, 0);
-    auto* card = new QFrame;
-    card->setObjectName("card");
-    auto* content = new QVBoxLayout(card);
-    content->setContentsMargins(26, 23, 26, 23);
+    auto* content = new QVBoxLayout(this);
+    content->setContentsMargins(0, 12, 0, 0);
     content->setSpacing(14);
-    layout->addWidget(card);
     auto* scope = new QLabel(tr("Plain-text notes from a Frond Windows Mobile emulator."));
     scope->setWordWrap(true);
     content->addWidget(scope);
@@ -57,7 +53,7 @@ OneNotePage::OneNotePage(QWidget* parent) : QWidget(parent) {
     content->addLayout(form);
 
     sync = new QPushButton(tr("Sync notes"));
-    sync->setObjectName("primary");
+    theme::setMainAction(sync);
     sync->setAccessibleName(tr("Sync OneNote notes"));
     auto* buttons = new QHBoxLayout;
     buttons->addWidget(sync);
@@ -156,6 +152,7 @@ void OneNotePage::refreshSections() {
         if (previous >= 0) section->setCurrentIndex(previous);
         status->setText(!state->error.isEmpty() ? state->error :
             choices.isEmpty() ? tr("Open a local notebook in OneNote, then load its sections.") : QString{});
+        theme::reveal(status);
         setBusy(false);
     });
     status->setText(tr("Opening OneNote…"));
@@ -181,6 +178,7 @@ void OneNotePage::syncNotes() {
         if (result->usedDesktopPreflight)
             lines.append(tr("Wine returned no page timestamp."));
         status->setText(lines.join(u'\n'));
+        theme::reveal(status);
         versions = result->versions;
         conflicts->setVisible(!versions.isEmpty());
         setBusy(false);

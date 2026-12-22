@@ -66,10 +66,14 @@ HttpReply exchange(const HttpRequest& request)
     read();
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const bool interrupted = QThread::currentThread()->isInterruptionRequested();
+    const auto error = reply->error();
+    const bool unsent = error == QNetworkReply::ConnectionRefusedError || error == QNetworkReply::HostNotFoundError ||
+        error == QNetworkReply::SslHandshakeFailedError || error == QNetworkReply::ProxyConnectionRefusedError ||
+        error == QNetworkReply::ProxyNotFoundError;
     if (invalid || interrupted || reply->error() == QNetworkReply::OperationCanceledError ||
         (status >= 200 && status < 300 && reply->error() != QNetworkReply::NoError))
         return {0, {}, interrupted};
-    return {status, body, interrupted};
+    return {status, body, interrupted, unsent};
 }
 
 }  // namespace frondly::pim::google

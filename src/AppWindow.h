@@ -20,6 +20,9 @@ class AppWindow : public QWidget {
     AppWindow(quint16 activeSyncPort, const QString& syncRoot);
     ~AppWindow() override;
 
+ protected:
+    bool eventFilter(QObject* object, QEvent* event) override;
+
  private:
     enum Page { devicesPage, personalPage, sourcesPage };
     enum DeviceTab { overviewTab, filesTab, appsTab, backupsTab, logTab };
@@ -36,6 +39,9 @@ class AppWindow : public QWidget {
     void startConnection();
     void updateStatus(const QString& text);
     void rememberSync();
+    void rememberHandheld(const Handheld& handheld);
+    void askHandheld(const Handheld& expected, const Handheld& connected);
+    void showHandheldQuestion();
     void updateSources();
     const SavedDevice* selectedDevice() const;
 
@@ -54,5 +60,5 @@ class AppWindow : public QWidget {
     QLabel *title, *deviceName, *deviceDetails, *deviceStatus, *lastSync, *filesInfo;
     QPushButton *add, *edit, *remove, *connectDevice, *disconnect, *openFolder;
     QToolButton* profileTools;
-    QMessageBox* partnership;
+    QMessageBox *partnership, *handheldQuestion;
 };

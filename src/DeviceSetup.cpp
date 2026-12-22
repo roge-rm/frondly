@@ -80,6 +80,7 @@ std::optional<QList<SavedDevice>> readDevices(const QString& syncRoot) {
         device.host = row.value("host").toString();
         device.peer = row.value("peer").toString();
         device.lastSync = QDateTime::fromString(row.value("lastSync").toString(), Qt::ISODate);
+        device.handheld = {row.value("handheld").toString(), row.value("handheldName").toString()};
         ids.insert(device.id);
         devices.append(device);
     }
@@ -120,6 +121,8 @@ std::optional<QList<SavedDevice>> changeDevices(const QString& syncRoot, const S
                 row->serialPort == device.serialPort && row->host == device.host && row->peer == device.peer)
                 edited.lastSync = row->lastSync;
             else edited.lastSync = {};
+            const bool sameProfile = row->profileId == device.profileId && row->profilePcId == device.profilePcId;
+            edited.handheld = sameProfile ? row->handheld : Handheld{};
             *row = std::move(edited);
             break;
         }
@@ -129,17 +132,23 @@ std::optional<QList<SavedDevice>> changeDevices(const QString& syncRoot, const S
                 row->serialPort != device.serialPort || row->host != device.host || row->peer != device.peer)
                 return std::nullopt;
             if (!row->lastSync.isValid() || row->lastSync < device.lastSync) row->lastSync = device.lastSync;
+            if (!device.handheld.key.isEmpty()) row->handheld = device.handheld;
             break;
         case DeviceChange::add: break;
         }
     }
     QJsonArray rows;
     for (const auto& device : *devices) {
-        rows.append(QJsonObject{
+        QJsonObject saved{
             {"id", device.id}, {"name", device.name}, {"mode", modeKey(device.mode)},
             {"profileId", device.profileId}, {"profilePcId", qint64(device.profilePcId)}, {"serialPort", device.serialPort},
             {"host", device.host}, {"peer", device.peer}, {"lastSync", device.lastSync.toUTC().toString(Qt::ISODate)}
-        });
+        };
+        if (!device.handheld.key.isEmpty()) {
+            saved.insert("handheld", device.handheld.key);
+            saved.insert("handheldName", device.handheld.name);
+        }
+        rows.append(saved);
     }
     QSaveFile file(deviceFile(syncRoot));
     const auto bytes = QJsonDocument(QJsonObject{{"version", 1}, {"devices", rows}}).toJson();
@@ -334,4 +343,40 @@ QString deviceProfileName(frondSync::SyncLibrary& library, const SavedDevice& de
     std::string error;
     if (!profile.Open(library.ProfilePath(*entry), error) || profile.PcId() != device.profilePcId) return {};
     return QString::fromStdString(entry->name);
+}
+
+Handheld expectedHandheld(frondSync::SyncLibrary& library, const QString& syncRoot, const SavedDevice& device) {
+    // Another Frondly window may have saved it since the list was loaded.
+    for (const auto& saved : loadDevices(syncRoot))
+        if (saved.id == device.id && saved.profilePcId == device.profilePcId && !saved.handheld.key.isEmpty())
+            return saved.handheld;
+    if (!device.handheld.key.isEmpty()) return device.handheld;
+    const QString kind = device.mode == Mode::activeSync ? "winmo:" : "palm:";
+    Handheld only;
+    for (const auto& assignment : library.Assignments()) {
+        const auto key = QString::fromStdString(assignment.deviceKey);
+        if (assignment.profileId != device.profileId || !key.startsWith(kind)) continue;
+        if (!only.key.isEmpty()) return {};
+        only = {key, handheldName(assignment.userName)};
+    }
+    return only;
+}
+
+QString handheldQuestionText(const QString& device, const QString& profile, const Handheld& expected, const Handheld& connected) {
+    const auto tr = [](const char* text) { return QCoreApplication::translate("DeviceSetup", text); };
+    const auto winmo = [](const Handheld& handheld) { return handheld.key.startsWith("winmo:"); };
+    const auto title = [&](const Handheld& handheld, bool withId) {
+        auto text = !handheld.name.isEmpty() ? handheld.name : winmo(handheld) ? tr("Windows Mobile") : tr("Palm");
+        // A Palm key is "palm:", eight hex digits and the name. A Windows Mobile one ends in the device's ID.
+        if (withId) text += " (" + (winmo(handheld) ? handheld.key.right(8) : handheld.key.mid(5, 8)).toUpper() + ")";
+        return text;
+    };
+    if (connected.key.isEmpty())
+        return tr("%1 syncs with “%2”. The Palm that connected is new or was reset and has no user name.\n\n"
+                  "Use it from now on? It gets a new user ID and syncs with the %3 profile.")
+            .arg(device, title(expected, false), profile);
+    const bool withId = title(expected, false) == title(connected, false);
+    return tr("%1 syncs with “%2”, but “%3” connected.\n\n"
+              "Use “%3” from now on? Its records sync with the %4 profile.")
+        .arg(device, title(expected, withId), title(connected, withId), profile);
 }

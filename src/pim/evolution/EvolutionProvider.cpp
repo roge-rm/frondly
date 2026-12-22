@@ -91,6 +91,35 @@ Error adaptError(const EdsError& failure) {
     return {status, QString::fromUtf8(failure.error->message)};
 }
 
+// Sorts the reply to an add or modify call that failed.
+Error writeFailure(const EdsError& failure) {
+    auto error = adaptError(failure);
+    if (failure.is(E_CLIENT_ERROR, E_CLIENT_ERROR_PERMISSION_DENIED)
+        || failure.is(E_CLIENT_ERROR, E_CLIENT_ERROR_INVALID_ARG)
+        || failure.is(E_CLIENT_ERROR, E_CLIENT_ERROR_NOT_SUPPORTED)
+        || failure.is(E_BOOK_CLIENT_ERROR, E_BOOK_CLIENT_ERROR_NO_SPACE)
+        || failure.is(E_CAL_CLIENT_ERROR, E_CAL_CLIENT_ERROR_INVALID_OBJECT)
+        || failure.is(E_CAL_CLIENT_ERROR, E_CAL_CLIENT_ERROR_INVALID_RANGE)
+        || failure.is(E_CAL_CLIENT_ERROR, E_CAL_CLIENT_ERROR_UNKNOWN_USER)) {
+        error.status = Status::rejected;
+    } else if (failure.is(E_BOOK_CLIENT_ERROR, E_BOOK_CLIENT_ERROR_CONTACT_NOT_FOUND)
+               || failure.is(E_CAL_CLIENT_ERROR, E_CAL_CLIENT_ERROR_OBJECT_NOT_FOUND)) {
+        error.status = Status::conflict;
+    } else if (failure.is(E_CLIENT_ERROR, E_CLIENT_ERROR_BUSY)
+               || failure.is(E_CLIENT_ERROR, E_CLIENT_ERROR_REPOSITORY_OFFLINE)
+               || failure.is(E_CLIENT_ERROR, E_CLIENT_ERROR_OFFLINE_UNAVAILABLE)
+               || failure.is(E_CLIENT_ERROR, E_CLIENT_ERROR_NOT_OPENED)) {
+        error.status = Status::unavailable;
+    } else if (failure.is(E_CLIENT_ERROR, E_CLIENT_ERROR_DBUS_ERROR)
+               || (failure.error && (failure.error->domain == G_DBUS_ERROR || failure.error->domain == G_IO_ERROR))) {
+        // The data server can finish the call after the connection to it drops.
+        error.status = Status::retryLater;
+    } else if (error.status == Status::failed) {
+        error.status = Status::unconfirmed;
+    }
+    return error;
+}
+
 bool localSource(ESourceRegistry* registry, ESource* source, const SourceType& type) {
     if (!source || !e_source_registry_check_enabled(registry, source)
         || !e_source_has_extension(source, type.extension))
@@ -160,7 +189,9 @@ RemoteRecord projectContact(EContact* contact, const QByteArray& raw) {
     RemoteRecord result{contactId(contact), revision(contactContent(contact, true)), {}, false};
     result.record.kind = PimKind::contacts;
     QString warning;
-    result.supported = !e_contact_get(contact, E_CONTACT_IS_LIST) && decodeVCard(raw, result.record, warning);
+    const bool list = e_contact_get(contact, E_CONTACT_IS_LIST);
+    result.supported = decodeVCard(raw, result.record, warning) && !list;
+    if (!result.supported) result.problem = list ? message("This is a contact list.") : warning;
     return result;
 }
 
@@ -169,6 +200,7 @@ RemoteRecord projectCalendar(const QString& id, const QByteArray& raw, PimKind k
     result.record.kind = kind;
     QString warning;
     result.supported = decodeICalendar(raw, kind, result.record, warning);
+    if (!result.supported) result.problem = warning;
     return result;
 }
 
@@ -216,7 +248,7 @@ Error unsafeRecord() {
 }
 
 Error readbackFailure() {
-    return {Status::failed, message("Evolution did not return the record it just saved.")};
+    return {Status::unconfirmed, message("Evolution did not return the record it just saved.")};
 }
 
 Error createConflict() {
@@ -241,20 +273,22 @@ QByteArray calendarContent(ICalComponent* item) {
     return calendarRaw(content.get());
 }
 
+QString createdUid(const QString& createKey) {
+    const QUuid key(createKey);
+    return key.isNull() ? QString{} : QStringLiteral("frondly-") + key.toString(QUuid::WithoutBraces);
+}
+
 QString sourceUid(const WriteRequest& request) {
-    if (request.operation != Operation::create) return request.id;
-    const QUuid key(request.createKey);
-    if (key.isNull()) return {};
-    return QStringLiteral("frondly-") + key.toString(QUuid::WithoutBraces);
+    return request.operation == Operation::create ? createdUid(request.createKey) : request.id;
 }
 
 Error writeContact(EBookClient* client, const WriteRequest& request, RemoteRecord& result) {
     const QString uid = sourceUid(request);
-    if (uid.isEmpty()) return {Status::failed, message("The contact is missing its sync identifier.")};
+    if (uid.isEmpty()) return {Status::rejected, message("The contact is missing its sync identifier.")};
 
     Object<EContact> old;
     Error error;
-    if (!findContact(client, uid, old, error)) return error;
+    if (!findContact(client, uid, old, error)) return beforeWrite(error, request.retry);
     const bool creating = request.operation == Operation::create;
     QByteArray raw;
     if (old) {
@@ -281,31 +315,31 @@ Error writeContact(EBookClient* client, const WriteRequest& request, RemoteRecor
     if (creating) {
         gchar* added = nullptr;
         if (!e_book_client_add_contact_sync(client, updated.get(), bookFlags, &added, nullptr, &failure.error))
-            return adaptError(failure);
+            return writeFailure(failure);
         GString addedUid(added);
         if (QString::fromUtf8(addedUid.get()) != uid) return readbackFailure();
     } else {
         // The local book checks REV when this source has Evolution's Revision Guards enabled.
         e_contact_set(updated.get(), E_CONTACT_REV, e_contact_get_const(old.get(), E_CONTACT_REV));
         Object<EContact> fresh;
-        if (!findContact(client, uid, fresh, error)) return error;
+        if (!findContact(client, uid, fresh, error)) return beforeWrite(error, request.retry);
         if (!fresh || revision(contactContent(fresh.get(), true)) != request.expectedRevision) return simultaneousChange();
         if (!e_book_client_modify_contact_sync(client, updated.get(), bookFlags, nullptr, &failure.error))
-            return adaptError(failure);
+            return writeFailure(failure);
     }
     Object<EContact> stored;
-    if (!findContact(client, uid, stored, error)) return error;
+    if (!findContact(client, uid, stored, error)) return afterWrite(error);
     if (!stored) return readbackFailure();
     result = projectContact(stored.get(), contactRaw(stored.get()));
-    return result.supported ? Error{} : unsafeRecord();
+    return result.supported ? Error{} : readbackFailure();
 }
 
 Error writeCalendar(ECalClient* client, const Collection& collection, const WriteRequest& request, RemoteRecord& result) {
     const QString uid = sourceUid(request);
-    if (uid.isEmpty()) return {Status::failed, message("The calendar item is missing its sync identifier.")};
+    if (uid.isEmpty()) return {Status::rejected, message("The calendar item is missing its sync identifier.")};
     Objects old;
     Error error;
-    if (!findCalendar(client, uid, old, error)) return error;
+    if (!findCalendar(client, uid, old, error)) return beforeWrite(error, request.retry);
     const bool creating = request.operation == Operation::create;
     QByteArray raw;
     auto* existing = singleCalendar(old.get());
@@ -340,25 +374,25 @@ Error writeCalendar(ECalClient* client, const Collection& collection, const Writ
     if (creating) {
         gchar* added = nullptr;
         if (!e_cal_client_create_object_sync(client, updated, calendarFlags, &added, nullptr, &failure.error))
-            return adaptError(failure);
+            return writeFailure(failure);
         GString addedUid(added);
         if (QString::fromUtf8(addedUid.get()) != uid) return readbackFailure();
     } else {
         // The file calendar backend cannot check a per-item revision during modify.
         Objects fresh;
-        if (!findCalendar(client, uid, fresh, error)) return error;
+        if (!findCalendar(client, uid, fresh, error)) return beforeWrite(error, request.retry);
         auto* freshItem = singleCalendar(fresh.get());
         if (!freshItem || revision(calendarRaw(freshItem)) != request.expectedRevision) return simultaneousChange();
         if (!e_cal_client_modify_object_sync(client, updated, E_CAL_OBJ_MOD_ALL, calendarFlags,
                                             nullptr, &failure.error))
-            return adaptError(failure);
+            return writeFailure(failure);
     }
     Objects stored;
-    if (!findCalendar(client, uid, stored, error)) return error;
+    if (!findCalendar(client, uid, stored, error)) return afterWrite(error);
     auto* item = singleCalendar(stored.get());
     if (!item) return readbackFailure();
     result = projectCalendar(uid, calendarRaw(item), collection.kind);
-    return result.supported ? Error{} : unsafeRecord();
+    return result.supported ? Error{} : readbackFailure();
 }
 
 class EvolutionProvider final : public Provider {
@@ -413,9 +447,13 @@ public:
                 if (uid.isEmpty()) return {Status::failed, message("Evolution returned an item without an identifier.")};
                 if (records.contains(uid)) {
                     records[uid].supported = false;
+                    records[uid].problem = message("The event has changed occurrences. Edit it in Evolution.");
                 } else {
                     auto projected = projectCalendar(uid, calendarRaw(component), collection.kind);
-                    if (detached(component)) projected.supported = false;
+                    if (detached(component)) {
+                        projected.supported = false;
+                        projected.problem = message("The event has changed occurrences. Edit it in Evolution.");
+                    }
                     records.insert(uid, std::move(projected));
                 }
             }
@@ -431,17 +469,32 @@ public:
         if (request.operation == Operation::remove)
             return {Status::unsupported, message("Evolution cannot check revisions when removing records.")};
         if (request.record.kind != collection.kind)
-            return {Status::failed, message("The record does not belong to this Evolution collection.")};
+            return {Status::rejected, message("The record does not belong to this Evolution collection.")};
         if (request.operation != Operation::create && request.expectedRevision.isEmpty())
             return simultaneousChange();
         Error error;
         const auto client = open(collection, error);
-        if (!client) return error;
+        if (!client) return beforeWrite(error, request.retry);
         if (e_client_is_readonly(client.get()))
             return {Status::unauthorized, message("This Evolution collection is read-only.")};
         if (collection.kind == PimKind::contacts)
             return writeContact(E_BOOK_CLIENT(client.get()), request, result);
         return writeCalendar(E_CAL_CLIENT(client.get()), collection, request, result);
+    }
+
+    std::optional<frondSync::PimRecord> projected(const Collection& collection, const frondSync::PimRecord& record) const override {
+        QString problem;
+        frondSync::PimRecord result;
+        const auto uid = QStringLiteral("frondly");
+        const bool stored = collection.kind == PimKind::contacts
+            ? decodeVCard(encodeVCard(record, uid, {}, problem), result, problem)
+            : decodeICalendar(encodeICalendar(record, uid, {}, problem), collection.kind, result, problem);
+        return stored ? std::optional(result) : std::nullopt;
+    }
+
+    QStringList createdIds(const Collection&, const QString& createKey) const override {
+        const auto uid = createdUid(createKey);
+        return uid.isEmpty() ? QStringList{} : QStringList{uid};
     }
 };
 
@@ -449,6 +502,11 @@ public:
 
 std::unique_ptr<Provider> makeEvolutionProvider() {
     return std::make_unique<EvolutionProvider>();
+}
+
+Error evolutionWriteError(_GError* error) {
+    const EdsError failure{error};
+    return writeFailure(failure);
 }
 
 }  // namespace frondly::pim

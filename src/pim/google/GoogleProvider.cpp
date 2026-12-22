@@ -5,6 +5,7 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -12,6 +13,8 @@
 #include <QSet>
 #include <QStandardPaths>
 #include <QThread>
+
+#include <optional>
 
 #ifdef Q_OS_UNIX
 #include <fcntl.h>
@@ -68,24 +71,32 @@ Error failure(const HttpReply& reply, bool mutation)
     const auto body = QJsonDocument::fromJson(reply.body).object().value("error").toObject();
     const auto reason = body.value("status").toString();
     bool conditionFailed = reason == "FAILED_PRECONDITION";
-    bool quota = false;
+    bool quota = reason == "RESOURCE_EXHAUSTED";
     for (const auto& item : body.value("errors").toArray()) {
         const auto detail = item.toObject().value("reason").toString();
         conditionFailed |= detail == "failedPrecondition";
-        quota |= detail == "rateLimitExceeded" || detail == "userRateLimitExceeded";
+        quota |= detail == "rateLimitExceeded" || detail == "userRateLimitExceeded" || detail == "quotaExceeded" ||
+            detail == "dailyLimitExceeded" || detail == "calendarUsageLimitsExceeded";
     }
     if (conditionFailed || reply.status == 412 || reply.status == 409)
         return {Status::conflict, tr("The Google record changed. Preview the sync again.")};
-    if (reply.status == 429 || quota || reply.status >= 500 || reply.status == 0)
-        return {Status::retryLater, reply.interrupted ? tr("Google sync was cancelled.") :
-            tr("Google could not confirm the request. Try the preview again later.")};
-    if (reply.status == 401 || reply.status == 403)
+    const auto later = tr("Google could not confirm the request. Try the preview again later.");
+    if (reply.unsent)
+        return {Status::unavailable, reply.interrupted ? tr("Google sync was cancelled.") : tr("Google could not be reached.")};
+    if (reply.status == 429 || (quota && reply.status < 500))
+        return {Status::unavailable, tr("Google is limiting requests. Try the preview again later.")};
+    if (reply.status == 0) return {Status::retryLater, reply.interrupted ? tr("Google sync was cancelled.") : later};
+    // Other server errors can come from the one record.
+    if (reply.status >= 500 || reply.status == 408)
+        return {mutation && (reply.status < 502 || reply.status > 504) && reply.status != 408 ?
+            Status::unconfirmed : Status::retryLater, later};
+    if (reply.status == 401 || (!mutation && reply.status == 403))
         return {Status::unauthorized, tr("Google denied access. Sign in with the right account and permissions.")};
     if (reply.status == 404 || reply.status == 410)
         return {Status::conflict, tr("The Google collection or record is no longer available.")};
-    if (mutation && reply.status == 400)
-        return {Status::unsupported, tr("Google rejected the fields in this record.")};
-    return {Status::failed, tr("The Google response could not be used.")};
+    if (mutation && reply.status == 403) return {Status::rejected, tr("Google doesn't allow this change.")};
+    if (mutation && reply.status >= 300) return {Status::rejected, tr("Google rejected the fields in this record.")};
+    return {mutation ? Status::unconfirmed : Status::failed, tr("The Google response could not be used.")};
 }
 
 Error object(const HttpReply& reply, QJsonObject& result, bool mutation = false)
@@ -94,14 +105,14 @@ Error object(const HttpReply& reply, QJsonObject& result, bool mutation = false)
     if (reply.status < 200 || reply.status >= 300) return failure(reply, mutation);
     const auto parsed = QJsonDocument::fromJson(reply.body);
     if (!parsed.isObject() || parsed.object().contains("error"))
-        return {Status::failed, tr("Google returned an invalid response.")};
+        return {mutation ? Status::unconfirmed : Status::failed, tr("Google returned an invalid response.")};
     result = parsed.object();
     return {};
 }
 
-Error unknownCreate()
+Error unknownCreate(Status status = Status::unconfirmed)
 {
-    return {Status::retryLater, tr("A Google contact create is unconfirmed. Check Google Contacts, then preview again. Frondly will not repeat the create.")};
+    return {status, tr("A Google contact create is unconfirmed. Check Google Contacts, then preview again. Frondly will not repeat the create.")};
 }
 
 bool sameCreatedRecord(const RemoteRecord& expected, const RemoteRecord& actual)
@@ -110,15 +121,20 @@ bool sameCreatedRecord(const RemoteRecord& expected, const RemoteRecord& actual)
         expected.record.fields == actual.record.fields && expected.record.secret == actual.record.secret;
 }
 
+QString contactReceipt(const QString& account, const QString& key)
+{
+    const auto home = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+    return home.isEmpty() ? QString{} : QDir(home).filePath(QStringLiteral("google-contact-creates/") + digest(account + '\n' + key));
+}
+
 // A process claims a create key before POST. The empty receipt survives crashes
 // and an uncertain POST is recovered only by finding the marker in Google.
 Error reserveContactCreate(const QString& account, const QString& key, QString& path)
 {
-    const auto home = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
-    const auto directory = QDir(home).filePath(QStringLiteral("google-contact-creates"));
-    if (home.isEmpty() || !QDir().mkpath(directory))
+    path = contactReceipt(account, key);
+    const auto directory = QFileInfo(path).path();
+    if (path.isEmpty() || !QDir().mkpath(directory))
         return {Status::failed, tr("Could not save the Google contact create receipt.")};
-    path = QDir(directory).filePath(digest(account + '\n' + key));
     QFile receipt(path);
     if (!receipt.open(QIODevice::WriteOnly | QIODevice::NewOnly))
         return receipt.exists() ? unknownCreate() : Error{Status::failed, tr("Could not save the Google contact create receipt.")};
@@ -190,11 +206,15 @@ public:
             if (kind == PimKind::contacts && row.value("metadata").toObject().value("deleted").toBool()) continue;
             if (kind == PimKind::calendar) {
                 if (row.value("status") == "cancelled" && row.value("recurringEventId").toString().isEmpty()) continue;
-                if (overrides.contains(item.id)) item.supported = false;
+                if (overrides.contains(item.id)) {
+                    item.supported = false;
+                    item.problem = tr("The event has changed occurrences. Edit it in Google Calendar.");
+                }
             }
             result.records.append(std::move(item));
         }
         blockedSeries.insert(collection.id, overrides);
+        if (kind == PimKind::contacts) rememberCreates(rows);
         result.complete = true;
         return {};
     }
@@ -203,10 +223,32 @@ public:
     {
         result = {};
         const auto error = validateCollection(collection);
-        if (error.status != Status::ok) return error;
+        if (error.status != Status::ok) return beforeWrite(error, request.retry);
         if (!collection.writable || request.record.kind != kind)
             return {Status::unsupported, tr("This Google collection cannot accept the record.")};
         return kind == PimKind::contacts ? changeContact(request, result) : changeEvent(collection, request, result);
+    }
+
+    std::optional<frondSync::PimRecord> projected(const Collection& collection, const frondSync::PimRecord& record) const override
+    {
+        const WriteRequest request{WriteRequest::Operation::create, record, {}, {}, {}};
+        QJsonObject data;
+        if (kind == PimKind::contacts) {
+            if (google::contactChanges({}, request, data).status != Status::ok) return std::nullopt;
+            return google::contactRecord(data).record;
+        }
+        const auto zone = calendars.value(collection.id).value("timeZone").toString();
+        if (google::eventChanges({}, request, zone, data).status != Status::ok) return std::nullopt;
+        data["id"] = data["etag"] = QStringLiteral("projected");
+        const auto result = google::eventRecord(data);
+        return result.supported ? std::optional(result.record) : std::nullopt;
+    }
+
+    QStringList createdIds(const Collection&, const QString& createKey) const override
+    {
+        if (createKey.isEmpty()) return {};
+        if (kind == PimKind::calendar) return {digest(createKey)};
+        return createdContacts ? QStringList(createdContacts->values(createKey)) : QStringList{};
     }
 
 private:
@@ -216,11 +258,13 @@ private:
     QString account;
     QHash<QString, QJsonObject> calendars;
     QHash<QString, QSet<QString>> blockedSeries;
+    std::optional<QMultiHash<QString, QString>> createdContacts;  // Create keys and contact IDs in the last list.
 
     HttpReply call(const QString& target, const QByteArray& method = "GET", const Parameters& query = {},
                    const QJsonObject& payload = {}, const QString& etag = {}) const
     {
-        if (!headerValue(token) || QThread::currentThread()->isInterruptionRequested()) return {};
+        const bool interrupted = QThread::currentThread()->isInterruptionRequested();
+        if (!headerValue(token) || interrupted) return {0, {}, interrupted, true};
         HttpRequest request{google::queryUrl(QUrl(target, QUrl::StrictMode), query), method,
                             {{"Authorization", "Bearer " + token.toUtf8()}, {"Accept", "application/json"}}, {}};
         if (!etag.isEmpty()) request.headers.append({"If-Match", etag.toUtf8()});
@@ -301,13 +345,28 @@ private:
         return calendarBase + "calendars/" + part(collection.id) + "/events";
     }
 
+    void rememberCreates(const QList<QJsonObject>& rows)
+    {
+        createdContacts.emplace();
+        for (const auto& row : rows)
+            for (const auto& item : row.value("clientData").toArray())
+                if (item.toObject().value("key") == google::markerKey)
+                    createdContacts->insert(item.toObject().value("value").toString(), row.value("resourceName").toString());
+    }
+
     Error createContact(const WriteRequest& request, RemoteRecord& result)
     {
         QJsonObject patch;
         if (const auto error = google::contactChanges({}, request, patch); error.status != Status::ok) return error;
         if (patch.isEmpty()) return {Status::unsupported, tr("This record has no fields Google Contacts can store.")};
+        // The list from this run's snapshot can only show that a key is unused. A receipt means an earlier
+        // POST may have arrived, so that and a used key need a new list.
         QList<QJsonObject> rows;
-        if (const auto error = contacts(rows); error.status != Status::ok) return error;
+        if (!createdContacts || createdContacts->contains(request.createKey) ||
+            QFile::exists(contactReceipt(account, request.createKey))) {
+            if (const auto error = contacts(rows); error.status != Status::ok) return beforeWrite(error, request.retry);
+            rememberCreates(rows);
+        }
         QJsonObject existing;
         for (const auto& row : rows) {
             if (!google::markedContact(row, request.createKey)) continue;
@@ -328,11 +387,13 @@ private:
         const auto reply = call(peopleBase + "people:createContact", "POST",
             {{"personFields", QLatin1String(google::contactFields)}, {"sources", "READ_SOURCE_TYPE_CONTACT"}}, patch);
         QJsonObject response;
-        const auto written = object(reply, response, true);
+        auto written = object(reply, response, true);
         if (written.status != Status::ok) {
-            if (reply.status == 400 || reply.status == 401 || reply.status == 403 || reply.status == 404)
-                QFile::remove(receipt);
-            return reply.status >= 400 && reply.status < 500 && reply.status != 429 ? written : unknownCreate();
+            // A new contact has no revision that could have changed.
+            if (written.status == Status::conflict) written.status = reply.status == 409 ? Status::unconfirmed : Status::rejected;
+            if (written.status == Status::unconfirmed || written.status == Status::retryLater) return unknownCreate(written.status);
+            QFile::remove(receipt);
+            return written;
         }
         result = google::contactRecord(response);
         return validResult(result, PimKind::contacts);
@@ -344,7 +405,7 @@ private:
             return {Status::unsupported, tr("Delete Google contacts in Google Contacts.")};
         if (request.operation == WriteRequest::Operation::create) {
             if (request.createKey.isEmpty() || request.createKey.size() > 128)
-                return {Status::failed, tr("The Google contact is missing its create key.")};
+                return {Status::rejected, tr("The Google contact is missing its create key.")};
             return createContact(request, result);
         }
         if (!contactId(request.id) || !headerValue(request.expectedRevision))
@@ -353,7 +414,7 @@ private:
                                     {"sources", "READ_SOURCE_TYPE_CONTACT"}};
         QJsonObject existing;
         const auto error = object(call(peopleBase + request.id, "GET", readFields), existing);
-        if (error.status != Status::ok) return error;
+        if (error.status != Status::ok) return beforeWrite(error, request.retry);
         const auto before = google::contactRecord(existing);
         if (before.id != request.id || before.revision != request.expectedRevision)
             return {Status::conflict, tr("The Google contact changed. Preview the sync again.")};
@@ -383,7 +444,7 @@ private:
         const bool create = request.operation == WriteRequest::Operation::create;
         const bool remove = request.operation == WriteRequest::Operation::remove;
         if (create && (request.createKey.isEmpty() || request.createKey.size() > 128))
-            return {Status::failed, tr("The event is missing its create key.")};
+            return {Status::rejected, tr("The event is missing its create key.")};
         const auto id = create ? digest(request.createKey) : request.id;
         if (!pathPart(id) || (!create && !headerValue(request.expectedRevision)))
             return {Status::conflict, tr("The Google event has no usable revision.")};
@@ -398,6 +459,9 @@ private:
         }
         const auto details = call(url);
         QJsonObject existing;
+        const Error deleted{Status::conflict, tr("The event was deleted in Google before Frondly confirmed it. "
+                                                 "Discard it in the preview, then you can send it again.")};
+        if (create && details.status == 410) return deleted;
         if (details.status == 404) {
             if (!create) {
                 if (!remove) return failure(details, false);
@@ -406,8 +470,10 @@ private:
             }
         } else {
             const auto error = object(details, existing);
-            if (error.status != Status::ok) return error;
+            if (error.status != Status::ok) return beforeWrite(error, request.retry);
             const auto before = google::eventRecord(existing);
+            // Google keeps the ID of a deleted event, so it can't be used again.
+            if (create && before.id == id && existing.value("status") == "cancelled") return deleted;
             if (create) {
                 const auto marker = existing.value("extendedProperties").toObject().value("private").toObject()
                     .value(google::markerKey);
@@ -430,8 +496,8 @@ private:
         if (remove) {
             if (recurring || !collection.deletable)
                 return {Status::unsupported, tr("Delete recurring Google events in Google Calendar.")};
-            const auto reply = call(url, "DELETE", {{"sendUpdates", "none"}}, {}, request.expectedRevision);
-            if (reply.status != 204) return failure(reply, true);
+            const auto removed = call(url, "DELETE", {{"sendUpdates", "none"}}, {}, request.expectedRevision);
+            if (removed.status != 204 && removed.status != 404 && removed.status != 410) return failure(removed, true);
             result.id = id;
             return {};
         }
@@ -446,10 +512,12 @@ private:
             return {};
         }
         QJsonObject saved;
-        const auto written = object(call(create ? events(collection) : url, create ? "POST" : "PATCH",
-                                         {{"sendUpdates", "none"}}, patch, create ? QString{} : request.expectedRevision),
-                                    saved, true);
-        if (written.status != Status::ok) return written;
+        const auto reply = call(create ? events(collection) : url, create ? "POST" : "PATCH",
+                                {{"sendUpdates", "none"}}, patch, create ? QString{} : request.expectedRevision);
+        const auto written = object(reply, saved, true);
+        if (written.status != Status::ok)
+            return {create && written.status == Status::conflict && reply.status != 409 ? Status::rejected : written.status,
+                    written.message};
         result = google::eventRecord(saved);
         return validResult(result, PimKind::calendar);
     }
@@ -458,7 +526,7 @@ private:
     {
         const bool valid = kind == PimKind::contacts ? contactId(result.id) : pathPart(result.id);
         if (!valid || !headerValue(result.revision) || !result.supported)
-            return {Status::retryLater, tr("Google did not confirm the stored record. Preview the sync again.")};
+            return {Status::unconfirmed, tr("Google did not confirm the stored record. Preview the sync again.")};
         return {};
     }
 };

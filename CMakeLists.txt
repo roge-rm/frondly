@@ -27,6 +27,7 @@ foreach(source IN ITEMS
         "${frond_desktop}/SyncWindow.h"
         "${frond_desktop}/InstallerRunner.cpp"
         "${frond_sync}/ActiveSync.cpp"
+        "${frond_sync}/HotSync.cpp"
         "${frond_sync}/Link.cpp")
     get_filename_component(name "${source}" NAME)
     configure_file("${source}" "${adapted}/${name}" COPYONLY)
@@ -48,7 +49,7 @@ add_library(frond-sync STATIC
     "${frond_sync}/ActiveSyncPartnership.cpp"
     "${frond_sync}/AirSync.cpp"
     "${frond_sync}/Dlp.cpp"
-    "${frond_sync}/HotSync.cpp"
+    "${adapted}/HotSync.cpp"
     "${frond_sync}/InstallerFiles.cpp"
     "${frond_sync}/PalmConduit.cpp"
     "${frond_sync}/PalmDb.cpp"
@@ -64,7 +65,7 @@ add_library(frond-sync STATIC
 target_include_directories(frond-sync PUBLIC "${frond_common}" PRIVATE "${frond_sync}" src)
 target_link_libraries(frond-sync PRIVATE Threads::Threads)
 
-add_library(frondly-pim STATIC src/pim/PimDesktopSync.cpp)
+add_library(frondly-pim STATIC src/pim/PimContactSlots.cpp src/pim/PimDesktopSync.cpp src/pim/PimMatch.cpp src/pim/PimRecordText.cpp)
 target_include_directories(frondly-pim PUBLIC src)
 target_link_libraries(frondly-pim PUBLIC frond-sync Qt6::Core)
 include(cmake/PimProviders.cmake)
@@ -72,6 +73,7 @@ include(cmake/PimProviders.cmake)
 qt_add_executable(frondly WIN32 MACOSX_BUNDLE
     src/main.cpp
     src/AppWindow.cpp
+    src/Theme.cpp
     src/DeviceSetup.cpp
     src/DeviceConnection.cpp
     src/DeviceConnection.h
@@ -99,6 +101,8 @@ qt_add_resources(frondly frondly_icons
     BASE "${CMAKE_CURRENT_SOURCE_DIR}/assets"
     FILES assets/frondly.png
 )
+file(GLOB theme_images CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/theme/*.png")
+qt_add_resources(frondly frondly_theme PREFIX "/" BASE "${CMAKE_CURRENT_SOURCE_DIR}/assets" FILES ${theme_images})
 target_include_directories(frondly PRIVATE "${adapted}" "${frond_desktop}")
 target_link_libraries(frondly PRIVATE frondly-pim Qt6::Widgets Qt6::Network Qt6::Xml)
 if(TARGET Qt6::SerialPort)
@@ -157,6 +161,18 @@ if(FRONDLY_TEST_CONNECTION)
         target_link_options(test-connection PRIVATE -Wl,--wrap=rename)
     endif()
     add_test(NAME device-connection COMMAND test-connection)
+    add_executable(test-devices tests/DeviceSetupTest.cpp src/DeviceSetup.cpp src/DeviceConnection.cpp src/DeviceConnection.h)
+    set_target_properties(test-devices PROPERTIES AUTOMOC ON)
+    target_include_directories(test-devices PRIVATE src)
+    target_link_libraries(test-devices PRIVATE frond-sync Qt6::Widgets Qt6::Network)
+    if(TARGET Qt6::SerialPort)
+        target_compile_definitions(test-devices PRIVATE FRONDLY_SERIAL)
+        target_link_libraries(test-devices PRIVATE Qt6::SerialPort)
+    endif()
+    if(MINGW)
+        target_link_options(test-devices PRIVATE -Wl,--wrap=rename)
+    endif()
+    add_test(NAME device-setup COMMAND test-devices)
 endif()
 
 option(FRONDLY_TEST_ONENOTE "Build the focused OneNote sync regression test" OFF)
@@ -181,6 +197,11 @@ if(FRONDLY_TEST_PIM)
         add_executable(test-evolution-pim tests/EvolutionPimTest.cpp)
         target_link_libraries(test-evolution-pim PRIVATE frondly-pim PkgConfig::FRONDLY_EDS)
         add_test(NAME evolution-pim COMMAND test-evolution-pim)
+    endif()
+    if(FRONDLY_PIM_DAV AND TARGET PkgConfig::FRONDLY_ICAL)
+        add_executable(test-dav-pim tests/DavPimTest.cpp)
+        target_link_libraries(test-dav-pim PRIVATE frondly-pim Qt6::Network)
+        add_test(NAME dav-pim COMMAND test-dav-pim)
     endif()
     if(FRONDLY_PIM_GOOGLE AND TARGET PkgConfig::FRONDLY_ICAL)
         add_executable(test-google-pim tests/GooglePimTest.cpp)

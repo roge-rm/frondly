@@ -3,6 +3,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMap>
 #include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -10,7 +11,9 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 
+#include "ContactSlots.h"
 #include "pim/google/GoogleOAuth.h"
 #include "pim/google/GoogleProvider.h"
 #include "pim/google/GoogleRecords.h"
@@ -111,8 +114,9 @@ void contacts()
     suppressCreate = true;
     create.createKey = "different-unconfirmed-create";
     CHECK(provider->write(books[0], create, stored).status == Status::retryLater && posts == 2);
+    // It isn't posted again, and other contacts can carry on.
     provider = makeGoogleProvider("fake-token", PimKind::contacts, send);
-    CHECK(provider->write(books[0], create, stored).status == Status::retryLater && posts == 2);
+    CHECK(provider->write(books[0], create, stored).status == Status::unconfirmed && posts == 2);
     brokenPage = true;
     CHECK(provider->snapshot(books[0], snapshot).status != Status::ok && !snapshot.complete);
 }
@@ -131,6 +135,157 @@ void preserveAddresses()
     CHECK(addresses[0].toObject()["streetAddress"] == "New street" && addresses[0].toObject()["poBox"] == "Keep");
     edit.record.fields["street2"] = "Do not overwrite";
     CHECK(google::contactChanges(entry, edit, patch).status == Status::unsupported);
+}
+
+// A People API stand-in that keeps one contact and applies the fields named in each update.
+void contactSlots()
+{
+    QJsonObject person;
+    int revision = 0;
+    const auto touch = [&] {
+        person["resourceName"] = "people/slots";
+        person["metadata"] = QJsonObject{{"sources", QJsonArray{QJsonObject{
+            {"type", "CONTACT"}, {"id", "slots"}, {"etag", "rev" + QString::number(++revision)}}}}};
+    };
+    const auto send = [&](const HttpRequest& request) -> HttpReply {
+        if (request.url.host() == "openidconnect.googleapis.com") return reply(200, {{"sub", "slots"}});
+        const auto path = request.url.path();
+        if (path.endsWith("/connections"))
+            return reply(200, {{"connections", person.isEmpty() ? QJsonArray{} : QJsonArray{person}}});
+        if (request.method == "GET") return reply(200, person);
+        const auto data = QJsonDocument::fromJson(request.body).object();
+        if (request.method == "POST") {
+            person = data;
+        } else {
+            const auto fields = QUrlQuery(request.url).queryItemValue("updatePersonFields", QUrl::FullyDecoded);
+            for (const auto& field : fields.split(',')) person[field] = data.value(field);
+        }
+        touch();
+        return reply(200, person);
+    };
+    const auto provider = makeGoogleProvider("fake-token", PimKind::contacts, send);
+    const auto change = [&](const QStringList& lists, const QString& key, const QString& old, const QString& next) {
+        int found = 0;
+        for (const auto& list : lists) {
+            auto items = person.value(list).toArray();
+            for (qsizetype i = items.size() - 1; i >= 0; --i) {
+                auto item = items[i].toObject();
+                if (item.value(key) != old) continue;
+                ++found;
+                item[key] = next;
+                if (next.isEmpty()) items.removeAt(i);
+                else items.replace(i, item);
+            }
+            person[list] = items;
+        }
+        CHECK(found == 1);
+        touch();
+    };
+    const auto append = [&](const QString& list, const QJsonObject& item) {
+        auto items = person.value(list).toArray();
+        items.append(item);
+        person[list] = items;
+        touch();
+    };
+    testContactSlots({provider.get(),
+        [&] {
+            QStringList result;
+            for (const auto& item : person.value("phoneNumbers").toArray()) {
+                const auto type = item.toObject().value("type").toString();
+                result << (type == "mobile" ? QStringLiteral("cell") : type) + ' ' + item.toObject().value("value").toString();
+            }
+            for (const auto& item : person.value("emailAddresses").toArray())
+                result << "email " + item.toObject().value("value").toString();
+            return result;
+        },
+        [&] {
+            QStringList result;
+            for (const auto& item : person.value("addresses").toArray())
+                result << item.toObject().value("streetAddress").toString();
+            return result;
+        },
+        [&](const QString& note) {
+            person["biographies"] = QJsonArray{QJsonObject{{"value", note}, {"contentType", "TEXT_PLAIN"}}};
+            touch();
+        },
+        [&](const QString& old, const QString& next) { change({"phoneNumbers", "emailAddresses"}, "value", old, next); },
+        [&](const QString& type, const QString& value) { append("phoneNumbers", {{"type", type}, {"value", value}}); },
+        [&](const QString& old, const QString& next) { change({"addresses"}, "streetAddress", old, next); },
+        [&](const QString& street) { append("addresses", {{"type", "work"}, {"streetAddress", street}}); }});
+}
+
+void refusedCreate()
+{
+    QJsonArray people;
+    int status = 429;
+    int posts = 0;
+    int lists = 0;
+    const auto stamped = [](const QString& id, QJsonObject person) {
+        person["resourceName"] = id;
+        person["metadata"] = contact(id, "rev1", {}).value("metadata");
+        return person;
+    };
+    const auto send = [&](const HttpRequest& request) -> HttpReply {
+        if (request.url.host() == "openidconnect.googleapis.com") return reply(200, {{"sub", "quota"}});
+        if (request.method == "GET") {
+            ++lists;
+            return reply(200, {{"connections", people}});
+        }
+        ++posts;
+        if (status != 200) return reply(status, {{"error", QJsonObject{{"code", status}, {"status", status == 429 ? "RESOURCE_EXHAUSTED" : ""}}}});
+        const auto created = stamped("people/quota" + QString::number(posts), QJsonDocument::fromJson(request.body).object());
+        people.append(created);
+        return reply(200, created);
+    };
+    auto provider = makeGoogleProvider("fake-token", PimKind::contacts, send);
+    QString account;
+    QList<Collection> books;
+    CHECK(provider->collections(account, books).status == Status::ok);
+    WriteRequest create{WriteRequest::Operation::create, {}, {}, {}, "quota-create"};
+    create.record.kind = PimKind::contacts;
+    create.record.fields["firstName"] = "Quota";
+    RemoteRecord stored;
+    const auto refused = provider->write(books[0], create, stored);
+    CHECK(refused.status == Status::unavailable && !refused.message.contains("unconfirmed") && posts == 1);
+    status = 200;
+    provider = makeGoogleProvider("fake-token", PimKind::contacts, send);
+    CHECK(provider->write(books[0], create, stored).status == Status::ok && posts == 2 && people.size() == 1);
+    // The receipt and marker return the same contact.
+    CHECK(provider->write(books[0], create, stored).status == Status::ok && posts == 2);
+
+    // A refused contact leaves no receipt behind, so it can be sent once it's fixed.
+    create.createKey = "quota-refused";
+    for (const int code : {400, 403, 412}) {
+        status = code;
+        CHECK(provider->write(books[0], create, stored).status == Status::rejected);
+    }
+    CHECK(posts == 5);
+    // A fault on their side might have kept it.
+    status = 500;
+    CHECK(provider->write(books[0], create, stored).status == Status::unconfirmed && posts == 6);
+    status = 200;
+    CHECK(provider->write(books[0], create, stored).status == Status::unconfirmed && posts == 6);
+    posts = 2;
+
+    // One list covers every new key in a run.
+    provider = makeGoogleProvider("fake-token", PimKind::contacts, send);
+    Snapshot snapshot;
+    lists = 0;
+    CHECK(provider->snapshot(books[0], snapshot).status == Status::ok && lists == 1);
+    for (const auto* key : {"quota-a", "quota-b", "quota-c"}) {
+        create.createKey = key;
+        CHECK(provider->write(books[0], create, stored).status == Status::ok);
+    }
+    CHECK(posts == 5 && lists == 1);
+    // A lost reply still needs a new list, in the same run too.
+    status = 503;
+    create.createKey = "quota-lost";
+    CHECK(provider->write(books[0], create, stored).status == Status::retryLater && posts == 6);
+    people.append(stamped("people/late", {{"names", QJsonArray{QJsonObject{{"givenName", "Quota"}}}},
+        {"clientData", QJsonArray{QJsonObject{{"key", google::markerKey}, {"value", "quota-lost"}}}}}));
+    status = 200;
+    CHECK(provider->write(books[0], create, stored).status == Status::ok && stored.id == "people/late");
+    CHECK(posts == 6 && lists == 2);
 }
 
 QJsonObject event(QString id, QString summary)
@@ -226,6 +381,181 @@ void calendar()
     CHECK(provider->write(calendars[0], remove, stored).status == Status::ok && stored.id == "single");
 }
 
+// Google with one account that keeps contacts or events, and can lose replies and break reads.
+struct FakeGoogle {
+    enum class Fault { none, refuse, lose };  // refuse stores nothing, lose stores the record
+
+    explicit FakeGoogle(PimKind kind)
+        : provider(makeGoogleProvider("fake-token", kind, [this](const HttpRequest& request) { return answer(request); })) {}
+
+    HttpReply answer(const HttpRequest& request)
+    {
+        const auto path = request.url.path();
+        if (request.url.host() == "openidconnect.googleapis.com") return reply(200, {{"sub", "fake"}});
+        if (path.endsWith("/calendarList"))
+            return reply(200, {{"items", QJsonArray{QJsonObject{{"id", "main"}, {"timeZone", "America/Edmonton"}, {"accessRole", "owner"}}}}});
+        const bool list = path.endsWith("/connections") || path.endsWith("/events");
+        if (request.method == "GET" && list) {
+            if (++lists == brokenList) return {200, "not JSON", false};
+            QJsonArray rows;
+            if (!hidden || lists > 1) for (const auto& row : std::as_const(records)) rows.append(row);
+            return reply(200, {{path.endsWith("/events") ? "items" : "connections", rows}});
+        }
+        const auto id = path.section('/', -1);
+        if (request.method == "GET") {
+            if (std::exchange(brokenRead, false)) return {200, "not JSON", false};
+            if (goneStatus && records.value(id).value("status") == "cancelled") return reply(goneStatus, {});
+            return records.contains(id) ? reply(200, records[id]) : reply(404, {});
+        }
+        CHECK(request.method == "POST");
+        ++posts;
+        auto row = QJsonDocument::fromJson(request.body).object();
+        if (fault == Fault::refuse) return reply(500, {});
+        if (path.endsWith("/events")) {
+            if (records.contains(row["id"].toString())) return reply(409, {});
+            row["etag"] = "\"rev1\"";
+            records[row["id"].toString()] = row;
+        } else {
+            const auto name = "people/made" + QString::number(posts);
+            row["resourceName"] = name;
+            row["metadata"] = ::contact(name, "rev1", {}).value("metadata");
+            records[name] = row;
+        }
+        return fault == Fault::lose ? HttpReply{} : reply(200, row);
+    }
+
+    QMap<QString, QJsonObject> records;
+    Fault fault{Fault::none};
+    int posts{};
+    int lists{};
+    int brokenList{};    // The list in this run that can't be read.
+    bool brokenRead{};
+    bool hidden{};       // The first list in a run is out of date.
+    int goneStatus{};    // What a read of a deleted event returns, or zero for the cancelled event.
+    std::unique_ptr<Provider> provider;
+};
+
+struct GoogleSync : SlotSync {
+    explicit GoogleSync(FakeGoogle& google) : SlotSync(*google.provider), google(google) {}
+
+    void add(const std::map<std::string, std::string>& fields)
+    {
+        frondSync::PimRecord record;
+        record.kind = source.collection.kind;
+        record.fields = fields;
+        std::string error;
+        CHECK(local.SavePimRecord(record, error));
+    }
+    Outcome apply(Status expected = Status::ok, const Choices& choices = {})
+    {
+        const auto shown = preview();
+        Outcome outcome;
+        CHECK(applySync(profile, source, provider, false, shown.ticket, outcome, choices).status == expected);
+        return outcome;
+    }
+    void choose(Choice choice)
+    {
+        const auto shown = preview();
+        for (const auto& item : shown.conflicts + shown.items)
+            for (const auto& option : item.options)
+                if (option.choice == choice) return void(apply(Status::ok, {{item.key, choice}}));
+        CHECK(!"The choice wasn't offered");
+    }
+    bool settled()
+    {
+        const auto shown = preview();
+        return !shown.hasChanges() && shown.conflicts.isEmpty() && !shown.skipped;
+    }
+
+    FakeGoogle& google;
+};
+
+// An uncertain contact is never posted again by itself. After a discard, the user can.
+void discardedContact()
+{
+    for (const auto choice : {Choice::retry, Choice::keepBoth}) {
+        FakeGoogle google(PimKind::contacts);
+        GoogleSync sync(google);
+        sync.add({{"firstName", "Maybe"}});
+        google.fault = FakeGoogle::Fault::refuse;
+        CHECK(sync.apply().skipped.size() == 1 && google.posts == 1);
+        google.fault = FakeGoogle::Fault::none;
+        CHECK(sync.apply().skipped.size() == 1 && google.posts == 1);
+        sync.edit({{"note", "Edited"}});
+        CHECK(sync.apply().skipped.size() == 1 && google.posts == 1);
+        sync.choose(Choice::discard);
+        CHECK(google.posts == 1);
+        if (choice == Choice::keepBoth) google.records["people/other"] = contact("people/other", "rev1", "Maybe");
+        sync.choose(choice);
+        CHECK(google.posts == 2 && sync.settled());
+        const auto notes = google.records["people/made2"].value("biographies").toArray();
+        CHECK(notes.first().toObject().value("value") == "Edited");
+        CHECK(google.records.size() == (choice == Choice::keepBoth ? 2 : 1));
+    }
+}
+
+// The event was created without a reply and then deleted in Google.
+void cancelledEvent()
+{
+    for (const int goneStatus : {0, 410}) {
+        for (const bool bare : {false, true}) {
+            FakeGoogle google(PimKind::calendar);
+            google.goneStatus = goneStatus;
+            GoogleSync sync(google);
+            sync.add({{"summary", "Lunch"}, {"date", "2026-03-02"}, {"startTime", "12:00"}, {"endTime", "13:00"}});
+            google.fault = FakeGoogle::Fault::lose;
+            sync.apply(Status::retryLater);
+            google.fault = FakeGoogle::Fault::none;
+            CHECK(google.records.size() == 1);
+            auto& event = google.records.first();
+            // Google only promises the ID of a deleted event.
+            if (bare) event = {{"id", event["id"]}};
+            event["status"] = "cancelled";
+            const auto outcome = sync.apply();
+            CHECK(outcome.skipped.size() == 1 && outcome.skipped[0].contains("deleted in Google") && google.posts == 1);
+            sync.choose(Choice::discard);
+            CHECK(!sync.preview().hasChanges());
+            sync.choose(Choice::retry);
+            CHECK(google.posts == 2 && google.records.size() == 2 && sync.settled());
+        }
+    }
+}
+
+// A record that arrived without a reply isn't sent twice when Google can't be read before the retry.
+void failedRetryRead()
+{
+    for (const auto kind : {PimKind::contacts, PimKind::calendar}) {
+        FakeGoogle google(kind);
+        GoogleSync sync(google);
+        if (kind == PimKind::contacts) sync.add({{"firstName", "Once"}});
+        else sync.add({{"summary", "Once"}, {"date", "2026-03-02"}, {"startTime", "12:00"}, {"endTime", "13:00"}});
+        google.fault = FakeGoogle::Fault::lose;
+        sync.apply(Status::retryLater);
+        google.fault = FakeGoogle::Fault::none;
+        // The lists don't have it yet, so only the read before the write can find it.
+        google.hidden = true;
+        google.lists = 0;
+        const auto shown = sync.preview();
+        CHECK(shown.toDesktop == 1);
+        google.lists = 0;
+        google.brokenList = kind == PimKind::contacts ? 2 : 0;
+        google.brokenRead = kind == PimKind::calendar;
+        Outcome outcome;
+        CHECK(applySync(sync.profile, sync.source, *google.provider, false, shown.ticket, outcome).status == Status::ok);
+        CHECK(outcome.skipped.size() == 1 && google.posts == 1);
+        google.brokenList = 0;
+        google.lists = 0;
+        const auto again = sync.preview();
+        CHECK(again.toDesktop == 1 && again.items[0].options.size() == 1);
+        google.lists = 0;
+        outcome = {};
+        CHECK(applySync(sync.profile, sync.source, *google.provider, false, again.ticket, outcome).status == Status::ok);
+        CHECK(outcome.completed == 1 && google.posts == 1 && google.records.size() == 1);
+        google.hidden = false;
+        CHECK(sync.settled());
+    }
+}
+
 void fallBackOverlap()
 {
     for (const auto offset : {"-06:00", "-07:00"}) {
@@ -301,7 +631,12 @@ int main(int argc, char** argv)
     application.setApplicationName("google-pim");
     contacts();
     preserveAddresses();
+    contactSlots();
+    refusedCreate();
     calendar();
+    discardedContact();
+    cancelledEvent();
+    failedRetryRead();
     fallBackOverlap();
     oauth();
 }

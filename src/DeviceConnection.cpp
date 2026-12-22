@@ -1,8 +1,11 @@
 #include "DeviceConnection.h"
+#include "HandheldCheck.h"
 #include "PalmNetwork.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <utility>
 
 #include <QNetworkDatagram>
 #include <QTcpSocket>
@@ -18,6 +21,15 @@ constexpr quint16 palmPort = 14238;
 constexpr quint16 activeSyncWakeupPort = 5679;
 constexpr quint16 airSyncPort = 26675;
 constexpr int airSyncChannels = 6;
+
+Handheld toHandheld(const ConnectedHandheld& connected) {
+    return {QString::fromStdString(connected.deviceKey), handheldName(connected.name)};
+}
+}
+
+QString handheldName(const std::string& name) {
+    const auto text = QString::fromStdString(name);
+    return text.contains(QChar::ReplacementCharacter) ? QString::fromLatin1(name.data(), qsizetype(name.size())) : text;
 }
 
 DeviceConnection::DeviceConnection(quint16 activeSyncPort, QObject* parent)
@@ -32,17 +44,26 @@ DeviceConnection::~DeviceConnection() {
     stop();
 }
 
-QString DeviceConnection::start(Mode next, const QString& profile, const QString& serialPort,
+QString DeviceConnection::start(Mode next, const SyncTarget& target, const QString& serialPort,
                                 const QHostAddress& host, const QHostAddress& peer) {
     if (timer.isActive()) return tr("A connection is already open.");
-    if (profile.isEmpty()) return tr("Select a sync profile.");
+    if (target.profile.isEmpty()) return tr("Select a sync profile.");
     mode = next;
     device = peer;
     auto& manager = SyncManager::Get();
     auto options = manager.Options();
-    options.profile = profile.toStdString();
+    options.profile = target.profile.toStdString();
     options.askPartnership = mode == Mode::activeSync;
     manager.Configure(options);
+    {
+        std::lock_guard lock(handheldMutex);
+        expected = target.expected;
+        current = {};
+        questionOpen = stopping = accepted = replaced = false;
+    }
+    SetHandheldCheck({target.profileId, target.profilePcId,
+        [this](const ConnectedHandheld& handheld, const std::function<bool()>& keepAlive) { return admit(handheld, keepAlive); },
+        [this](const ConnectedHandheld& handheld) { assigned(handheld); }});
 
     if (mode == Mode::palmSerial) {
 #ifdef FRONDLY_SERIAL
@@ -96,6 +117,11 @@ QString DeviceConnection::start(Mode next, const QString& profile, const QString
 void DeviceConnection::stop() {
     const bool running = timer.isActive();
     timer.stop();
+    {
+        std::lock_guard lock(handheldMutex);
+        stopping = true;
+    }
+    handheldAnswered.notify_all();
     for (auto* server : {&listener, &airListener}) {
         server->close();
         while (server->hasPendingConnections()) delete server->nextPendingConnection();
@@ -108,9 +134,70 @@ void DeviceConnection::stop() {
     channels.clear();
     palm.Stop();
     active.reset();
+    SetHandheldCheck({});
+    if (running) reportHandheld();
     activeChannels = 0;
     asked = false;
     if (running) emit stopped();
+}
+
+bool DeviceConnection::admit(const ConnectedHandheld& found, const std::function<bool()>& keepAlive) {
+    std::unique_lock lock(handheldMutex);
+    accepted = false;
+    const auto handheld = toHandheld(found);
+    if (expected.key.isEmpty() || handheld.key == expected.key) return true;
+    connected = handheld;
+    answer.reset();
+    ++question;
+    questionOpen = true;
+    while (!answer && !stopping) {
+        lock.unlock();
+        const bool alive = keepAlive();
+        lock.lock();
+        if (!alive) {
+            answer = false;
+            break;
+        }
+        handheldAnswered.wait_for(lock, std::chrono::milliseconds(100), [this] { return answer || stopping; });
+    }
+    questionOpen = false;
+    accepted = !stopping && answer.value_or(false);
+    return accepted;
+}
+
+void DeviceConnection::assigned(const ConnectedHandheld& found) {
+    std::lock_guard lock(handheldMutex);
+    // One serial session can take several HotSyncs, so the next one is checked against this handheld.
+    expected = current = toHandheld(found);
+    replaced |= accepted;
+}
+
+void DeviceConnection::answerHandheld(bool use) {
+    {
+        std::lock_guard lock(handheldMutex);
+        if (!questionOpen || question != shownQuestion || answer) return;
+        answer = use;
+    }
+    handheldAnswered.notify_all();
+}
+
+Handheld DeviceConnection::handheld() const {
+    std::lock_guard lock(handheldMutex);
+    return current;
+}
+
+// Passes the engine thread's question and result on to the UI.
+void DeviceConnection::reportHandheld() {
+    std::unique_lock lock(handheldMutex);
+    const auto open = questionOpen && !answer ? question : 0;
+    const bool changed = open != shownQuestion, wasShown = shownQuestion;
+    shownQuestion = open;
+    const auto wanted = expected, found = connected, chosen = current;
+    const bool chose = std::exchange(replaced, false);
+    lock.unlock();
+    if (changed && wasShown) emit handheldQuestionClosed();
+    if (chose) emit handheldReplaced(chosen);
+    if (changed && open) emit handheldQuestion(wanted, found);
 }
 
 void DeviceConnection::accept(QTcpServer& server, bool airSync) {
@@ -196,6 +283,7 @@ void DeviceConnection::poll() {
         emit statusChanged(tr("The handheld disconnected."));
         return;
     }
+    reportHandheld();
     if (status.stage == "partnership-question" && !asked) {
         asked = true;
         emit partnershipRequested();

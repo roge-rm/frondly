@@ -337,6 +337,9 @@ bool decodeItem(icalcomponent* item, PimKind kind, PimRecord& record, QString& e
             set(record, "completionDate", done.date.toString(Qt::ISODate));
         }
     }
+    // A server can email the guests when a handheld edit or delete reaches it.
+    if (property(item, ICAL_ATTENDEE_PROPERTY))
+        return fail(error, "The calendar item has guests. Edit it on the desktop.");
     return readRepeat(item, start, record, error) && readAlarm(item, record, error);
 }
 

@@ -6,6 +6,7 @@
 #include <QStandardPaths>
 
 #include "AppWindow.h"
+#include "Theme.h"
 #include "sync/SyncManager.h"
 
 int main(int argc, char** argv) {
@@ -16,6 +17,7 @@ int main(int argc, char** argv) {
     app.setApplicationDisplayName("Frondly");
     app.setDesktopFileName("com.rm.frondly");
     app.setWindowIcon(QIcon(":/icons/frondly.png"));
+    theme::apply(app);
 
     QCommandLineParser parser;
     parser.addHelpOption();

@@ -11,6 +11,9 @@
 
 #include <algorithm>
 
+#include "PimContactSlots.h"
+#include "PimMatch.h"
+#include "PimRecordText.h"
 #include "sync/SyncStore.h"
 
 namespace frondly::pim {
@@ -136,13 +139,32 @@ QString identity(const PimRecord& record) {
     return value.trimmed().normalized(QString::NormalizationForm_C).toCaseFolded();
 }
 
-QString describe(const PimRecord& record) {
+QString title(const PimRecord& record) {
+    if (excluded(record)) return record.secret ? tr("Private record") : tr("Archived record");
+    QString value;
+    switch (record.kind) {
+        case PimKind::contacts:
+            value = (field(record, "firstName") + ' ' + field(record, "lastName")).simplified();
+            for (const auto* key : {"company", "phone1", "phone2", "phone3", "phone4", "phone5"})
+                if (value.isEmpty()) value = field(record, key);
+            break;
+        case PimKind::calendar:
+            value = field(record, "summary");
+            if (!value.isEmpty() && !field(record, "date").isEmpty())
+                value = QStringLiteral("%1, %2").arg(value, field(record, "date"));
+            break;
+        case PimKind::tasks: value = field(record, "summary"); break;
+        case PimKind::memos: value = field(record, "text").trimmed().section('\n', 0, 0); break;
+    }
+    value = value.simplified();
+    return value.isEmpty() ? tr("Unnamed record") : value.left(200);
+}
+
+QString describe(const PimRecord& record, const PimRecord* other) {
     if (record.deleted) return tr("Deleted");
-    QStringList fields;
-    if (!record.category.empty()) fields << tr("Category: %1").arg(QString::fromStdString(record.category));
-    for (const auto& [key, value] : record.fields)
-        if (!value.empty()) fields << QStringLiteral("%1: %2").arg(QString::fromStdString(key), QString::fromStdString(value));
-    return fields.isEmpty() ? tr("Empty record") : fields.join('\n');
+    if (excluded(record)) return title(record);
+    const auto text = recordText(record, other);
+    return text.isEmpty() ? tr("Empty record") : text;
 }
 
 class Ledger {
@@ -194,18 +216,29 @@ class Ledger {
 };
 
 struct Change {
-    enum class Action { import, exportRecord, removeLocal, removeRemote, checkpoint };
+    enum class Action { import, exportRecord, removeLocal, removeRemote, checkpoint, park };
     Action action;
     qint64 local{};
     QString remote;
+    bool retry{};  // Sends an unconfirmed write again.
+    bool whole{};  // Replaces the other side instead of adding the edits since the last sync.
+    bool again{};  // Adds a record back that was deleted on the desktop.
+    bool sent{};   // The desktop has the pending write, so that is the version both sides agree on.
 };
 
-struct Plan {
-    Preview preview;
-    QMap<qint64, PimRecord> local;
-    QMap<QString, RemoteRecord> remote;
-    QList<Change> changes;
-    Collection collection;
+// Changes that would do something to one record, together with how the preview shows it.
+struct Entry {
+    Item item;
+    std::optional<Change> change;
+    QHash<int, Change> choices;
+    bool overPalmLimits{};
+};
+
+// Two unlinked records that may be the same one.
+struct Pair {
+    QString key;
+    qint64 local{};
+    QString remote;
 };
 
 PimRecord mergeRemote(PimRecord local, const QJsonObject& previous, const PimRecord& remote);
@@ -247,70 +280,59 @@ bool fitsPalm(const PimRecord& record) {
     return true;
 }
 
-void skipUnrepresentableImports(const Profile& profile, Ledger& ledger, Plan& plan) {
-    if (!plan.preview.toFrondly) return;
-    const auto assignments = ledger.library.Assignments();
-    const auto assignedPalm = [&](const frondSync::Assignment& assignment) {
-        return palmAssignment(assignment, profile);
-    };
-    if (profile.hasOnlyWindowsMobile && profile.hasOnlyWindowsMobile(ledger.store.PcId()) &&
-        std::none_of(assignments.begin(), assignments.end(), assignedPalm)) return;
-
-    CategoryNames localNames;
-    for (const auto& record : plan.local)
-        if (!record.deleted && !record.archived && !record.category.empty())
-            localNames.insert(QString::fromStdString(record.category));
-    QList<CategoryNames> knownCategories{localNames};
-    for (const auto& assignment : assignments) {
-        if (!assignedPalm(assignment)) continue;
-        for (const auto& name : palmDatabases(plan.collection.kind)) {
-            const auto stored = backupCategories(ledger, assignment.deviceKey, name.toStdString());
-            if (stored) knownCategories.append(localNames | *stored);
+// Keeps imports within what a Palm can store. Does nothing for a profile with only Windows Mobile handhelds.
+class PalmLimits {
+ public:
+    void open(const Profile& profile, Ledger& ledger, PimKind kind, const QMap<qint64, PimRecord>& local) {
+        const auto assignments = ledger.library.Assignments();
+        const auto assignedPalm = [&](const frondSync::Assignment& assignment) {
+            return palmAssignment(assignment, profile);
+        };
+        if (profile.hasOnlyWindowsMobile && profile.hasOnlyWindowsMobile(ledger.store.PcId()) &&
+            std::none_of(assignments.begin(), assignments.end(), assignedPalm)) return;
+        active = true;
+        CategoryNames localNames;
+        for (const auto& record : local)
+            if (!record.deleted && !record.archived && !record.category.empty())
+                localNames.insert(QString::fromStdString(record.category));
+        known = {localNames};
+        for (const auto& assignment : assignments) {
+            if (!assignedPalm(assignment)) continue;
+            for (const auto& name : palmDatabases(kind)) {
+                const auto stored = backupCategories(ledger, assignment.deviceKey, name.toStdString());
+                if (stored) known.append(localNames | *stored);
+            }
         }
     }
-    auto current = plan.changes.begin();
-    while (current != plan.changes.end()) {
-        if (current->action != Change::Action::import) {
-            ++current;
-            continue;
-        }
-        const auto& remote = plan.remote[current->remote].record;
-        const auto link = ledger.links.value(sid(current->local)).toObject();
-        const auto record = current->local ? mergeRemote(plan.local.value(current->local), link.value("remoteBase").toObject(), remote)
-                                           : remote;
+
+    bool fits(const PimRecord& record) const {
+        if (!active) return true;
         const auto category = QString::fromStdString(record.category);
-        const bool categoryFits = category.isEmpty() ||
-            std::all_of(knownCategories.cbegin(), knownCategories.cend(), [&](const auto& names) {
-                return names.size() < 15 || names.contains(category);
-            });
-        if (categoryFits && fitsPalm(record)) {
-            if (!category.isEmpty()) for (auto& names : knownCategories) names.insert(category);
-            ++current;
-            continue;
-        }
-        current = plan.changes.erase(current);
-        --plan.preview.toFrondly;
-        ++plan.preview.skipped;
-        ++plan.preview.palmSkipped;
+        return (category.isEmpty() || std::all_of(known.cbegin(), known.cend(), [&](const auto& names) {
+                    return names.size() < 15 || names.contains(category);
+                })) && fitsPalm(record);
     }
-}
 
-void conflict(Plan& plan, const PimRecord* local, const PimRecord* remote, const QString& reason) {
-    plan.preview.conflicts.append({local ? describe(*local) : tr("No matching record"),
-                                   remote ? describe(*remote) : tr("No matching record"), reason});
-}
-
-void add(Plan& plan, Change::Action action, qint64 local, const QString& remote) {
-    using Action = Change::Action;
-    plan.changes.append({action, local, remote});
-    switch (action) {
-        case Action::import: ++plan.preview.toFrondly; break;
-        case Action::exportRecord: ++plan.preview.toDesktop; break;
-        case Action::removeLocal:
-        case Action::removeRemote: ++plan.preview.deletions; break;
-        case Action::checkpoint: ++plan.preview.links; break;
+    bool take(const PimRecord& record) {
+        if (!fits(record)) return false;
+        if (!record.category.empty()) for (auto& names : known) names.insert(QString::fromStdString(record.category));
+        return true;
     }
-}
+
+ private:
+    bool active{};
+    QList<CategoryNames> known;
+};
+
+struct Plan {
+    Preview preview;
+    QMap<qint64, PimRecord> local;
+    QMap<QString, RemoteRecord> remote;
+    QList<Entry> entries;
+    QList<Pair> pairs;
+    PalmLimits limits;
+    Collection collection;
+};
 
 Error load(Provider& provider, const Source& source, Ledger& ledger, Plan& plan) {
     if (stopped()) return fail(tr("Desktop sync stopped."));
@@ -343,166 +365,490 @@ Error load(Provider& provider, const Source& source, Ledger& ledger, Plan& plan)
     return {};
 }
 
-void planLinked(Plan& plan, const PimRecord& record, const RemoteRecord* item, const QJsonObject& link,
-                bool includeDeletions) {
+// The version of a desktop record that would be saved in Frondly.
+PimRecord imported(const Provider& provider, const Collection& collection, const QJsonObject& link,
+                   const PimRecord& local, const PimRecord& remote, bool whole) {
+    if (!local.id) return remote;
+    auto previous = link.value("remoteBase").toObject();
+    if (whole) {
+        auto replaced = desktopFields(local);
+        // Not every source has categories.
+        const auto stored = provider.projected(collection, local);
+        replaced.category = stored ? stored->category : previous.value("category").toString().toStdString();
+        previous = dataOf(replaced);
+    }
+    auto result = mergeRemote(local, previous, remote);
+    result.deleted = false;
+    return result;
+}
+
+class Planner {
+ public:
+    Planner(Plan& plan, Ledger& ledger, const Provider& provider, const QString& scope, bool includeDeletions)
+        : plan(plan), ledger(ledger), provider(provider), scope(scope), includeDeletions(includeDeletions) {}
+
+    Error run() {
+        for (const auto& value : std::as_const(ledger.links)) {
+            const auto link = value.toObject();
+            const auto id = link.value("remote").toString();
+            if (link.value("scope").toString() != scope || id.isEmpty()) continue;
+            if (paired.contains(id)) return fail(tr("The desktop sync history links a record twice."));
+            paired.insert(id);
+        }
+        for (auto it = plan.local.cbegin(); it != plan.local.cend(); ++it) {
+            const auto link = ledger.links.value(sid(it.key())).toObject();
+            if (link.isEmpty()) {
+                if (it->deleted) continue;
+                if (excluded(*it)) {
+                    skip(&*it, nullptr, exclusion(*it));
+                    if (!identity(*it).isEmpty()) reservedNames.insert(identity(*it));
+                } else {
+                    unlinked.append(it.key());
+                }
+            } else if (link.value("scope").toString() != scope) {
+                if (!it->deleted && !identity(*it).isEmpty()) reservedNames.insert(identity(*it));
+            } else if (link.value("remote").toString().isEmpty()) {
+                planCreate(*it, link);
+            } else {
+                const auto item = plan.remote.constFind(link.value("remote").toString());
+                planLinked(*it, item == plan.remote.cend() ? nullptr : &*item, link);
+            }
+        }
+        planUnlinked();
+        return {};
+    }
+
+ private:
     using Action = Change::Action;
-    const QString id = link.value("remote").toString();
-    const auto local = dataOf(record);
-    const auto remote = item ? dataOf(item->record) : QJsonObject{};
-    const auto pending = link.value("pending").toObject();
-    const auto oldLocal = link.value("localBase").toObject();
-    const auto oldRemote = link.value("remoteBase").toObject();
-    const bool localChanged = local != oldLocal;
-    const bool remoteChanged = remote != oldRemote;
-    const bool remoteRevisionChanged = item && item->revision != link.value("revision").toString();
 
-    if (excluded(record) || (item && (!item->supported || excluded(item->record)))) {
-        ++plan.preview.skipped;
-        return;
-    }
-    if (!pending.isEmpty()) {
-        const auto outbound = pending.value("record").toObject();
-        const QString op = pending.value("operation").toString();
-        if (local != outbound) {
-            conflict(plan, &record, item ? &item->record : nullptr, tr("The local record changed before the previous write was confirmed."));
-            return;
-        }
-        if ((op == "update" && item && remote == outbound) || (op == "remove" && !item)) {
-            add(plan, Action::checkpoint, record.id, id);
-            return;
-        }
-        if (op == "create" && id.isEmpty() && plan.collection.writable) {
-            add(plan, Action::exportRecord, record.id, {});
-            return;
-        }
-        if (item && !remoteChanged && !remoteRevisionChanged && !item->revision.isEmpty()) {
-            if (op == "update" && plan.collection.writable) {
-                add(plan, Action::exportRecord, record.id, id);
-                return;
-            }
-            if (op == "remove" && plan.collection.deletable && includeDeletions) {
-                add(plan, Action::removeRemote, record.id, id);
-                return;
-            }
-        }
-        conflict(plan, &record, item ? &item->record : nullptr, tr("A previous desktop write could not be confirmed."));
-        return;
+    static QString exclusion(const PimRecord& record) {
+        return record.secret ? tr("Private records aren't synced.") : tr("Archived records aren't synced.");
     }
 
-    if (!localChanged && !remoteChanged) return;
-    if (record.deleted && !item) {
-        add(plan, Action::checkpoint, record.id, id);
-        return;
+    static QString obstacle(const RemoteRecord& item) {
+        if (!item.supported) return item.problem.isEmpty() ? tr("The handheld can't store this desktop record.") : item.problem;
+        return exclusion(item.record);
     }
-    if (oldRemote.isEmpty()) {
-        conflict(plan, &record, item ? &item->record : nullptr, tr("A previously deleted record reappeared."));
-        return;
+
+    static bool usable(const RemoteRecord& item) { return item.supported && !excluded(item.record); }
+
+    bool same(const PimRecord& local, const PimRecord& remote) const {
+        return sameOnDesktop(provider, plan.collection, local, remote);
     }
-    if (localChanged && remoteChanged) {
-        if (item && local == remote) add(plan, Action::checkpoint, record.id, id);
-        else conflict(plan, &record, item ? &item->record : nullptr, tr("Both versions changed since the last sync."));
-        return;
+
+    bool canUpdate(const RemoteRecord& item) const {
+        return plan.collection.writable && usable(item) && !item.revision.isEmpty();
     }
-    if (!item) {
-        if (includeDeletions) add(plan, Action::removeLocal, record.id, id);
-        else ++plan.preview.skipped;
-        return;
+
+    Entry& add(Item::Action action, const PimRecord* local, const RemoteRecord* item, const QString& reason = {}) {
+        Entry entry;
+        entry.item.action = action;
+        entry.item.key = (local ? sid(local->id) : QString{}) + (local ? QString{} : '|' + item->id);
+        entry.item.name = title(local ? *local : item->record);
+        entry.item.local = local ? describe(*local, item ? &item->record : nullptr) : tr("No matching record");
+        entry.item.external = item ? describe(item->record, local) : tr("No matching record");
+        entry.item.reason = reason;
+        plan.entries.append(std::move(entry));
+        return plan.entries.last();
     }
-    if (!localChanged) {
-        if (record.deleted) conflict(plan, &record, &item->record, tr("The deleted local record changed on the desktop."));
-        else add(plan, Action::import, record.id, id);
-        return;
+
+    Entry& skip(const PimRecord* local, const RemoteRecord* item, const QString& reason) {
+        return add(Item::Action::skip, local, item, reason);
     }
-    if (record.deleted) {
-        if (includeDeletions && plan.collection.deletable && !item->revision.isEmpty() && !remoteRevisionChanged)
-            add(plan, Action::removeRemote, record.id, id);
-        else ++plan.preview.skipped;
-    } else if (plan.collection.writable && !item->revision.isEmpty()) {
-        add(plan, Action::exportRecord, record.id, id);
-    } else {
-        ++plan.preview.skipped;
+
+    static void offer(Entry& entry, Choice choice, const QString& label, Change change, bool deletes = false) {
+        entry.item.options.append({choice, label, deletes});
+        entry.choices.insert(static_cast<int>(choice), std::move(change));
+    }
+
+    static void offerDiscard(Entry& entry, const PimRecord& record) {
+        offer(entry, Choice::discard, tr("Discard"), {Action::park, record.id, {}});
+    }
+
+    // Offers what is possible with a linked record that needs a decision.
+    void decide(const PimRecord& record, const RemoteRecord* item, QString reason) {
+        const QString id = item ? item->id : QString{};
+        const bool deletable = record.deleted ? item && plan.collection.deletable && !item->revision.isEmpty() : !item;
+        if (deletable && !includeDeletions) reason += ' ' + tr("Include deletions is off.");
+        auto& entry = add(Item::Action::conflict, &record, item, reason);
+        if (record.deleted && item) {
+            if (deletable && includeDeletions)
+                offer(entry, Choice::keepFrondly, tr("Keep Frondly, delete on desktop"), {Action::removeRemote, record.id, id}, true);
+            offer(entry, Choice::keepDesktop, tr("Keep desktop, restore in Frondly"),
+                  {Action::import, record.id, id, false, true});
+        } else if (item) {
+            if (canUpdate(*item))
+                offer(entry, Choice::keepFrondly, tr("Keep Frondly"), {Action::exportRecord, record.id, id, false, true});
+            offer(entry, Choice::keepDesktop, tr("Keep desktop"), {Action::import, record.id, id, false, true});
+        } else {
+            if (plan.collection.writable)
+                offer(entry, Choice::keepFrondly, tr("Keep Frondly, add to desktop again"),
+                      {Action::exportRecord, record.id, {}, false, false, true});
+            if (includeDeletions)
+                offer(entry, Choice::keepDesktop, tr("Keep desktop, delete in Frondly"),
+                      {Action::removeLocal, record.id, ledger.links.value(sid(record.id)).toObject().value("remote").toString()}, true);
+        }
+    }
+
+    // A create that was sent without a confirmed reply, or that the user discarded after that.
+    void planCreate(const PimRecord& record, const QJsonObject& link) {
+        const auto pending = link.value("pending").toObject();
+        const auto outbound = recordOf(record.kind, pending.value("record").toObject());
+        const bool discarded = pending.value("discarded").toBool();
+        QStringList found;
+        for (const auto& id : provider.createdIds(plan.collection, pending.value("createKey").toString()))
+            if (plan.remote.contains(id) && !paired.contains(id)) found.append(id);
+        if (found.size() == 1) {
+            const auto& item = plan.remote[found.first()];
+            paired.insert(item.id);
+            if (excluded(record)) skip(&record, &item, exclusion(record));
+            else if (!usable(item)) skip(&record, &item, obstacle(item));
+            else if (same(outbound, item.record))
+                add(Item::Action::link, &record, &item).change = {Action::checkpoint, record.id, item.id, false, false, false, true};
+            else decide(record, &item, tr("The desktop record changed before Frondly could confirm it was added."));
+            return;
+        }
+        if (!discarded || excluded(record) || record.deleted) {
+            if (!discarded) unconfirmed.append(outbound);
+            held.append(found);
+        }
+        if (excluded(record)) {
+            skip(&record, nullptr, exclusion(record));
+        } else if (record.deleted) {
+            if (!discarded) offerDiscard(skip(&record, nullptr, tr("Deleted in Frondly before the desktop confirmed it.")), record);
+        } else if (discarded) {
+            unlinked.append(record.id);
+        } else if (plan.collection.writable) {
+            auto& entry = add(Item::Action::addDesktop, &record, nullptr, tr("The last attempt wasn't confirmed."));
+            entry.change = {Action::exportRecord, record.id, {}, true};
+            offerDiscard(entry, record);
+        } else {
+            offerDiscard(skip(&record, nullptr, tr("The collection is read-only.")), record);
+        }
+    }
+
+    void planLinked(const PimRecord& record, const RemoteRecord* item, const QJsonObject& link) {
+        const QString id = link.value("remote").toString();
+        const auto local = dataOf(record);
+        const auto remote = item ? dataOf(item->record) : QJsonObject{};
+        const auto oldRemote = link.value("remoteBase").toObject();
+        const bool localChanged = local != link.value("localBase").toObject();
+        const bool remoteChanged = remote != oldRemote;
+        const bool remoteRevisionChanged = item && item->revision != link.value("revision").toString();
+        if (excluded(record)) return void(skip(&record, item, exclusion(record)));
+        if (item && !usable(*item)) return void(skip(&record, item, obstacle(*item)));
+
+        const auto pending = link.value("pending").toObject();
+        bool retry = false;
+        if (!pending.isEmpty()) {
+            const auto outbound = pending.value("record").toObject();
+            const bool removing = pending.value("operation").toString() == "remove";
+            if (removing ? !item : item && same(recordOf(record.kind, outbound), item->record)) {
+                add(Item::Action::link, &record, item).change = {Action::checkpoint, record.id, id, false, false, false, true};
+                return;
+            }
+            // An edit made after the discard counts as a new change.
+            if (local == outbound && pending.value("discarded").toBool() && item && !remoteChanged) {
+                auto& entry = skip(&record, item, tr("You discarded this change."));
+                if (!removing && canUpdate(*item))
+                    offer(entry, Choice::retry, tr("Send again"), {Action::exportRecord, record.id, id});
+                if (removing && includeDeletions && plan.collection.deletable && !item->revision.isEmpty() && !remoteRevisionChanged)
+                    offer(entry, Choice::retry, tr("Delete on desktop"), {Action::removeRemote, record.id, id}, true);
+                offer(entry, Choice::keepDesktop, removing ? tr("Keep desktop, restore in Frondly") : tr("Keep desktop"),
+                      {Action::import, record.id, id, false, true});
+                return;
+            }
+            retry = local == outbound;
+        }
+
+        if (!localChanged && !remoteChanged) return;
+        if (record.deleted && !item) {
+            add(Item::Action::link, &record, item).change = {Action::checkpoint, record.id, id};
+            return;
+        }
+        if (oldRemote.isEmpty()) return decide(record, item, tr("A deleted record came back."));
+        if (localChanged && remoteChanged) {
+            if (item && !record.deleted && same(record, item->record))
+                add(Item::Action::link, &record, item).change = {Action::checkpoint, record.id, id};
+            else decide(record, item, record.deleted ? tr("Deleted in Frondly and changed on the desktop.")
+                                      : item ? tr("Changed in both places.")
+                                             : tr("Changed in Frondly and deleted on the desktop."));
+            return;
+        }
+        if (!item) {
+            if (includeDeletions) add(Item::Action::deleteLocal, &record, item).change = {Action::removeLocal, record.id, id};
+            else skip(&record, item, tr("Deleted on the desktop. Include deletions is off."));
+            return;
+        }
+        if (!localChanged) {
+            if (record.deleted) decide(record, item, tr("Deleted in Frondly and changed on the desktop."));
+            else add(Item::Action::changeLocal, &record, item).change = {Action::import, record.id, id};
+            return;
+        }
+        Entry* entry = nullptr;
+        if (record.deleted) {
+            if (!plan.collection.deletable || item->revision.isEmpty())
+                return void(skip(&record, item, tr("Deleted in Frondly. This collection doesn't take deletions.")));
+            if (!includeDeletions) return void(skip(&record, item, tr("Deleted in Frondly. Include deletions is off.")));
+            if (remoteRevisionChanged)
+                return void(skip(&record, item, tr("Deleted in Frondly, but the desktop has a newer version.")));
+            entry = &add(Item::Action::deleteDesktop, &record, item);
+            entry->change = {Action::removeRemote, record.id, id};
+        } else {
+            if (!canUpdate(*item)) return void(skip(&record, item, tr("The collection is read-only.")));
+            entry = &add(Item::Action::changeDesktop, &record, item);
+            entry->change = {Action::exportRecord, record.id, id};
+        }
+        if (!retry) return;
+        entry->change->retry = true;
+        entry->item.reason = tr("The last attempt wasn't confirmed.");
+        offerDiscard(*entry, record);
+    }
+
+    void planUnlinked() {
+        QMap<QString, QStringList> remoteNames;
+        QSet<QString> waiting;
+        QSet<QString> sentNames;
+        QSet<QString> waitingNames;
+        QList<PimRecord> sent;
+        for (const auto& record : std::as_const(unconfirmed)) {
+            sentNames.insert(identity(record));
+            sent.append(provider.projected(plan.collection, record).value_or(record));
+        }
+        for (const auto& [id, item] : plan.remote.asKeyValueRange()) {
+            if (paired.contains(id)) continue;
+            bool mayBeSent = held.contains(id) || sentNames.contains(identity(item.record));
+            for (const auto& record : std::as_const(sent)) mayBeSent = mayBeSent || (usable(item) && sameRecord(record, item.record));
+            if (mayBeSent) {
+                waiting.insert(id);
+                waitingNames.insert(identity(item.record));
+            } else remoteNames[identity(item.record)].append(id);
+        }
+
+        QMap<qint64, QStringList> candidates;
+        QMap<QString, QList<qint64>> equals;
+        QMap<qint64, QStringList> equalTo;
+        for (const auto localId : std::as_const(unlinked)) {
+            const auto& local = plan.local[localId];
+            const auto stored = provider.projected(plan.collection, local);
+            auto possible = remoteNames.value(identity(local));
+            // A record without a name gets one on the desktop.
+            if (stored && identity(*stored) != identity(local)) possible += remoteNames.value(identity(*stored));
+            possible.sort();
+            candidates.insert(localId, possible);
+            if (!stored || desktopFields(local).fields.empty()) continue;
+            for (const auto& id : std::as_const(possible)) {
+                if (!usable(plan.remote[id]) || !sameRecord(*stored, plan.remote[id].record)) continue;
+                equals[id].append(localId);
+                equalTo[localId].append(id);
+            }
+        }
+        QMap<qint64, QString> matched;
+        for (auto it = equalTo.cbegin(); it != equalTo.cend(); ++it) {
+            // Identical copies only pair up by themselves when both sides have as many.
+            const auto& copies = equals[it->first()];
+            if (copies.size() == it->size() && copies.contains(it.key())) matched.insert(it.key(), it->at(copies.indexOf(it.key())));
+        }
+        const auto taken = matched.values();
+        QSet<QString> contested;
+        for (const auto localId : std::as_const(unlinked)) {
+            const auto& local = plan.local[localId];
+            if (matched.contains(localId)) {
+                const auto& item = plan.remote[matched[localId]];
+                add(Item::Action::link, &local, &item).change = {Action::checkpoint, localId, item.id};
+                continue;
+            }
+            QStringList possible;
+            for (const auto& id : std::as_const(candidates[localId])) if (!taken.contains(id)) possible.append(id);
+            for (const auto& id : std::as_const(possible)) {
+                contested.insert(id);
+                offerPair(local, plan.remote[id], equalTo.value(localId).contains(id));
+            }
+            if (!possible.isEmpty()) continue;
+            const auto link = ledger.links.value(sid(localId)).toObject();
+            if (!link.isEmpty()) {
+                auto& entry = skip(&local, nullptr, tr("You discarded this change. Check that it isn't on the desktop."));
+                if (plan.collection.writable)
+                    offer(entry, Choice::retry, tr("Send again"), {Action::exportRecord, localId, {}});
+            } else if (waitingNames.contains(identity(local))) {
+                skip(&local, nullptr, tr("Waiting for an unconfirmed record with the same name."));
+            } else if (plan.collection.writable) {
+                add(Item::Action::addDesktop, &local, nullptr).change = {Action::exportRecord, localId, {}};
+            } else {
+                skip(&local, nullptr, tr("The collection is read-only."));
+            }
+        }
+        for (const auto& [id, item] : plan.remote.asKeyValueRange()) {
+            if (paired.contains(id) || contested.contains(id) || taken.contains(id)) continue;
+            if (!usable(item)) skip(nullptr, &item, obstacle(item));
+            else if (waiting.contains(id)) skip(nullptr, &item, tr("May be a record Frondly is still waiting to confirm."));
+            else if (reservedNames.contains(identity(item.record)))
+                skip(nullptr, &item, tr("Frondly has a private record or one from another source with this name."));
+            else add(Item::Action::addLocal, nullptr, &item).change = {Action::import, 0, id};
+        }
+    }
+
+    void offerPair(const PimRecord& local, const RemoteRecord& item, bool equal) {
+        auto& entry = add(Item::Action::conflict, &local, &item,
+                          !usable(item) ? tr("The desktop has a similar record. %1").arg(obstacle(item))
+                          : equal ? tr("Both sides have the same record more than once.")
+                                  : tr("The desktop has a similar record."));
+        entry.item.key += '|' + item.id;
+        plan.pairs.append({entry.item.key, local.id, item.id});
+        if (usable(item)) {
+            if (equal) {
+                offer(entry, Choice::link, tr("Link them"), {Action::checkpoint, local.id, item.id});
+            } else {
+                if (canUpdate(item))
+                    offer(entry, Choice::keepFrondly, tr("Same record, keep Frondly"),
+                          {Action::exportRecord, local.id, item.id, false, true});
+                offer(entry, Choice::keepDesktop, tr("Same record, keep desktop"), {Action::import, local.id, item.id, false, true});
+            }
+        }
+        if (usable(item) || plan.collection.writable)
+            offer(entry, Choice::keepBoth, tr("Keep both"), {Action::exportRecord, local.id, {}});
+    }
+
+    Plan& plan;
+    Ledger& ledger;
+    const Provider& provider;
+    const QString scope;
+    const bool includeDeletions;
+    QSet<QString> paired;
+    QSet<QString> reservedNames;
+    QList<qint64> unlinked;
+    QList<PimRecord> unconfirmed;
+    QStringList held;
+};
+
+PimRecord imported(const Provider& provider, const Plan& plan, const Ledger& ledger, const Change& change) {
+    return imported(provider, plan.collection, ledger.links.value(sid(change.local)).toObject(),
+                    plan.local.value(change.local), plan.remote.value(change.remote).record, change.whole);
+}
+
+void applyPalmLimits(const Provider& provider, const Ledger& ledger, Plan& plan) {
+    for (auto& entry : plan.entries) {
+        if (!entry.change || entry.change->action != Change::Action::import ||
+            plan.limits.take(imported(provider, plan, ledger, *entry.change))) continue;
+        entry.change.reset();
+        entry.item.action = Item::Action::skip;
+        entry.item.reason = tr("Exceeds Palm limits.");
+        entry.overPalmLimits = true;
+    }
+    for (auto& entry : plan.entries) {
+        const auto choice = static_cast<int>(Choice::keepDesktop);
+        const auto found = entry.choices.constFind(choice);
+        if (found == entry.choices.cend() || found->action != Change::Action::import ||
+            plan.limits.fits(imported(provider, plan, ledger, *found))) continue;
+        entry.choices.remove(choice);
+        entry.item.options.removeIf([](const Option& option) { return option.choice == Choice::keepDesktop; });
+        entry.item.reason += ' ' + tr("The desktop version exceeds Palm limits.");
+    }
+}
+
+void count(Plan& plan) {
+    using Shown = Item::Action;
+    auto& preview = plan.preview;
+    for (const auto& entry : std::as_const(plan.entries)) {
+        switch (entry.item.action) {
+            case Shown::addLocal:
+            case Shown::changeLocal: ++preview.toFrondly; break;
+            case Shown::addDesktop:
+            case Shown::changeDesktop: ++preview.toDesktop; break;
+            case Shown::deleteLocal:
+            case Shown::deleteDesktop: ++preview.deletions; break;
+            case Shown::link: ++preview.links; break;
+            case Shown::skip:
+                ++preview.skipped;
+                preview.palmSkipped += entry.overPalmLimits;
+                break;
+            case Shown::conflict: break;
+        }
+        (entry.item.action == Shown::conflict ? preview.conflicts : preview.items).append(entry.item);
     }
 }
 
 Error planSync(const Profile& profile, Provider& provider, const Source& source, Ledger& ledger,
                bool includeDeletions, Plan& plan) {
     if (const auto error = load(provider, source, ledger, plan); error.status != Status::ok) return error;
-    using Action = Change::Action;
-    const QString scope = sourceKey(source);
-    QSet<QString> paired;
-    bool pendingCreation = false;
-    QMap<QString, QList<qint64>> localNames;
-    QMap<QString, QList<QString>> remoteNames;
-    QSet<QString> reservedNames;
-    QList<qint64> localUnlinked;
-    for (auto it = plan.local.cbegin(); it != plan.local.cend(); ++it) {
-        const auto localId = sid(it.key());
-        const auto link = ledger.links.value(localId).toObject();
-        if (!link.isEmpty()) {
-            if (link.value("scope").toString() == scope) {
-                const auto id = link.value("remote").toString();
-                if (!id.isEmpty() && paired.contains(id)) return fail(tr("The desktop sync history links a record twice."));
-                if (!id.isEmpty()) paired.insert(id);
-                else pendingCreation = true;
-                const auto remote = plan.remote.constFind(id);
-                planLinked(plan, it.value(), remote == plan.remote.cend() ? nullptr : &remote.value(), link, includeDeletions);
-            } else if (!it->deleted && !identity(it.value()).isEmpty()) {
-                reservedNames.insert(identity(it.value()));
-            }
-            continue;
-        }
-        if (it->deleted) continue;
-        if (excluded(it.value())) {
-            ++plan.preview.skipped;
-            if (!identity(it.value()).isEmpty()) reservedNames.insert(identity(it.value()));
-            continue;
-        }
-        localUnlinked.append(it.key());
-        localNames[identity(it.value())].append(it.key());
-    }
-    for (const auto& [id, item] : plan.remote.asKeyValueRange())
-        if (!paired.contains(id)) remoteNames[identity(item.record)].append(id);
-    QSet<QString> initialCollisions;
-    for (const auto localId : localUnlinked) {
-        const auto& local = plan.local[localId];
-        const auto name = identity(local);
-        const auto possible = remoteNames.value(name);
-        if (!possible.isEmpty()) {
-            for (const auto& id : possible) initialCollisions.insert(id);
-            const RemoteRecord* remote = possible.size() == 1 ? &plan.remote[possible.first()] : nullptr;
-            if (remote && !name.isEmpty() && remote->supported && !excluded(remote->record) &&
-                localNames.value(name).size() == 1 && dataOf(local) == dataOf(remote->record)) {
-                add(plan, Action::checkpoint, localId, remote->id);
-            } else {
-                conflict(plan, &local, remote ? &remote->record : nullptr, tr("An unpaired desktop record may describe the same item."));
-            }
-        } else if (plan.collection.writable) {
-            add(plan, Action::exportRecord, localId, {});
-        } else {
-            ++plan.preview.skipped;
-        }
-    }
-    for (auto it = plan.remote.cbegin(); it != plan.remote.cend(); ++it) {
-        if (paired.contains(it.key()) || initialCollisions.contains(it.key())) continue;
-        // A create may have reached the desktop without its reply. Resolve it before importing unmatched records.
-        if (pendingCreation || reservedNames.contains(identity(it->record)) || !it->supported || excluded(it->record))
-            ++plan.preview.skipped;
-        else add(plan, Action::import, 0, it.key());
-    }
+    plan.limits.open(profile, ledger, plan.collection.kind, plan.local);
+    if (const auto error = Planner(plan, ledger, provider, sourceKey(source), includeDeletions).run(); error.status != Status::ok)
+        return error;
+    applyPalmLimits(provider, ledger, plan);
+    count(plan);
 
-    skipUnrepresentableImports(profile, ledger, plan);
     QJsonArray locals, remotes, planned;
     for (const auto& [id, record] : plan.local.asKeyValueRange())
         locals.append(QJsonObject{{"id", sid(id)}, {"revision", sid(record.revision)}, {"data", dataOf(record)}});
     for (const auto& [id, item] : plan.remote.asKeyValueRange())
         remotes.append(QJsonObject{{"id", id}, {"revision", item.revision}, {"supported", item.supported},
                                    {"data", dataOf(item.record)}});
-    for (const auto& change : plan.changes)
-        planned.append(QJsonObject{{"action", static_cast<int>(change.action)}, {"local", sid(change.local)},
-                                   {"remote", change.remote}});
+    for (const auto& entry : std::as_const(plan.entries)) {
+        QJsonArray options;
+        for (const auto& option : entry.item.options) options.append(static_cast<int>(option.choice));
+        planned.append(QJsonObject{{"action", static_cast<int>(entry.item.action)}, {"key", entry.item.key}, {"options", options}});
+    }
     plan.preview.ticket = hash({{"source", encodeSource(source)}, {"links", ledger.links}, {"local", locals},
                                 {"remote", remotes}, {"planned", planned}, {"deletions", includeDeletions},
                                 {"write", plan.collection.writable}, {"delete", plan.collection.deletable}});
+    return {};
+}
+
+// Turns the plan and the choices into the changes to make. Nothing has been written yet.
+Error resolve(const Provider& provider, const Ledger& ledger, Plan& plan, const Choices& choices, QList<Change>& changes,
+              QStringList& skipped) {
+    // The preview checked each choice alone. Together they can still need too many Palm categories.
+    const auto append = [&](const Change& change) {
+        if (change.action != Change::Action::import || plan.limits.take(imported(provider, plan, ledger, change)))
+            changes.append(change);
+        else skipped.append(tr("%1: %2").arg(title(plan.remote.value(change.remote).record), tr("Exceeds Palm limits.")));
+    };
+    QSet<QString> unused(choices.keyBegin(), choices.keyEnd());
+    QSet<qint64> joinedLocal;
+    QSet<QString> joinedRemote;
+    QMap<QString, Pair> pairs;
+    for (const auto& pair : std::as_const(plan.pairs)) pairs.insert(pair.key, pair);
+    for (const auto& entry : std::as_const(plan.entries)) {
+        const auto chosen = choices.constFind(entry.item.key);
+        if (chosen == choices.cend()) {
+            if (entry.change) changes.append(*entry.change);
+            continue;
+        }
+        const auto change = entry.choices.constFind(static_cast<int>(*chosen));
+        if (change == entry.choices.cend()) break;
+        unused.remove(entry.item.key);
+        if (*chosen == Choice::keepBoth) continue;
+        if (pairs.contains(entry.item.key)) {
+            if (joinedLocal.contains(change->local) || joinedRemote.contains(change->remote))
+                return fail(tr("Two of the choices use the same record. Preview the records again."), Status::conflict);
+            joinedLocal.insert(change->local);
+            joinedRemote.insert(change->remote);
+        }
+        append(*change);
+    }
+    if (!unused.isEmpty())
+        return fail(tr("A choice no longer fits its record. Preview the records again."), Status::conflict);
+
+    // A record is separate once each similar record is either another one or taken.
+    QMap<qint64, bool> separateLocal;
+    QMap<QString, bool> separateRemote;
+    for (const auto& pair : std::as_const(plan.pairs)) {
+        const bool chosen = choices.contains(pair.key) && choices.value(pair.key) == Choice::keepBoth;
+        const bool localDone = chosen || joinedRemote.contains(pair.remote);
+        const bool remoteDone = chosen || joinedLocal.contains(pair.local);
+        separateLocal[pair.local] = separateLocal.value(pair.local, true) && localDone;
+        separateRemote[pair.remote] = separateRemote.value(pair.remote, true) && remoteDone;
+    }
+    for (const auto& pair : std::as_const(plan.pairs)) {
+        if (!choices.contains(pair.key) || choices.value(pair.key) != Choice::keepBoth) continue;
+        if (separateLocal.take(pair.local) && !joinedLocal.contains(pair.local) && plan.collection.writable)
+            changes.append({Change::Action::exportRecord, pair.local, {}});
+        const auto& item = plan.remote[pair.remote];
+        if (separateRemote.take(pair.remote) && !joinedRemote.contains(pair.remote) && item.supported && !excluded(item.record))
+            append({Change::Action::import, 0, pair.remote});
+    }
+    // A write that keeps failing can't hold up the others.
+    std::stable_partition(changes.begin(), changes.end(), [](const Change& change) { return !change.retry; });
     return {};
 }
 
@@ -514,96 +860,140 @@ QJsonObject checkpoint(const QString& scope, const PimRecord& local, const QStri
 
 PimRecord mergeRemote(PimRecord local, const QJsonObject& previous, const PimRecord& remote) {
     const auto before = recordOf(remote.kind, previous);
-    for (const auto& [key, value] : before.fields) local.fields.erase(key);
-    for (const auto& [key, value] : remote.fields) local.fields[key] = value;
+    const bool contact = remote.kind == PimKind::contacts;
+    if (contact) importContactSlots(local, before, remote);
+    for (const auto& [key, value] : before.fields)
+        if (!contact || !isContactSlot(key)) local.fields.erase(key);
+    for (const auto& [key, value] : remote.fields)
+        if (!contact || !isContactSlot(key)) local.fields[key] = value;
     for (const auto& [key, value] : before.extras) local.extras.erase(key);
     for (const auto& [key, value] : remote.extras) local.extras[key] = value;
     if (local.category == before.category || !remote.category.empty()) local.category = remote.category;
     return local;
 }
 
-Error changeLocal(Ledger& ledger, const QString& scope, const Change& change, PimRecord local, const RemoteRecord* remote) {
+Error changedLocally() {
+    return fail(tr("The Frondly record changed after the preview."), Status::conflict);
+}
+
+Error changeLocal(Provider& provider, const Plan& plan, Ledger& ledger, const QString& scope, const Change& change,
+                  PimRecord local, const RemoteRecord* remote) {
     std::string error;
     if (!ledger.store.BeginPimChange(error)) return fail(error);
-    if (change.action == Change::Action::import) {
-        const auto link = ledger.links.value(sid(local.id)).toObject();
-        local = local.id ? mergeRemote(std::move(local), link.value("remoteBase").toObject(), remote->record) : remote->record;
-        local.id = change.local;
-        if (!ledger.store.SavePimRecord(local, error)) {
-            ledger.store.RollBackPimChange();
-            return fail(error);
-        }
-    } else if (change.action == Change::Action::removeLocal) {
-        if (!ledger.store.DeletePimRecord(local.id, local.revision, error)) {
-            ledger.store.RollBackPimChange();
-            return fail(error);
-        }
-        local.deleted = true;
-    } else {
-        const auto fresh = ledger.store.FindPimRecord(local.id);
-        if (!fresh || fresh->revision != local.revision) {
-            ledger.store.RollBackPimChange();
-            return fail(tr("The local record changed after the preview."), Status::conflict);
-        }
-    }
-    const auto key = sid(local.id);
-    ledger.links.insert(key, checkpoint(scope, local, change.remote, remote));
-    if (const auto failure = ledger.save(); failure.status != Status::ok) {
+    const auto rollBack = [&](const Error& failure) {
         ledger.store.RollBackPimChange();
         return failure;
+    };
+    if (change.local) {
+        const auto fresh = ledger.store.FindPimRecord(change.local);
+        if (!fresh || fresh->revision != local.revision) return rollBack(changedLocally());
     }
-    if (!ledger.store.CommitPimChange(error)) {
-        ledger.store.RollBackPimChange();
-        return fail(error);
+    auto key = sid(local.id);
+    auto link = ledger.links.value(key).toObject();
+    const auto original = link;
+    if (change.action == Change::Action::park) {
+        auto pending = link.value("pending").toObject();
+        pending.insert("discarded", true);
+        link.insert("pending", pending);
+    } else {
+        if (change.action == Change::Action::import) {
+            local = imported(provider, plan, ledger, change);
+            local.id = change.local;
+            if (!ledger.store.SavePimRecord(local, error)) return rollBack(fail(error));
+        } else if (change.action == Change::Action::removeLocal) {
+            if (!ledger.store.DeletePimRecord(local.id, local.revision, error)) return rollBack(fail(error));
+            local.deleted = true;
+        } else if (change.sent) {
+            local = recordOf(local.kind, link.value("pending").toObject().value("record").toObject());
+        }
+        link = checkpoint(scope, local, change.remote, remote);
+        if (!change.local) key = sid(local.id);
     }
-    return {};
+    ledger.links.insert(key, link);
+    auto failure = ledger.save();
+    if (failure.status == Status::ok && !ledger.store.CommitPimChange(error)) failure = fail(error);
+    if (failure.status == Status::ok) return {};
+    if (original.isEmpty()) ledger.links.remove(key);
+    else ledger.links.insert(key, original);
+    return rollBack(failure);
+}
+
+// True if the desktop can't have the write from this attempt or an earlier one.
+bool notWritten(Status status, bool create, bool retry) {
+    switch (status) {
+        case Status::rejected: return true;
+        case Status::unsupported:
+        case Status::unauthorized:
+        case Status::unavailable: return !create || !retry;
+        case Status::conflict: return !create;
+        default: return false;
+    }
 }
 
 Error changeRemote(Provider& provider, const Collection& collection, Ledger& ledger, const QString& scope,
                    const Change& change, const PimRecord& local, const RemoteRecord* remote, QSet<QString>& known) {
     const auto fresh = ledger.store.FindPimRecord(local.id);
-    if (!fresh || fresh->revision != local.revision)
-        return fail(tr("The local record changed after the preview."), Status::conflict);
+    if (!fresh || fresh->revision != local.revision) return changedLocally();
     const auto key = sid(local.id);
-    auto link = ledger.links.value(key).toObject();
-    const auto prior = link.value("pending").toObject();
+    const auto original = ledger.links.value(key).toObject();
+    const auto last = original.value("pending").toObject();
+    // Adding a record again after a discard is a new create, with a new key and the current record.
+    const bool discardedCreate = change.remote.isEmpty() && last.value("discarded").toBool();
+    const bool renew = original.isEmpty() || change.again || discardedCreate ||
+                       original.value("remote").toString() != change.remote;
+    const auto prior = renew ? QJsonObject{} : last;
+    const bool whole = change.whole || prior.value("whole").toBool();
     WriteRequest request;
-    request.record = local;
     request.id = change.remote;
     request.expectedRevision = remote ? remote->revision : QString{};
+    request.retry = !prior.isEmpty();
     if (change.action == Change::Action::removeRemote) request.operation = WriteRequest::Operation::remove;
     else if (!request.id.isEmpty()) request.operation = WriteRequest::Operation::update;
     else request.createKey = prior.value("createKey").toString(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    const bool create = request.operation == WriteRequest::Operation::create;
+    // A repeated create has to match the first one. Later edits follow once it is confirmed.
+    const auto sent = create && request.retry ? recordOf(local.kind, prior.value("record").toObject()) : local;
+    request.record = sent;
+    if (request.operation == WriteRequest::Operation::update && remote && local.kind == PimKind::contacts &&
+        !exportContactSlots(request.record, whole ? remote->record : recordOf(local.kind, original.value("localBase").toObject()),
+                            remote->record))
+        return {Status::unsupported, tr("This desktop contact has no room for another phone, email or address. Edit it on the desktop.")};
     const QString operation = request.operation == WriteRequest::Operation::remove ? QStringLiteral("remove")
-                              : request.operation == WriteRequest::Operation::update ? QStringLiteral("update")
-                              : QStringLiteral("create");
-    if (link.isEmpty()) link = checkpoint(scope, local, change.remote, remote);
-    link.insert("pending", QJsonObject{{"operation", operation}, {"record", dataOf(local)}, {"createKey", request.createKey}});
+                              : create ? QStringLiteral("create") : QStringLiteral("update");
+    auto link = original;
+    if (renew) {
+        link = checkpoint(scope, sent, change.remote, remote);
+        // The two sides still differ until the write is confirmed.
+        if (!create) link.insert("localBase", QJsonObject{});
+    }
+    QJsonObject pending{{"operation", operation}, {"record", dataOf(sent)}, {"createKey", request.createKey}};
+    if (whole) pending.insert("whole", true);
+    link.insert("pending", pending);
     ledger.links.insert(key, link);
     if (const auto failure = ledger.save(); failure.status != Status::ok) return failure;
     RemoteRecord result;
     const auto written = provider.write(collection, request, result);
     if (written.status != Status::ok) {
-        if (written.status == Status::unsupported) {
-            if (!prior.isEmpty()) return written;
-            if (request.operation == WriteRequest::Operation::create) ledger.links.remove(key);
-            else {
-                link.remove("pending");
-                ledger.links.insert(key, link);
-            }
-            if (const auto failure = ledger.save(); failure.status != Status::ok) return failure;
+        if (!notWritten(written.status, create, request.retry)) return written;
+        if (original.isEmpty() || (create && !renew)) {
+            ledger.links.remove(key);
+        } else {
+            link = original;
+            if (!renew) link.remove("pending");
+            ledger.links.insert(key, link);
         }
+        if (const auto failure = ledger.save(); failure.status != Status::ok) return failure;
         return written;
     }
     if (result.id.isEmpty() || (!request.id.isEmpty() && result.id != request.id) ||
         (request.id.isEmpty() && known.contains(result.id)))
-        return fail(tr("The desktop source returned a conflicting record ID."));
+        return fail(tr("The desktop source returned a conflicting record ID."), Status::unconfirmed);
     if (request.operation == WriteRequest::Operation::remove) {
-        ledger.links.insert(key, checkpoint(scope, local, result.id, nullptr));
+        ledger.links.insert(key, checkpoint(scope, sent, result.id, nullptr));
     } else {
         if (result.record.kind != collection.kind || result.record.deleted || !result.supported)
-            return fail(tr("The desktop source could not confirm the saved record."));
-        ledger.links.insert(key, checkpoint(scope, local, result.id, &result));
+            return fail(tr("The desktop source could not confirm the saved record."), Status::unconfirmed);
+        ledger.links.insert(key, checkpoint(scope, sent, result.id, &result));
         known.insert(result.id);
     }
     return ledger.save();
@@ -650,33 +1040,43 @@ Error previewSync(const Profile& selected, const Source& source, Provider& provi
 }
 
 Error applySync(const Profile& selected, const Source& source, Provider& provider, bool includeDeletions,
-                const QString& ticket, Outcome& result) {
+                const QString& ticket, Outcome& result, const Choices& choices) {
     Ledger ledger;
     if (const auto error = ledger.open(selected); error.status != Status::ok) return error;
     Plan plan;
     if (const auto error = planSync(selected, provider, source, ledger, includeDeletions, plan); error.status != Status::ok) return error;
     if (ticket.isEmpty() || plan.preview.ticket != ticket)
         return fail(tr("The records changed after the preview. Preview them again."), Status::conflict);
+    QList<Change> changes;
+    if (const auto error = resolve(provider, ledger, plan, choices, changes, result.skipped); error.status != Status::ok) return error;
     const auto scope = sourceKey(source);
     QSet<QString> known;
-    for (const auto& value : ledger.links) {
+    for (const auto& value : std::as_const(ledger.links)) {
         const auto link = value.toObject();
         if (link.value("scope").toString() == scope) known.insert(link.value("remote").toString());
     }
-    for (const auto& change : plan.changes) {
+    int unconfirmed = 0;
+    for (const auto& change : std::as_const(changes)) {
         if (stopped()) return fail(tr("Desktop sync stopped."));
         const auto remote = plan.remote.constFind(change.remote);
         const RemoteRecord* item = remote != plan.remote.cend() ? &remote.value() : nullptr;
         const auto local = plan.local.value(change.local);
         const bool outbound = change.action == Change::Action::exportRecord || change.action == Change::Action::removeRemote;
         const auto error = outbound ? changeRemote(provider, plan.collection, ledger, scope, change, local, item, known)
-                                    : changeLocal(ledger, scope, change, local, item);
-        if (error.status == Status::unsupported) {
-            result.skipped.append(error.message);
-            continue;
+                                    : changeLocal(provider, plan, ledger, scope, change, local, item);
+        switch (error.status) {
+            case Status::ok: ++result.completed; break;
+            case Status::unconfirmed:
+                // The server is likely in trouble when several records in a run end up like this.
+                if (++unconfirmed == 3) return error;
+                [[fallthrough]];
+            case Status::unsupported:
+            case Status::rejected:
+            case Status::conflict:
+                result.skipped.append(tr("%1: %2").arg(title(change.local || !item ? local : item->record), error.message));
+                break;
+            default: return error;
         }
-        if (error.status != Status::ok) return error;
-        ++result.completed;
     }
     return {};
 }

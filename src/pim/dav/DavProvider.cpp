@@ -175,7 +175,47 @@ struct HttpResponse {
     QByteArray etag;
     QUrl url;
     Error error;
+    bool sent{true};
 };
+
+// The server never saw the request.
+bool notSent(QNetworkReply::NetworkError error)
+{
+    return error == QNetworkReply::ConnectionRefusedError || error == QNetworkReply::HostNotFoundError ||
+           error == QNetworkReply::SslHandshakeFailedError || error == QNetworkReply::ProxyConnectionRefusedError ||
+           error == QNetworkReply::ProxyNotFoundError;
+}
+
+// Sorts the reply to a PUT or DELETE that the server didn't accept.
+Error refusal(const HttpResponse& response)
+{
+    const int code = response.status;
+    auto error = response.error;
+    if (!code) {
+        error.status = response.sent ? Status::retryLater : Status::unavailable;
+    } else if (code == 401 || code == 407) {
+        error.status = Status::unauthorized;
+    } else if (code == 429) {
+        error.status = Status::unavailable;
+    } else if (code == 404 || code == 410) {
+        error = {Status::conflict, translate("The DAV object no longer exists.")};
+    } else if (code == 412) {
+        error.status = Status::conflict;
+    } else if (code == 408 || (code >= 502 && code <= 504)) {
+        error.status = Status::retryLater;
+    } else if (code >= 500 || code < 300) {
+        error.status = Status::unconfirmed;
+    } else {
+        error = {Status::rejected, translate("The DAV server refused this record (HTTP %1).").arg(code)};
+    }
+    return error;
+}
+
+QUrl createdUrl(const QUrl& collection, PimKind kind, const QUuid& uid)
+{
+    return directory(collection).resolved(QUrl(uid.toString(QUuid::WithoutBraces) +
+                                               (kind == PimKind::contacts ? QStringLiteral(".vcf") : QStringLiteral(".ics"))));
+}
 
 class DavProvider final : public Provider {
 public:
@@ -193,6 +233,8 @@ public:
     Error collections(QString& accountId, QList<Collection>& result) override;
     Error snapshot(const Collection& collection, Snapshot& result) override;
     Error write(const Collection& collection, const WriteRequest& request, RemoteRecord& result) override;
+    std::optional<frondSync::PimRecord> projected(const Collection& collection, const frondSync::PimRecord& record) const override;
+    QStringList createdIds(const Collection& collection, const QString& createKey) const override;
 
 private:
     HttpResponse request(const QByteArray& method, QUrl url, const QByteArray& data = {},
@@ -246,6 +288,7 @@ HttpResponse DavProvider::request(const QByteArray& method, QUrl url, const QByt
         if (!reply->isFinished()) wait.exec(QEventLoop::ExcludeUserInputEvents);
         receive();
         outcome.url = url;
+        outcome.sent = !notSent(reply->error());
         outcome.status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         outcome.etag = reply->rawHeader("ETag");
         const auto next = reply->attribute(QNetworkRequest::RedirectionTargetAttribute).toUrl();
@@ -418,7 +461,11 @@ Error DavProvider::read(const Collection& collection, const QUrl& resource, Remo
     result.supported = collection.kind == PimKind::contacts ? decodeVCard(response.body, result.record, decodeError)
                        : decodeICalendar(response.body, collection.kind, result.record, decodeError);
     // Keep revisions for reporting, while refusing writes without a strong validator.
-    if (!strongTag(response.etag) || result.revision.toUtf8() != response.etag) result.supported = false;
+    if (result.supported && (!strongTag(response.etag) || result.revision.toUtf8() != response.etag)) {
+        result.supported = false;
+        decodeError = translate("The DAV server gave no usable revision.");
+    }
+    if (!result.supported) result.problem = decodeError;
     if (payload) *payload = response.body;
     return {};
 }
@@ -477,41 +524,60 @@ Error DavProvider::snapshot(const Collection& collection, Snapshot& result)
     return {};
 }
 
+std::optional<frondSync::PimRecord> DavProvider::projected(const Collection& collection,
+                                                           const frondSync::PimRecord& record) const
+{
+    QString error;
+    frondSync::PimRecord result;
+    const auto uid = QStringLiteral("frondly");
+    const bool stored = collection.kind == PimKind::contacts
+        ? decodeVCard(encodeVCard(record, uid, {}, error), result, error)
+        : decodeICalendar(encodeICalendar(record, uid, {}, error), collection.kind, result, error);
+    return stored ? std::optional(result) : std::nullopt;
+}
+
+QStringList DavProvider::createdIds(const Collection& collection, const QString& createKey) const
+{
+    const auto uid = QUuid::fromString(createKey);
+    const auto url = collectionUrl(collection);
+    if (uid.isNull() || !url.isValid()) return {};
+    return {urlId(createdUrl(url, collection.kind, uid))};
+}
+
 Error DavProvider::write(const Collection& collection, const WriteRequest& operation, RemoteRecord& result)
 {
     const auto url = collectionUrl(collection);
-    if (!trusted(url)) return {Status::failed, translate("The DAV collection address is invalid.")};
+    if (!trusted(url)) return {Status::rejected, translate("The DAV collection address is invalid.")};
     const bool create = operation.operation == WriteRequest::Operation::create;
     const bool remove = operation.operation == WriteRequest::Operation::remove;
     if (!remove && operation.record.kind != collection.kind)
         return {Status::unsupported, translate("The record kind does not match the DAV collection.")};
     if ((!remove && !collection.writable) || (remove && !collection.deletable))
-        return {Status::unauthorized, translate("The DAV collection does not allow this write.")};
+        return {Status::unsupported, translate("The DAV collection does not allow this write.")};
     const auto uid = QUuid::fromString(operation.createKey);
     const bool addressBook = collection.kind == PimKind::contacts;
-    auto resource = create ? directory(url).resolved(QUrl(uid.toString(QUuid::WithoutBraces) +
-                          (addressBook ? QStringLiteral(".vcf") : QStringLiteral(".ics"))))
-                          : QUrl::fromEncoded(operation.id.toLatin1(), QUrl::StrictMode);
+    const auto resource = create ? createdUrl(url, collection.kind, uid)
+                                 : QUrl::fromEncoded(operation.id.toLatin1(), QUrl::StrictMode);
     const auto expected = operation.expectedRevision.toUtf8();
     if (!trusted(resource) || !directChild(url, resource) || (create && uid.isNull()) ||
         (!create && !strongTag(expected)))
         return {Status::conflict, translate("The DAV operation has no safe resource address or revision.")};
     if (remove) {
         const auto response = request("DELETE", resource, {}, {}, {}, expected);
-        if (response.status == 404 || response.status == 410 || response.error.status == Status::ok) {
+        if (response.status == 404 || response.status == 410 || (response.status >= 200 && response.status < 300)) {
             result = {};
             result.id = urlId(resource);
             result.record.kind = collection.kind;
             result.record.deleted = true;
             return {};
         }
-        return response.error;
+        return refusal(response);
     }
     QByteArray previous;
     if (!create) {
         RemoteRecord original;
         const auto error = read(collection, resource, original, &previous);
-        if (error.status != Status::ok) return error;
+        if (error.status != Status::ok) return beforeWrite(error, operation.retry);
         if (!original.supported) return {Status::unsupported, translate("The DAV object cannot be updated without losing data.")};
         if (original.revision != operation.expectedRevision)
             return {Status::conflict, translate("The DAV object changed before Frondly could update it.")};
@@ -524,25 +590,35 @@ Error DavProvider::write(const Collection& collection, const WriteRequest& opera
         return {Status::unsupported, failed.isEmpty() ? translate("This record cannot be represented on the DAV server.") : failed};
     const auto contentType = addressBook ? "text/vcard; charset=utf-8" : "text/calendar; charset=utf-8";
     const auto response = request("PUT", resource, bytes, contentType, {}, create ? QByteArray{} : expected, create);
-    if (create && response.status == 412) {
+    if (response.status < 200 || response.status >= 300) {
+        auto refused = refusal(response);
+        if (create && (response.status == 404 || response.status == 410)) refused.status = Status::rejected;
+        const bool definite = refused.status == Status::rejected;
+        // An attempt whose reply was lost can already be stored. Qt can also send a request again on a new connection.
+        if (response.status != 412 && !(definite && create && operation.retry)) return refused;
+        RemoteRecord current;
         QByteArray stored;
-        auto error = read(collection, resource, result, &stored);
-        if (error.status != Status::ok) return error;
-        const auto storedUid = addressBook ? vCardUid(stored) : iCalendarUid(stored, collection.kind);
+        auto error = read(collection, resource, current, &stored);
+        if (error.status == Status::conflict) return refused;
+        if (error.status != Status::ok) return create ? afterWrite(error) : refused;
+        const auto uidOf = [&](const QByteArray& text) {
+            return addressBook ? vCardUid(text) : iCalendarUid(text, collection.kind);
+        };
         frondSync::PimRecord proposed;
         const bool readable = addressBook ? decodeVCard(bytes, proposed, failed)
                             : decodeICalendar(bytes, collection.kind, proposed, failed);
-        // A previous attempt may have succeeded even though its acknowledgement was lost.
-        if (result.supported && readable && storedUid == stable && proposed.fields == result.record.fields &&
-            proposed.category == result.record.category && proposed.secret == result.record.secret)
+        if (current.supported && readable && uidOf(stored) == uidOf(bytes) && proposed.fields == current.record.fields &&
+            proposed.category == current.record.category && proposed.secret == current.record.secret) {
+            result = current;
             return {};
+        }
+        if (!create) return refused;
         return {Status::conflict, translate("A different DAV object already occupies the reserved address.")};
     }
-    if (response.error.status != Status::ok) return response.error;
-    auto error = read(collection, resource, result);
+    auto error = afterWrite(read(collection, resource, result));
     if (error.status == Status::ok && (!result.supported ||
         (strongTag(response.etag) && result.revision.toUtf8() != response.etag)))
-        return {Status::conflict, translate("The DAV server stored an object that Frondly cannot verify.")};
+        return {Status::unconfirmed, translate("The DAV server stored an object that Frondly cannot verify.")};
     return error;
 }
 }  // namespace

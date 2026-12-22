@@ -17,6 +17,7 @@ struct SavedDevice {
     qint64 profileId{};
     uint32_t profilePcId{};
     QDateTime lastSync;
+    Handheld handheld;  // empty until the first sync
 };
 
 QList<SavedDevice> loadDevices(const QString& syncRoot);
@@ -26,3 +27,6 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
 QString deviceConnectionName(DeviceConnection::Mode mode);
 
 QString deviceProfileName(frondSync::SyncLibrary& library, const SavedDevice& device);
+// The saved handheld, or for a device without one, the only one of its kind assigned to the profile.
+Handheld expectedHandheld(frondSync::SyncLibrary& library, const QString& syncRoot, const SavedDevice& device);
+QString handheldQuestionText(const QString& device, const QString& profile, const Handheld& expected, const Handheld& connected);

@@ -408,7 +408,33 @@
                  message.empty() || message[0] != 0x93) {
 --- a/ActiveSync.cpp
 +++ b/ActiveSync.cpp
-@@ -284,7 +284,7 @@
+@@ -1,6 +1,7 @@
+ #include "ActiveSync.h"
+ #include "ActiveSyncFiles.h"
+ #include "ActiveSyncPartnership.h"
++#include "HandheldCheck.h"
+ 
+ #include <algorithm>
+ #include <cstdio>
+@@ -45,6 +46,7 @@
+ 
+ struct DeviceInfo {
+     std::string guid;
++    std::vector<uint16_t> name;  // zero-terminated
+     uint32_t partner{0};
+ };
+ 
+@@ -73,6 +75,9 @@
+         info.guid.push_back(digits[data[i] >> 4]);
+         info.guid.push_back(digits[data[i] & 15]);
+     }
++    for (size_t i = 0; i < nameLength; ++i)
++        info.name.push_back(uint16_t(data[28 + i * 2] | data[29 + i * 2] << 8));
++    info.name.push_back(0);
+     info.partner = Get32(data.data() + pos + 12);
+     pos += 20;
+     for (unsigned i = 0; i < 2; ++i) {
+@@ -284,7 +289,7 @@
          status = {};
          status.syncs = count;
          status.state = SyncStatus::State::syncing;
@@ -417,7 +443,52 @@
          status.stage = "connecting";
      });
      running = true;
-@@ -376,8 +376,7 @@
+@@ -341,8 +346,11 @@
+         // machine cannot send files into an arbitrary profile.
+         const auto machine = options.machineKey.empty() ? std::string() : MachineDeviceKey(options.machineKey);
+         const auto assigned = library.FindAssignment(machine);
+-        const auto chosen = !options.profile.empty() ? library.FindProfile(options.profile)
+-                                                    : assigned ? library.FindProfile(assigned->profileId) : std::nullopt;
++        const auto check = CurrentHandheldCheck();
++        const auto chosen = check.profileId ? FindCheckedProfile(library, check, options.profile, error)
++                          : !options.profile.empty() ? library.FindProfile(options.profile)
++                          : assigned ? library.FindProfile(assigned->profileId) : std::nullopt;
++        if (!chosen && check.profileId) throw std::runtime_error(error);
+         if (!chosen) throw std::runtime_error("Assign a sync profile to this device first.");
+         ProfileSyncLock lock;
+         if (!lock.Acquire(library.Root(), chosen->id, error)) throw std::runtime_error(error);
+@@ -351,10 +359,26 @@
+             throw std::runtime_error("The sync profile changed.");
+         SyncProfile profile;
+         if (!profile.Open(library.ProfilePath(*confirmed), error)) throw std::runtime_error(error);
++        if (check.profilePcId && profile.PcId() != check.profilePcId)
++            throw std::runtime_error("The sync profile " + options.profile + " was replaced.");
+         const auto info = Connect(control, rapi);
+         const auto key = machine.empty() ? "winmo:" + info.guid : machine;
+ 
+         auto client = OpenRapi(rapi);
++        const auto deviceName = Utf8(info.name.data());
++        if (check.admit) {
++            // Reading the version keeps RAPI in use and shows when the device has gone.
++            auto lastCall = Clock::now();
++            const auto keepAlive = [&] {
++                if (pipes[0]->Ended() || pipes[1]->Ended()) return false;
++                if (Clock::now() - lastCall < std::chrono::milliseconds(handheldKeepAliveMs)) return true;
++                if (!FrondRapiReady(client.get())) return false;
++                lastCall = Clock::now();
++                return true;
++            };
++            if (!check.admit({key, deviceName}, keepAlive))
++                throw std::runtime_error(pipes[0]->Ended() || pipes[1]->Ended() ? "Windows Mobile disconnected." : "Sync cancelled.");
++        }
+ 
+         const auto current = library.FindAssignment(key);
+         if (assigned && (!current || current->profileId != assigned->profileId))
+@@ -373,11 +397,11 @@
+             connected.generation = made->generation;  // so FinishAssignment after pairing finds the new row
+         }
+         manager.Update([&](SyncStatus& status) { status.profile = confirmed->name; });
++        if (check.assigned) check.assigned({key, deviceName});
  
          // A device that has never chosen gets a partnership on its first sync, as desktop
          // ActiveSync's setup does; without one the guest's ActiveSync shows no sync at all.
@@ -427,7 +498,7 @@
          auto pairing = profile.ActiveSyncPairing(key);
          bool partnershipMissing = false, paired = false, guest = false;
          std::string pairingNote;
-@@ -391,13 +390,16 @@
+@@ -391,13 +415,16 @@
                  pairing = profile.ActiveSyncPairing(key);
              }
          }
@@ -445,7 +516,7 @@
              }
          }
          if (pairing == "requested") {
-@@ -447,7 +449,7 @@
+@@ -447,7 +474,7 @@
          auto queue = profile.PendingInstalls(key);
          queue.erase(std::remove_if(queue.begin(), queue.end(), [](const auto& item) { return item.target != "cab"; }), queue.end());
          int sent = 0;
@@ -454,3 +525,119 @@
          // overlapping installs. The next queued CAB can be sent by the next sync.
          if (!queue.empty()) {
              const auto& item = queue.front();
+--- a/HotSync.cpp
++++ b/HotSync.cpp
+@@ -1,7 +1,10 @@
+ #include "HotSync.h"
++#include "HandheldCheck.h"
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <ctime>
++#include <mutex>
+ #include <random>
+ 
+ #include "PalmConduit.h"
+@@ -35,6 +38,9 @@
+     return std::uniform_int_distribution<uint32_t>(1, 0xfffffffe)(generator);
+ }
+ 
++std::mutex handheldCheckMutex;
++HandheldCheck handheldCheck;
++
+ class Failure {
+    public:
+     explicit Failure(std::string why) : why(std::move(why)) {}
+@@ -83,15 +89,19 @@
+     bool CloseDbEx() const { return (sys.romVersion >> 24) >= 3; }
+ 
+     // Picks the profile and device key, making the user on a new handheld.
+-    void Identify(const std::string& root) {
++    void Identify(const std::string& root, const std::atomic<bool>* stop) {
+         std::string error;
++        const auto check = CurrentHandheldCheck();
+         if (!library.Open(root, error)) throw Failure(error);
+         const bool newUser = !user.userId || user.name.empty();
+         auto keyFor = [&](const UserInfo& u) {
+             return options.machineKey.empty() ? "palm:" + Hex(u.userId) + ":" + u.name : MachineDeviceKey(options.machineKey);
+         };
+         std::optional<ProfileInfo> chosen;
+-        if (!options.profile.empty()) {
++        if (check.profileId) {
++            chosen = FindCheckedProfile(library, check, options.profile, error);
++            if (!chosen) throw Failure(error);
++        } else if (!options.profile.empty()) {
+             chosen = library.FindProfile(options.profile);
+             if (!chosen) {
+                 ProfileInfo made;
+@@ -115,7 +125,28 @@
+             throw Failure("The sync profile was changed");
+         info = *current;
+         if (!profile.Open(library.ProfilePath(info), error)) throw Failure(error);
++        if (check.profilePcId && profile.PcId() != check.profilePcId) {
++            profile.Close();
++            throw Failure("The sync profile " + options.profile + " was replaced.");
++        }
+         result.profile = info.name;
++        if (check.admit) {
++            // The handheld waits for the desktop's next request, so ask it the time now and then.
++            using Clock = std::chrono::steady_clock;
++            auto lastCall = Clock::now();
++            const auto keepAlive = [&] {
++                if ((stop && *stop) || !link.error.empty()) return false;
++                if (Clock::now() - lastCall < std::chrono::milliseconds(handheldKeepAliveMs)) return true;
++                uint32_t time = 0;
++                if (dlp.GetSysDateTime(time) < 0) return false;
++                lastCall = Clock::now();
++                return true;
++            };
++            if (!check.admit({newUser ? std::string() : keyFor(user), newUser ? std::string() : user.name}, keepAlive)) {
++                profile.Close();  // keeps the failure out of the profile's log
++                throw Failure(link.error.empty() ? "Sync cancelled." : link.error);
++            }
++        }
+         if (newUser) {
+             // A new or hard-reset handheld: name it and give it an ID, as Palm Desktop does
+             // once the user picks a name.
+@@ -135,6 +166,7 @@
+             assignment.userId = user.userId;
+             if (!library.RememberAssignmentUser(assignment, error)) throw Failure(error);
+         }
++        if (check.assigned) check.assigned({result.deviceKey, user.name});
+         result.fast = user.lastSyncPc == profile.PcId() && !assignment.slowNext && !newUser;
+         manager.Update([&](SyncStatus& s) { s.profile = info.name, s.user = user.name; });
+         Log(std::string(newUser ? "New user " : "HotSync with ") + user.name + " over " + TransportName(transport) +
+@@ -431,6 +463,24 @@
+ 
+ }  // namespace
+ 
++void SetHandheldCheck(HandheldCheck check) {
++    std::lock_guard lock(handheldCheckMutex);
++    handheldCheck = std::move(check);
++}
++
++HandheldCheck CurrentHandheldCheck() {
++    std::lock_guard lock(handheldCheckMutex);
++    return handheldCheck;
++}
++
++std::optional<ProfileInfo> FindCheckedProfile(SyncLibrary& library, const HandheldCheck& check, const std::string& name,
++                                              std::string& error) {
++    const auto found = library.FindProfile(check.profileId);
++    if (!found) return error = "The sync profile " + name + " was deleted.", std::nullopt;
++    if (found->name != name) return error = "The sync profile " + name + " was renamed to " + found->name + ".", std::nullopt;
++    return found;
++}
++
+ HotSyncResult RunHotSync(PacketLink& link, const SyncOptions& options, const std::string& root, Transport transport,
+                          SyncManager& manager, const std::atomic<bool>* stop) {
+     Session s(link, options, manager, transport);
+@@ -438,7 +488,7 @@
+         s.Stage("user");
+         Must(s.dlp.ReadSysInfo(s.sys), s.dlp, "Reading the handheld's system info");
+         Must(s.dlp.ReadUserInfo(s.user), s.dlp, "Reading the handheld's user");
+-        s.Identify(root);
++        s.Identify(root, stop);
+         s.Install();
+         s.SyncPersonalData();
+         s.SyncVendorConduits(stop);

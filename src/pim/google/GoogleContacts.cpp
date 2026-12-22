@@ -4,6 +4,9 @@
 #include <QDate>
 #include <QJsonArray>
 
+#include <algorithm>
+#include <iterator>
+
 namespace frondly::pim::google {
 namespace {
 
@@ -105,8 +108,15 @@ Error putPhonePatch(const QJsonObject& current, const PimRecord& previous, const
     }
     if (!changed) return {};
 
-    const auto oldPhones = current.value(phones).toArray();
-    const auto oldEmails = current.value(emails).toArray();
+    // Slots count only the entries contactRecord() reads.
+    const auto filled = [&](const char* list) {
+        QJsonArray result;
+        for (const auto& item : current.value(list).toArray())
+            if (!item.toObject().value("value").toString().isEmpty()) result.append(item);
+        return result;
+    };
+    const auto oldPhones = filled(phones);
+    const auto oldEmails = filled(emails);
     if (oldPhones.size() + oldEmails.size() > 7)
         return {Status::unsupported, tr("This Google contact has extra phone or email entries. Edit them in Google.")};
 
@@ -172,6 +182,11 @@ Error putAddressPatch(const QJsonObject& current, const PimRecord& previous, con
         // The API does not distinguish a generated formatted value from a value the user set.
         if (!prior.value("formattedValue").toString().isEmpty())
             return {Status::unsupported, tr("Edit this Google contact’s formatted address in Google.")};
+        // An address type or country code alone isn't an address.
+        const auto kept = [&](const char* key) { return !address.value(key).toString().isEmpty(); };
+        if (!kept("poBox") && !kept("extendedAddress") &&
+            std::none_of(std::begin(addressParts), std::end(addressParts), [&](const auto& part) { return kept(part.google); }))
+            address = {};
         while (result.size() <= index) result.append(QJsonObject{});
         result.replace(index, address);
     }

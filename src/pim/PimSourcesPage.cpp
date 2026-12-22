@@ -9,20 +9,24 @@
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QHBoxLayout>
+#include <QHeaderView>
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
-#include <QListWidget>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QThread>
+#include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 
 #include <atomic>
 #include <memory>
+
+#include "Theme.h"
 
 #ifdef FRONDLY_PIM_EVOLUTION
 #include "evolution/EvolutionProvider.h"
@@ -91,12 +95,36 @@ QString summary(const Preview& changes) {
     return text;
 }
 
+QString actionText(const Item& item) {
+    switch (item.action) {
+        case Item::Action::addLocal: return tr("Add to Frondly");
+        case Item::Action::changeLocal: return tr("Change in Frondly");
+        case Item::Action::deleteLocal: return tr("Delete in Frondly");
+        case Item::Action::addDesktop: return tr("Add to desktop");
+        case Item::Action::changeDesktop: return tr("Change on desktop");
+        case Item::Action::deleteDesktop: return tr("Delete on desktop");
+        case Item::Action::link: return tr("Link");
+        case Item::Action::conflict: return tr("Conflict");
+        case Item::Action::skip: return tr("Skip");
+    }
+    return {};
+}
+
+// Scrolling the list must not change a choice under the pointer.
+class ChoiceBox : public QComboBox {
+ public:
+    using QComboBox::QComboBox;
+
+ protected:
+    void wheelEvent(QWheelEvent* event) override { event->ignore(); }
+};
+
 }  // namespace
 
-SourcesPage::SourcesPage(QWidget* parent) : QFrame(parent) {
-    setObjectName("card");
+SourcesPage::SourcesPage(QWidget* parent) : QWidget(parent) {
     auto* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(26, 23, 26, 23);
+    layout->setContentsMargins(0, 12, 0, 0);
+    layout->setSpacing(10);
     profileLabel = label({}, this);
     profileLabel->setObjectName("muted");
     layout->addWidget(profileLabel);
@@ -110,6 +138,10 @@ SourcesPage::SourcesPage(QWidget* parent) : QFrame(parent) {
     kindBox->addItem(tr("Memos"), static_cast<int>(PimKind::memos));
     form->addRow(tr("Records"), kindBox);
     selectedLabel = label({}, this);
+    // Long names wrap over the full width.
+    auto selectedPolicy = selectedLabel->sizePolicy();
+    selectedPolicy.setHorizontalPolicy(QSizePolicy::Expanding);
+    selectedLabel->setSizePolicy(selectedPolicy);
     form->addRow(tr("Current source"), selectedLabel);
     providerBox = new QComboBox(this);
     providerBox->setObjectName("pimProvider");
@@ -166,7 +198,7 @@ SourcesPage::SourcesPage(QWidget* parent) : QFrame(parent) {
 
     auto* actions = new QHBoxLayout;
     previewButton = new QPushButton(tr("Preview desktop sync…"), this);
-    previewButton->setObjectName("primary");
+    theme::setMainAction(previewButton);
     actions->addWidget(previewButton);
     deletionsBox = new QCheckBox(tr("Include deletions"), this);
     actions->addWidget(deletionsBox);
@@ -411,7 +443,7 @@ void SourcesPage::discover() {
             collectionBox->addItem(item.writable ? item.label : tr("%1 (read-only)").arg(item.label), index);
             if (activeSource && item.id == activeSource->collection.id) collectionBox->setCurrentIndex(collectionBox->count() - 1);
         }
-        statusLabel->setText(collectionBox->count() ? QString{} : tr("No collections of this type were found."));
+        showStatus(collectionBox->count() ? QString{} : tr("No collections of this type were found."));
     });
     setBusy(thread);
 }
@@ -455,58 +487,110 @@ void SourcesPage::preview() {
 }
 
 void SourcesPage::showPreview(const Preview& changes, const Source& source, const Credentials& auth, bool deletions) {
-    statusLabel->setText(summary(changes));
-    if (!changes.hasChanges() && changes.conflicts.isEmpty()) return;
+    showStatus(summary(changes));
+    const auto items = changes.conflicts + changes.items;
+    if (!changes.hasChanges() && items.isEmpty()) return;
     QDialog dialog(this);
     dialog.setWindowTitle(tr("Preview desktop sync"));
     auto* layout = new QVBoxLayout(&dialog);
     layout->addWidget(label(summary(changes), &dialog));
-    if (changes.deletions) layout->addWidget(label(tr("This sync will remove records."), &dialog));
-    if (!changes.conflicts.isEmpty()) {
-        auto* conflicts = new QListWidget(&dialog);
-        conflicts->setAccessibleName(tr("Conflicting records"));
-        for (const auto& item : changes.conflicts) conflicts->addItem(item.reason);
-        conflicts->setMaximumHeight(125);
-        layout->addWidget(conflicts);
-        auto* columns = new QHBoxLayout;
-        auto* local = new QPlainTextEdit(&dialog);
-        auto* external = new QPlainTextEdit(&dialog);
-        for (const auto& [title, editor] : {std::pair{tr("Frondly"), local}, std::pair{tr("Desktop"), external}}) {
-            editor->setReadOnly(true);
-            editor->setAccessibleName(title);
-            auto* column = new QVBoxLayout;
-            column->addWidget(label(title, &dialog));
-            column->addWidget(editor);
-            columns->addLayout(column);
-        }
-        connect(conflicts, &QListWidget::currentRowChanged, &dialog, [&changes, local, external](int row) {
-            if (row < 0) return;
-            local->setPlainText(changes.conflicts.at(row).local);
-            external->setPlainText(changes.conflicts.at(row).external);
-        });
-        conflicts->setCurrentRow(0);
-        layout->addLayout(columns);
-        dialog.resize(715, 440);
-    }
+    auto* removes = label(tr("This sync will remove records."), &dialog);
+    removes->setObjectName("warning");
+    layout->addWidget(removes);
+
+    auto* records = new QTreeWidget(&dialog);
+    records->setObjectName("pimPreview");
+    records->setAccessibleName(tr("Records"));
+    records->setHeaderLabels({tr("Record"), tr("What happens"), tr("Choice")});
+    records->setRootIsDecorated(false);
+    records->setWordWrap(true);
+    records->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    records->header()->setSectionsMovable(false);
+    records->header()->setStretchLastSection(false);
+    records->header()->setSectionResizeMode(1, QHeaderView::Stretch);
+    records->setColumnWidth(0, 170);
+    records->setColumnWidth(2, 265);
+    records->setMinimumWidth(755);
+    layout->addWidget(records, 3);
+
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    if (changes.hasChanges()) {
-        auto* sync = buttons->addButton(tr("Sync desktop changes"), QDialogButtonBox::AcceptRole);
-        connect(sync, &QPushButton::clicked, &dialog, &QDialog::accept);
+    auto* sync = buttons->addButton(tr("Sync desktop changes"), QDialogButtonBox::AcceptRole);
+    connect(sync, &QPushButton::clicked, &dialog, &QDialog::accept);
+
+    Choices choices;
+    const auto update = [&] {
+        bool deletes = changes.deletions > 0;
+        for (const auto& item : items) {
+            const auto chosen = choices.constFind(item.key);
+            if (chosen == choices.cend()) continue;
+            for (const auto& option : item.options) deletes |= option.choice == *chosen && option.deletes;
+        }
+        removes->setVisible(deletes);
+        sync->setEnabled(changes.hasChanges() || !choices.isEmpty());
+    };
+    for (const auto& item : items) {
+        const auto action = actionText(item);
+        auto* row = new QTreeWidgetItem(records, {item.name, item.reason.isEmpty() ? action : tr("%1: %2").arg(action, item.reason)});
+        for (int column = 0; column < 2; ++column) {
+            row->setToolTip(column, row->text(column).toHtmlEscaped());
+            row->setTextAlignment(column, Qt::AlignLeft | Qt::AlignVCenter);
+            // The tree leaves wrapped lines out of its row heights.
+            const QRect space(0, 0, column ? 280 : 155, 10000);
+            row->setSizeHint(column, records->fontMetrics().boundingRect(space, Qt::TextWordWrap, row->text(column)).size() + QSize(10, 6));
+        }
+        if (item.options.isEmpty()) continue;
+        auto* box = new ChoiceBox(records);
+        box->setFocusPolicy(Qt::StrongFocus);
+        box->setAccessibleName(tr("Choice for %1").arg(item.name));
+        const bool waits = item.action == Item::Action::conflict || item.action == Item::Action::skip;
+        box->addItem(waits ? tr("Leave for now") : tr("Try again"));
+        for (const auto& option : item.options) box->addItem(option.label, static_cast<int>(option.choice));
+        connect(box, &QComboBox::activated, records, [records, row] { records->setCurrentItem(row); });
+        connect(box, &QComboBox::currentIndexChanged, &dialog, [&choices, &update, box, key = item.key](int index) {
+            if (index > 0) choices.insert(key, static_cast<Choice>(box->currentData().toInt()));
+            else choices.remove(key);
+            update();
+        });
+        row->setSizeHint(2, box->sizeHint());
+        records->setItemWidget(row, 2, box);
     }
+    update();
+
+    auto* columns = new QHBoxLayout;
+    auto* local = new QPlainTextEdit(&dialog);
+    auto* external = new QPlainTextEdit(&dialog);
+    for (const auto& [title, editor] : {std::pair{tr("Frondly"), local}, std::pair{tr("Desktop"), external}}) {
+        editor->setReadOnly(true);
+        editor->setAccessibleName(title);
+        auto* column = new QVBoxLayout;
+        column->addWidget(label(title, &dialog));
+        column->addWidget(editor);
+        columns->addLayout(column);
+    }
+    connect(records, &QTreeWidget::currentItemChanged, &dialog, [&items, records, local, external](QTreeWidgetItem* row) {
+        if (!row) return;
+        const auto& item = items.at(records->indexOfTopLevelItem(row));
+        local->setPlainText(item.local);
+        external->setPlainText(item.external);
+    });
+    records->setCurrentItem(records->topLevelItem(0));
+    layout->addLayout(columns, 2);
     layout->addWidget(buttons);
-    if (dialog.exec() == QDialog::Accepted) apply(changes, source, auth, deletions);
+    dialog.resize(780, 520);
+    if (dialog.exec() == QDialog::Accepted) apply(changes, source, auth, deletions, choices);
 }
 
-void SourcesPage::apply(const Preview& changes, const Source& source, const Credentials& auth, bool deletions) {
+void SourcesPage::apply(const Preview& changes, const Source& source, const Credentials& auth, bool deletions,
+                        const Choices& choices) {
     const auto selected = profile;
     const auto ticket = changes.ticket;
     const int palmSkipped = changes.palmSkipped;
     const auto result = std::make_shared<Outcome>();
     const auto error = std::make_shared<Error>();
-    auto* thread = QThread::create([auth, selected, source, deletions, ticket, result, error] {
+    auto* thread = QThread::create([auth, selected, source, deletions, ticket, choices, result, error] {
         auto client = makeProvider(auth.provider, auth.settings, auth.secret, auth.kind);
-        *error = client ? applySync(selected, source, *client, deletions, ticket, *result) : unavailable();
+        *error = client ? applySync(selected, source, *client, deletions, ticket, *result, choices) : unavailable();
     });
     connect(thread, &QThread::finished, this, [this, selected, result, error, palmSkipped, auth] {
         if (result->completed && recordsChanged) recordsChanged();
@@ -516,12 +600,15 @@ void SourcesPage::apply(const Preview& changes, const Source& source, const Cred
             googleSessions.remove(static_cast<int>(auth.kind));
 #endif
         QString message = tr("Completed %1 changes.").arg(result->completed);
-        if (!result->skipped.isEmpty())
-            message += '\n' + tr("Skipped %1 unsupported records.").arg(result->skipped.size());
+        if (!result->skipped.isEmpty()) {
+            constexpr qsizetype shown = 6;
+            message += '\n' + result->skipped.mid(0, shown).join('\n');
+            if (result->skipped.size() > shown) message += '\n' + tr("%1 more weren't synced.").arg(result->skipped.size() - shown);
+        }
         if (palmSkipped)
             message += '\n' + tr("Skipped %1 that exceed Palm limits.").arg(palmSkipped);
         if (error->status != Status::ok) message += '\n' + error->message;
-        statusLabel->setText(message);
+        showStatus(message);
     });
     setBusy(thread);
 }
@@ -536,13 +623,18 @@ void SourcesPage::setBusy(QThread* thread) {
         else refreshControls();
         thread->deleteLater();
     });
-    statusLabel->setText(tr("Reading desktop records…"));
+    showStatus(tr("Reading desktop records…"));
     refreshControls();
     QMetaObject::invokeMethod(thread, [thread] { thread->start(); }, Qt::QueuedConnection);
 }
 
+void SourcesPage::showStatus(const QString& text) {
+    statusLabel->setText(text);
+    if (!text.isEmpty()) theme::reveal(statusLabel);
+}
+
 void SourcesPage::report(const Error& error) {
-    statusLabel->setText(error.message.isEmpty() ? tr("Desktop sync could not finish.") : error.message);
+    showStatus(error.message.isEmpty() ? tr("Desktop sync could not finish.") : error.message);
 }
 
 }  // namespace frondly::pim

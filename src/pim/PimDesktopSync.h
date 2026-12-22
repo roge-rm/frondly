@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QJsonObject>
 #include <QStringList>
 
@@ -23,10 +24,33 @@ struct Source {
     QJsonObject settings;
 };
 
-struct Conflict {
+// What to do with one record from the preview. A record without a choice stays as it is.
+enum class Choice {
+    keepFrondly,
+    keepDesktop,
+    link,      // Both sides are already the same.
+    keepBoth,  // They are separate records.
+    retry,     // Sends a discarded write again.
+    discard    // Stops sending an unconfirmed write. Nothing is deleted.
+};
+
+struct Option {
+    Choice choice;
+    QString label;
+    bool deletes{};
+};
+
+struct Item {
+    enum class Action {
+        addLocal, changeLocal, deleteLocal, addDesktop, changeDesktop, deleteDesktop, link, conflict, skip
+    };
+    Action action{Action::skip};
+    QString key;  // Names the record in the choices for applySync().
+    QString name;
     QString local;
     QString external;
     QString reason;
+    QList<Option> options;
 };
 
 struct Preview {
@@ -37,20 +61,23 @@ struct Preview {
     int deletions{};
     int skipped{};
     int palmSkipped{};
-    QList<Conflict> conflicts;
+    QList<Item> conflicts;
+    QList<Item> items;  // Every other record that changes, is skipped or has a choice.
 
     bool hasChanges() const { return toFrondly || toDesktop || links || deletions; }
 };
 
+using Choices = QHash<QString, Choice>;
+
 struct Outcome {
     int completed{};
-    QStringList skipped;
+    QStringList skipped;  // One line for each record that couldn't be synced.
 };
 
 Error readSource(const Profile& selected, frondSync::PimKind kind, std::optional<Source>& result);
 Error storeSource(const Profile& selected, frondSync::PimKind kind, const std::optional<Source>& source);
 Error previewSync(const Profile& selected, const Source& source, Provider& provider, bool includeDeletions, Preview& result);
 Error applySync(const Profile& selected, const Source& source, Provider& provider, bool includeDeletions,
-                const QString& ticket, Outcome& result);
+                const QString& ticket, Outcome& result, const Choices& choices = {});
 
 }  // namespace frondly::pim

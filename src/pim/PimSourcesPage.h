@@ -1,7 +1,7 @@
 #pragma once
 
-#include <QFrame>
 #include <QHash>
+#include <QWidget>
 
 #include <functional>
 
@@ -16,11 +16,10 @@ class QLabel;
 class QLineEdit;
 class QPushButton;
 class QThread;
-class QWidget;
 
 namespace frondly::pim {
 
-class SourcesPage : public QFrame {
+class SourcesPage : public QWidget {
  public:
     explicit SourcesPage(QWidget* parent = nullptr);
     ~SourcesPage() override;
@@ -48,9 +47,11 @@ class SourcesPage : public QFrame {
     void selectSource();
     void preview();
     void showPreview(const Preview& changes, const Source& source, const Credentials& credentials, bool deletions);
-    void apply(const Preview& changes, const Source& source, const Credentials& credentials, bool deletions);
+    void apply(const Preview& changes, const Source& source, const Credentials& credentials, bool deletions,
+               const Choices& choices);
     std::optional<Credentials> credentials(const QString& provider, const QJsonObject& settings);
     void setBusy(QThread* thread);
+    void showStatus(const QString& text);
     void report(const Error& error);
 #ifdef FRONDLY_PIM_GOOGLE
     QString authorizeGoogle(frondSync::PimKind kind);

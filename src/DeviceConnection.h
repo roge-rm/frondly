@@ -1,6 +1,10 @@
 #pragma once
 
+#include <condition_variable>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <vector>
 
 #include <QHostAddress>
@@ -12,6 +16,22 @@
 #include "sync/ActiveSync.h"
 
 class QIODevice;
+namespace frondSync { struct ConnectedHandheld; }
+
+// The library's device key, "palm:ID:NAME" or "winmo:GUID", and the name to show.
+struct Handheld {
+    QString key, name;
+};
+
+// Palm names are in the handheld's own encoding.
+QString handheldName(const std::string& name);
+
+struct SyncTarget {
+    QString profile;
+    qint64 profileId{};      // zero syncs by name and makes a missing profile
+    uint32_t profilePcId{};
+    Handheld expected;       // empty takes the first handheld
+};
 
 class DeviceConnection : public QObject {
     Q_OBJECT
@@ -22,14 +42,23 @@ class DeviceConnection : public QObject {
     explicit DeviceConnection(quint16 activeSyncPort = 990, QObject* parent = nullptr);
     ~DeviceConnection() override;
 
-    QString start(Mode mode, const QString& profile, const QString& serialPort,
+    QString start(Mode mode, const SyncTarget& target, const QString& serialPort,
                   const QHostAddress& host, const QHostAddress& device);
     void stop();
+    // Answers the open handheldQuestion.
+    void answerHandheld(bool use);
+    // The last handheld assigned to the profile since start.
+    Handheld handheld() const;
 
  signals:
     void statusChanged(const QString& status);
     void stopped();
     void partnershipRequested();
+    // Another handheld than expected connected. A new or reset Palm has an empty key.
+    void handheldQuestion(const Handheld& expected, const Handheld& connected);
+    void handheldQuestionClosed();
+    // The user chose this handheld and it is now assigned to the profile.
+    void handheldReplaced(const Handheld& handheld);
 
  private:
     struct Channel {
@@ -41,6 +70,9 @@ class DeviceConnection : public QObject {
     void poll();
     void accept(QTcpServer& server, bool airSync);
     bool pump(Channel& channel);
+    bool admit(const frondSync::ConnectedHandheld& connected, const std::function<bool()>& keepAlive);
+    void assigned(const frondSync::ConnectedHandheld& connected);
+    void reportHandheld();
 
     const quint16 activeSyncPort;
     Mode mode{Mode::palmNetwork};
@@ -53,4 +85,13 @@ class DeviceConnection : public QObject {
     std::vector<Channel> channels;
     size_t activeChannels{0};
     bool asked{false};
+
+    // Shared with the engine's thread.
+    mutable std::mutex handheldMutex;
+    std::condition_variable handheldAnswered;
+    Handheld expected, connected, current;
+    std::optional<bool> answer;
+    quint64 question{0};  // counts questions, so an answer can't reach a later one
+    bool questionOpen{false}, stopping{false}, accepted{false}, replaced{false};
+    quint64 shownQuestion{0};  // zero when none is shown, UI thread only
 };

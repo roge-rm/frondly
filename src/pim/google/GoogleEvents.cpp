@@ -160,6 +160,15 @@ RemoteRecord eventRecord(const QJsonObject& event)
     QString error;
     item.supported = !item.revision.isEmpty() && !raw.isEmpty() &&
         decodeICalendar(raw, PimKind::calendar, item.record, error);
+    if (raw.isEmpty()) {
+        // These events have no projection, and the summary still names them in the preview.
+        const auto summary = event.value("summary").toString();
+        if (!summary.isEmpty()) item.record.fields["summary"] = summary.toStdString();
+        error = !event.value("attendees").toArray().isEmpty() || event.value("attendeesOmitted").toBool()
+            ? tr("The event has guests. Edit it in Google Calendar.")
+            : tr("The event has details the handheld can't store.");
+    }
+    if (!item.supported) item.problem = error;
     return item;
 }
 
