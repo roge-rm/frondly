@@ -31,9 +31,9 @@ prefix="frondly-$version"
 
 set -- CMakeLists.txt LICENSE README.md frond-revision assets cmake src tests \
     tools/fetch-frond.sh tools/onenote tools/release-source.sh
-if git -C "$root" cat-file -e "$commit:packaging" 2>/dev/null; then
-    set -- "$@" packaging
-fi
+for folder in docs packaging; do
+    if git -C "$root" cat-file -e "$commit:$folder" 2>/dev/null; then set -- "$@" "$folder"; fi
+done
 git -C "$root" archive --format=tar --prefix="$prefix/" --output="$stage/frondly.tar" "$commit" -- "$@"
 tar -xf "$stage/frondly.tar" -C "$stage"
 

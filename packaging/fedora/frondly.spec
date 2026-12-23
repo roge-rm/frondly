@@ -66,12 +66,13 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/com.rm.frondly.deskto
 appstreamcli validate --no-net %{buildroot}%{_datadir}/metainfo/com.rm.frondly.metainfo.xml
 
 %files
-%{_bindir}/frondly
+# Lets Frondly alone listen on ActiveSync's port 990.
+%caps(cap_net_bind_service=ep) %{_bindir}/frondly
 %{_libexecdir}/frondly/
 %{_datadir}/applications/com.rm.frondly.desktop
 %{_datadir}/icons/hicolor/256x256/apps/com.rm.frondly.png
 %{_datadir}/metainfo/com.rm.frondly.metainfo.xml
-%doc README.md
+%doc README.md docs
 %license %{_licensedir}/%{name}/
 
 %changelog

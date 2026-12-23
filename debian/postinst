@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+
+# Lets Frondly alone listen on ActiveSync's port 990. A new copy of the program needs it set again.
+if [ "$1" = configure ] && ! setcap cap_net_bind_service=ep /usr/bin/frondly; then
+    echo "Warning: Frondly can't listen on port 990 for ActiveSync. See /usr/share/doc/frondly/docs/connect.md." >&2
+fi
+
+#DEBHELPER#

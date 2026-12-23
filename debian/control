@@ -30,7 +30,7 @@ Homepage: https://github.com/roge-rm/frondly
 
 Package: frondly
 Architecture: amd64
-Depends: ${shlibs:Depends}, ${misc:Depends}, ca-certificates, qt6-qpa-plugins
+Depends: ${shlibs:Depends}, ${misc:Depends}, ca-certificates, libcap2-bin, qt6-qpa-plugins
 Recommends: evolution-data-server, qt6-wayland, xdg-utils
 Suggests: 7zip, innoextract, msitools, unshield, wine
 Description: desktop sync for Palm and Windows Mobile handhelds
@@ -41,4 +41,4 @@ Description: desktop sync for Palm and Windows Mobile handhelds
  .
  Keep your records in Frondly or sync with Evolution, CardDAV, CalDAV
  or Google. Wine supports compatible Windows installers and lets
- Frondly sync plain-text OneNote notes with a Frond emulator.
+ Frondly sync plain-text OneNote notes with Windows Mobile.
