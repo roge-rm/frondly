@@ -14,6 +14,7 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLocale>
 #include <QLockFile>
 
 #include <QPushButton>
@@ -118,7 +119,8 @@ QList<SerialPort> serialPorts() {
 }  // namespace
 
 void sortSerialPorts(QList<SerialPort>& ports) {
-    QCollator order;
+    // The C locale has no numeric order, so ttyUSB10 would come before ttyUSB2.
+    QCollator order(QLocale(QLocale::English));
     order.setNumericMode(true);
     std::stable_sort(ports.begin(), ports.end(), [&](const auto& a, const auto& b) {
         const auto rank = [](const SerialPort& port) { return port.usb ? 0 : builtIn(port) ? 2 : 1; };
