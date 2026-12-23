@@ -15,21 +15,21 @@
  
  namespace frondDesktopSync {
 +#ifndef FRONDLY_STANDALONE
- enum class Protocol { none, hotSync, activeSync, psion };
+ enum class Protocol { none, hotSync, activeSync, psion, magicCap, newton, pcLink };
  // HotSync on a Palm OS device over USB, serial or infrared, ActiveSync on supported iPAQs, the
  // Psion's Contacts and Agenda over its PLP link (psion-sync) on a Revo.
 @@ -29,8 +32,9 @@
  bool available(Protocol protocol);
  QString readMachineId(const QString& session);
  QString machineId(const QString& session, QString& error);  // the caller owns the session lock
-+bool editMachine(QWidget* parent, const QString& machineId, Protocol protocol, bool networkHotSync, bool hasContacts, bool machineTransport = false);
+-bool openLibrary(frondSync::SyncLibrary& library, QString& error);
+ bool editMachine(QWidget* parent, const QString& machineId, Protocol protocol, bool networkHotSync, bool hasContacts, bool machineTransport = false);
 +#endif
- bool openLibrary(frondSync::SyncLibrary& library, QString& error);
--bool editMachine(QWidget* parent, const QString& machineId, Protocol protocol, bool networkHotSync, bool hasContacts, bool machineTransport = false);
++bool openLibrary(frondSync::SyncLibrary& library, QString& error);
  }
  
  class SyncWindow : public QDialog {
-@@ -39,9 +43,17 @@
+@@ -39,6 +43,10 @@
   public:
      explicit SyncWindow(QWidget* parent = nullptr);
      void refresh();
@@ -37,11 +37,13 @@
 +    int64_t selectedProfileId() const;
 +    void selectProfile(int64_t id);
 +    void showSection(int section, int recordType = 0);
-     // The device the window is for: palm, winmo or psion. Empty shows the whole profile.
+     // The device the window is for: palm, winmo, psion or newton. Empty shows the whole profile.
      void setDeviceKind(const std::string& kind);
-     QHash<QString, QString> machineNames;
-+
-+ signals:
+     void setPhoneMachine(const QString& id);
+@@ -47,6 +55,8 @@
+  signals:
+     void startSyncRequested();
+     void phoneFilesRequested(const QString& folder);
 +    void profileChanged();
 +    void sectionRequested(int section);
  
@@ -89,7 +91,7 @@
  Protocol protocol(frondFirmware::Device device) {
      if (device == frondFirmware::Device::automatic) return Protocol::none;
      if (int(device) == deviceTypeRx1950 || int(device) == deviceTypeIpaq210 ||
-@@ -364,13 +372,21 @@
+@@ -367,13 +375,21 @@
      return id;
  }
  
@@ -112,7 +114,7 @@
  bool editMachine(QWidget* parent, const QString& id, Protocol protocol, bool networkHotSync, bool hasContacts, bool machineTransport) {
      if (id.isEmpty()) return false;
      SyncLibrary library;
-@@ -562,15 +578,27 @@
+@@ -567,15 +583,27 @@
      });
      return dialog.exec() == QDialog::Accepted;
  }
@@ -140,9 +142,9 @@
      auto* label = new QLabel(tr("&Profile"), this);
      profileRow->addWidget(label);
      profiles = new QComboBox(this);
-@@ -661,9 +689,14 @@
-     log->setObjectName("syncLog");
-     tabs->addTab(log, tr("Log"));
+@@ -687,9 +715,14 @@
+         }
+     });
  
 +#ifdef FRONDLY_STANDALONE
 +    tabs->tabBar()->hide();
@@ -155,7 +157,7 @@
      connect(profiles, &QComboBox::currentIndexChanged, this, &SyncWindow::changeProfile);
      connect(recordKind, &QComboBox::currentIndexChanged, this, &SyncWindow::showRecords);
      connect(showPrivate, &QCheckBox::toggled, this, &SyncWindow::showRecords);
-@@ -695,6 +728,25 @@
+@@ -732,6 +765,25 @@
  
  PimKind SyncWindow::kind() const { return PimKind(recordKind->currentIndex()); }
  
@@ -181,7 +183,7 @@
  void SyncWindow::refresh() {
      QString problem;
      if (library.Root().empty() && !frondDesktopSync::openLibrary(library, problem)) {
-@@ -744,6 +796,7 @@
+@@ -784,6 +836,7 @@
      showRecoveryCopies();
      showQueue();
      showLog();
@@ -189,7 +191,7 @@
  }
  
  void SyncWindow::nameProfile(bool editing) {
-@@ -974,7 +1027,11 @@
+@@ -1014,7 +1067,11 @@
      const auto count = profile.QueueRestore(source, keys[target->currentIndex()], error);
      if (count <= 0) return showError(this, error.empty() ? tr("No backups to restore.") : text(error));
      showQueue();
@@ -434,7 +436,18 @@
      info.partner = Get32(data.data() + pos + 12);
      pos += 20;
      for (unsigned i = 0; i < 2; ++i) {
-@@ -265,7 +270,11 @@
+@@ -230,7 +235,9 @@
+         // WM5 sends nothing at the end of a sync, but it can be asked whether one is running.
+         const auto running = [&] { return ActiveSyncDesktopSyncRunning(client, profile.PcId(), guid, kinds); };
+         for (const auto end = Clock::now() + waits.begin; running().value_or(false) && Clock::now() < end;)
+-            std::this_thread::sleep_for(waits.ask);
++            // In short steps, so closing the connection ends it.
++            for (const auto next = Clock::now() + waits.ask; Clock::now() < next && !pipes[1]->Ended();)
++                std::this_thread::sleep_for(std::min(waits.ask, Waits::Time(50)));
+         StartActiveSyncDesktopSync(client, profile.PcId(), guid, kinds);
+         // The guest connects about a second after the start and syncs each folder in turn.
+         const auto start = Clock::now();
+@@ -293,7 +300,11 @@
      server.Stop();
      for (auto& pipe : open) pipe->Close();
      for (auto& thread : threads) thread.join();
@@ -447,7 +460,23 @@
      if (!failure.empty()) throw std::runtime_error(failure);
      std::string error;
      if (!server.FinishActions(error)) throw std::runtime_error(error);
-@@ -284,7 +293,7 @@
+@@ -304,9 +315,12 @@
+     auto summary = "Pocket Outlook synced: " + std::to_string(counts.toDevice) + " to the device, " +
+                    std::to_string(counts.fromDevice) + " from it, " + std::to_string(counts.deleted) + " deleted";
+     if (counts.conflicts) summary += ", " + std::to_string(counts.conflicts) + " conflicts kept as copies";
+-    if (const auto left = waiting.toDevice + waiting.deleted)
+-        summary += ". The device didn't confirm " + std::to_string(left) + (left == 1 ? " change" : " changes") +
+-                   ", sync again to finish";
++    if (const auto left = waiting.toDevice + waiting.deleted) {
++        const auto unconfirmed = "The device didn't confirm " + std::to_string(left) + (left == 1 ? " change" : " changes") +
++                                 ", sync again to finish";
++        summary += ". " + unconfirmed;
++        if (const auto check = CurrentHandheldCheck(); check.leftOut) check.leftOut("Pocket Outlook: " + unconfirmed + ".", false);
++    }
+     return summary + ".";
+ }
+ 
+@@ -318,7 +332,7 @@
          status = {};
          status.syncs = count;
          status.state = SyncStatus::State::syncing;
@@ -456,7 +485,7 @@
          status.stage = "connecting";
      });
      running = true;
-@@ -341,8 +350,11 @@
+@@ -376,8 +390,11 @@
          // machine cannot send files into an arbitrary profile.
          const auto machine = options.machineKey.empty() ? std::string() : MachineDeviceKey(options.machineKey);
          const auto assigned = library.FindAssignment(machine);
@@ -470,7 +499,7 @@
          if (!chosen) throw std::runtime_error("Assign a sync profile to this device first.");
          ProfileSyncLock lock;
          if (!lock.Acquire(library.Root(), chosen->id, error)) throw std::runtime_error(error);
-@@ -351,10 +363,26 @@
+@@ -386,11 +403,27 @@
              throw std::runtime_error("The sync profile changed.");
          SyncProfile profile;
          if (!profile.Open(library.ProfilePath(*confirmed), error)) throw std::runtime_error(error);
@@ -479,7 +508,8 @@
          const auto info = Connect(control, rapi);
          const auto key = machine.empty() ? "winmo:" + info.guid : machine;
  
-         auto client = OpenRapi(rapi);
+         client = OpenRapi(rapi);
+         if (rapiAccess) rapiAccess->Set(RapiAccess::State::busy);
 +        const auto deviceName = Utf8(info.name.data());
 +        if (check.admit) {
 +            // Reading the version keeps RAPI in use and shows when the device has gone.
@@ -497,7 +527,7 @@
  
          const auto current = library.FindAssignment(key);
          if (assigned && (!current || current->profileId != assigned->profileId))
-@@ -373,11 +401,14 @@
+@@ -409,11 +442,14 @@
              connected.generation = made->generation;  // so FinishAssignment after pairing finds the new row
          }
          manager.Update([&](SyncStatus& status) { status.profile = confirmed->name; });
@@ -514,7 +544,7 @@
          auto pairing = profile.ActiveSyncPairing(key);
          bool partnershipMissing = false, paired = false, guest = false;
          std::string pairingNote;
-@@ -391,13 +422,16 @@
+@@ -427,13 +463,16 @@
                  pairing = profile.ActiveSyncPairing(key);
              }
          }
@@ -532,7 +562,7 @@
              }
          }
          if (pairing == "requested") {
-@@ -413,6 +447,7 @@
+@@ -450,6 +489,7 @@
                  if (!automatic || !FrondRapiConnected(client.get())) throw;
                  pairingNote = "Couldn't set up a desktop partnership: " + std::string(failure.what());
                  profile.Log(key, "ActiveSync: " + pairingNote);
@@ -540,7 +570,7 @@
              }
          }
  
-@@ -425,6 +460,7 @@
+@@ -462,6 +502,7 @@
              files = "File exchange failed: " + std::string(failure.what());
              profile.Log(key, "ActiveSync: " + files);
              if (!FrondRapiConnected(client.get())) throw std::runtime_error(files);
@@ -548,7 +578,7 @@
          }
  
          std::string outlook;
-@@ -440,6 +476,7 @@
+@@ -477,6 +518,7 @@
                      outlook = "Pocket Outlook sync failed: " + std::string(error.what());
                      profile.Log(key, "ActiveSync: " + outlook);
                      if (!FrondRapiConnected(client.get())) throw std::runtime_error(outlook);
@@ -556,7 +586,7 @@
                  }
              }
          }
-@@ -447,7 +484,7 @@
+@@ -484,7 +526,7 @@
          auto queue = profile.PendingInstalls(key);
          queue.erase(std::remove_if(queue.begin(), queue.end(), [](const auto& item) { return item.target != "cab"; }), queue.end());
          int sent = 0;

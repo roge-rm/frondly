@@ -21,6 +21,7 @@
 #include "MobileSimulator.h"
 #include "PalmSimulator.h"
 #include "sync/SyncStore.h"
+#include "sync/Wbxml.h"
 
 namespace {
 
@@ -393,6 +394,135 @@ bool mobileSession() {
     return true;
 }
 
+// The device's Pocket Outlook, with only Contacts turned on.
+struct PocketOutlook {
+    QTcpSocket socket;
+    QByteArray received;
+    std::string key{"0"};
+    bool gotItem{false};
+
+    PocketOutlook() { socket.connectToHost(local, 26675); }
+    // One Sync with the key from the last answer.
+    bool sync() {
+        frondSync::WbxmlNode request(0, 0x05);
+        auto& folder = request.Add(0, 0x1c).Add(0, 0x0f);
+        folder.Add(0, 0x10, "Contacts");
+        folder.Add(0, 0x0b, key);
+        folder.Add(0, 0x12, "1");
+        if (key != "0") folder.Add(0, 0x13);
+        const auto body = frondSync::EncodeWbxml(request);
+        socket.write("POST /Microsoft-Server-ActiveSync?Cmd=Sync HTTP/1.1\r\nContent-Length: " + QByteArray::number(qsizetype(body.size())) +
+                     "\r\n\r\n" + QByteArray(reinterpret_cast<const char*>(body.data()), qsizetype(body.size())));
+        received.clear();
+        frondSync::WbxmlNode answer;
+        if (!until([&] {
+                received += socket.readAll();
+                const auto end = received.indexOf("\r\n\r\n");
+                std::string error;
+                return end >= 0 && frondSync::DecodeWbxml(reinterpret_cast<const uint8_t*>(received.constData()) + end + 4,
+                                                          size_t(received.size() - end - 4), answer, error);
+            })) return false;
+        const auto* list = answer.Find(0, 0x1c);
+        const auto* result = list ? list->Find(0, 0x0f) : nullptr;
+        if (!result || result->Text(0, 0x0e) != "1") return false;
+        key = result->Text(0, 0x0b);
+        gotItem = result->Find(0, 0x16);
+        return true;
+    }
+};
+
+// A profile with one contact, whose device syncs only Contacts.
+struct ContactProfile : TestProfile {
+    bool ready{false};
+    explicit ContactProfile(const std::string& name) : TestProfile(name) {
+        std::string error;
+        frondSync::SyncLibrary library;
+        frondSync::SyncProfile profile;
+        frondSync::PimRecord record;
+        record.kind = frondSync::PimKind::contacts;
+        record.fields["lastName"] = "Smith";
+        const auto key = mobileHandheld.key.toStdString();
+        ready = library.Open(root(), error) && profile.Open(library.ProfilePath(info), error) && profile.SavePimRecord(record, error);
+        for (const auto kind : {frondSync::PimKind::calendar, frondSync::PimKind::tasks, frondSync::PimKind::memos})
+            ready = ready && profile.SetPimAction(key, kind, frondSync::PimAction::skip, error);
+    }
+};
+
+// Disconnect, closing the window and a lost link all end the wait for a busy device.
+bool stopWhileBusy() {
+    enum { disconnected, closed, lost, before };
+    for (const int how : {disconnected, closed, lost, before}) {
+        ContactProfile profile("Busy " + std::to_string(how));
+        CHECK(profile.ready);
+        auto session = std::make_unique<Session>();
+        auto& connection = session->connection;
+        QObject::connect(&connection, &DeviceConnection::partnershipRequested,
+                         [] { frondSync::SyncManager::Get().AnswerPartnership(true); });
+        CHECK(connection.start(DeviceConnection::Mode::activeSync, profile.target(mobileHandheld), {}, local, local).isEmpty());
+        MobileSimulator mobile(19990);
+        std::unique_ptr<PocketOutlook> outlook;
+        if (how == before) {
+            mobile.syncing = true;  // with an earlier sync
+            CHECK(until([&] { return mobile.asked > 0; }));
+        } else {
+            mobile.syncStarted = [&] { mobile.syncing = true; };
+            CHECK(until([&] { return mobile.syncing; }));
+            outlook = std::make_unique<PocketOutlook>();
+            CHECK(outlook->sync() && outlook->sync() && outlook->gotItem);
+        }
+        // Past the end of a sync with a device that isn't busy.
+        CHECK(!until([&] { return session->stopped; }, how == before ? 300 : 4000) && connection.syncing());
+        QElapsedTimer timer;
+        timer.start();
+        if (how == closed) {
+            session.reset();
+            CHECK(timer.elapsed() < 1000);
+            continue;
+        }
+        if (how == lost) {
+            outlook->socket.abort();
+            mobile.rapi.abort();
+            mobile.control.abort();
+        } else {
+            connection.requestStop();
+            CHECK(timer.elapsed() < 100);
+        }
+        CHECK(until([&] { return session->stopped; }));
+        CHECK(timer.elapsed() < (how == lost ? 3000 : 1000));
+        CHECK(failed() || !connection.upToDate());
+    }
+    return true;
+}
+
+// A change the device never confirms leaves the sync incomplete, and the next sync finishes it.
+bool unconfirmedChange() {
+    ContactProfile profile("Unconfirmed");
+    CHECK(profile.ready);
+    std::string key{"0"};
+    for (const bool confirms : {false, true}) {
+        Session session;
+        QObject::connect(&session.connection, &DeviceConnection::partnershipRequested,
+                         [] { frondSync::SyncManager::Get().AnswerPartnership(true); });
+        CHECK(session.connection.start(DeviceConnection::Mode::activeSync, profile.target(mobileHandheld), {}, local, local).isEmpty());
+        MobileSimulator mobile(19990);
+        mobile.syncStarted = [&] { mobile.syncing = true; };
+        CHECK(until([&] { return mobile.syncing; }));
+        PocketOutlook outlook;
+        outlook.key = key;
+        if (!confirms) CHECK(outlook.sync());
+        key = outlook.key;
+        CHECK(outlook.sync() && outlook.gotItem);
+        if (confirms) CHECK(outlook.sync() && !outlook.gotItem);
+        mobile.syncing = false;
+        // The connection stays open for word of the last answer, 20 seconds at most.
+        CHECK(until([&] { return session.stopped; }, confirms ? 10000 : 30000) && succeeded());
+        CHECK(session.connection.upToDate() == confirms);
+        CHECK(session.connection.leftOut() ==
+              (confirms ? "" : "Pocket Outlook: The device didn't confirm 1 change, sync again to finish."));
+    }
+    return true;
+}
+
 // The question left by one session isn't asked on the next Palm listen, and is asked again when the device connects.
 bool stalePartnership() {
     TestProfile profile("Stale");
@@ -560,6 +690,8 @@ int main(int argc, char** argv) {
     run("profile changed while listening", profileChanged());
     run("Windows Mobile", windowsMobile());
     run("Windows Mobile session", mobileSession());
+    run("stop while the device is busy", stopWhileBusy());
+    run("unconfirmed change", unconfirmedChange());
     run("partnership question once", stalePartnership());
     run("stop without waiting", stopWithoutWaiting());
     run("backup failure", backupFailure());

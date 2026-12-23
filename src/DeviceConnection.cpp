@@ -300,6 +300,8 @@ bool DeviceConnection::pump(Channel& channel) {
     }
     if (auto* socket = qobject_cast<QTcpSocket*>(&io); socket && socket->state() == QAbstractSocket::UnconnectedState) {
         if (io.bytesAvailable()) return true;
+        // The rest of an answer stays in the pipe, so the engine doesn't count it as received.
+        if (channel.keepAlive && pipe.PendingToDevice()) return false;
         pipe.FinishInput();
         pipe.HostToDevice(bytes.data(), bytes.size());
         return !pipe.Closed();
