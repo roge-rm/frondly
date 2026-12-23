@@ -26,6 +26,8 @@
 #include <QVBoxLayout>
 #include <QWindow>
 
+#include <utility>
+
 #include "SyncWindow.h"
 #include "Theme.h"
 #include "onenote/OneNotePage.h"
@@ -168,7 +170,7 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     emptyLayout->setContentsMargins(cardMargins);
     emptyLayout->addStretch();
     emptyLayout->addWidget(label(tr("No saved handhelds"), "deviceTitle"));
-    auto* first = new QPushButton(tr("Add a device…"));
+    auto* first = new QPushButton(tr("Add device…"));
     theme::setMainAction(first);
     emptyLayout->addSpacing(12);
     emptyLayout->addWidget(first, 0, Qt::AlignLeft);
@@ -294,6 +296,14 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     if (oneNote::available()) {
         oneNotePage = new OneNotePage;
         addSource(oneNotePage, tr("OneNote"));
+        oneNotePage->finished = [this] {
+            if (stopping) return;
+            // The page may have been all that kept the link open.
+            if (!disconnecting) return closeUnusedLink();
+            connection.stop();
+            disconnecting = false;
+        };
+        oneNotePage->deviceChanged = [this] { closeUnusedLink(); };
     }
     connect(sourceTabs, &QTabBar::currentChanged, sourcePages, &QStackedWidget::setCurrentIndex);
     pages->addWidget(sourceCard);
@@ -337,9 +347,20 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     closeTimer.setInterval(50);
     connect(&closeTimer, &QTimer::timeout, this, &AppWindow::finishClosing);
     connect(&connection, &DeviceConnection::statusChanged, this, &AppWindow::updateStatus);
+    connect(&connection, &DeviceConnection::linkIsKept, this, [this] {
+        linkWasKept = true;
+        rememberSync();
+        profiles->refresh();
+        showDevice();
+        updateSources();
+        if (oneNotePage) oneNotePage->setHandheld(connection.keptHandheld());
+        // The page can have changed during the sync. The link can't close while it is reporting this.
+        QMetaObject::invokeMethod(this, &AppWindow::closeUnusedLink, Qt::QueuedConnection);
+    });
     connect(&connection, &DeviceConnection::stopped, this, [this] {
         rememberSync();
         connected = false;
+        if (oneNotePage) oneNotePage->setHandheld({});
         partnership->hide();
         profiles->refresh();
         const auto status = frondSync::SyncManager::Get().Status();
@@ -352,9 +373,15 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
                 : disconnecting ? tr("Disconnected") : tr("The handheld disconnected.");
             showResult(text, done ? connection.leftOut() : disconnecting ? QString{} : text);
         }
+        if (std::exchange(linkWasKept, false) && !disconnecting) {
+            const auto lost = tr("The handheld disconnected.");
+            showResult(lost + u'\n' + result, unseenProblem.isEmpty() ? lost : lost + u' ' + unseenProblem);
+        }
         showDevice();
         // The sources can't be read while the profile is syncing.
         updateSources();
+        // A Disconnect still waiting for OneNote ends with its link. Closing the window keeps it set.
+        if (!stopping) disconnecting = false;
     });
 
     connect(navigation, &QListWidget::currentRowChanged, this, &AppWindow::showPage);
@@ -378,12 +405,15 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     connect(remove, &QPushButton::clicked, this, &AppWindow::removeDevice);
     connect(connectDevice, &QPushButton::clicked, this, &AppWindow::startConnection);
     connect(disconnect, &QPushButton::clicked, this, [this] {
+        // OneNote finishes its note and clears its files off the handheld first. A second click doesn't wait.
+        const bool wait = oneNoteUsesLink() && !disconnecting;
         disconnecting = true;
+        if (wait) return oneNotePage->stop();
         connection.stop();
         disconnecting = false;
     });
     connect(openFolder, &QPushButton::clicked, this, [this] {
-        if (const auto* device = selectedDevice(); !connected && device && device->mode == Mode::activeSync &&
+        if (const auto* device = selectedDevice(); !profileInUse() && device && device->mode == Mode::activeSync &&
             !deviceProfileName(library, *device).isEmpty()) {
             const auto error = openFiles(library, device->profileId);
             if (!error.isEmpty()) QMessageBox::warning(this, tr("Files"), error);
@@ -434,7 +464,7 @@ void AppWindow::updateNotice() {
     QString text;
     if (stopping) text = tr("Stopping the sync…");
     else if (!unseenProblem.isEmpty()) text = tr("%1: %2").arg(device->name, unseenProblem);
-    else if (connected && navigation->currentRow() == personalPage)
+    else if (profileInUse() && navigation->currentRow() == personalPage)
         text = device->mode == Mode::activeSync ? tr("Unavailable while ActiveSync is open.") : tr("Unavailable while HotSync is open.");
     notice->setText(text);
 }
@@ -452,11 +482,15 @@ void AppWindow::showDeviceTab(int index) {
     if (tab == filesTab) {
         devicePanels->setCurrentIndex(filesTab);
         deviceTools->selectProfile(0);
-        openFolder->setEnabled(!connected);
-        filesInfo->setText(tr("The %1 folder syncs with My Documents/Frond Sync on %2.").arg(profile, device->name));
+        openFolder->setEnabled(!profileInUse());
+        const auto folder = handheldFilesFolder(library, root, *device);
+        filesInfo->setText(folder.isEmpty()
+            ? tr("The %1 folder syncs with Frond Sync in the documents folder on %2.").arg(profile, device->name)
+            : tr("The %1 folder syncs with %2 on %3.").arg(profile, folder, device->name));
         return;
     }
     devicePanels->setCurrentWidget(deviceTools);
+    deviceTools->machineNames = windowsMobileNames();
     deviceTools->refresh();
     deviceTools->selectProfile(device->profileId);
     deviceTools->setEnabled(deviceTools->selectedProfileId() == device->profileId);
@@ -466,15 +500,28 @@ void AppWindow::showDeviceTab(int index) {
     else if (tab == logTab) deviceTools->showSection(3);
 }
 
+// A Palm goes by its user name, and Windows Mobile has none.
+QHash<QString, QString> AppWindow::windowsMobileNames() const {
+    QHash<QString, QString> names;
+    const auto add = [&](const SavedDevice& device) {
+        if (device.mode == Mode::activeSync && !device.handheld.key.isEmpty()) names.insert(device.handheld.key, device.name);
+    };
+    for (const auto& device : devices) add(device);
+    // One handheld can be saved more than once.
+    if (const auto* device = selectedDevice()) add(*device);
+    return names;
+}
+
 void AppWindow::showProfileTool(int section, const QString& heading) {
     const auto id = profiles->selectedProfileId();
-    if (connected || !id) return;
+    if (profileInUse() || !id) return;
     QDialog dialog(this);
     dialog.setWindowTitle(heading);
     auto* layout = new QVBoxLayout(&dialog);
     auto* tools = new ProfileWindow(&dialog);
     tools->hideProfileBar();
     tools->setMainAction("installQueue");
+    tools->machineNames = windowsMobileNames();
     tools->refresh();
     tools->selectProfile(id);
     if (tools->selectedProfileId() != id) return;
@@ -564,8 +611,8 @@ void AppWindow::showDevice() {
     add->setVisible(navigation->currentRow() == devicesPage && device);
     add->setEnabled(!connected && !stopping);
     deviceList->setEnabled(!connected);
-    profiles->setEnabled(!connected);
-    profileTools->setEnabled(!connected);
+    profiles->setEnabled(!profileInUse());
+    profileTools->setEnabled(!profileInUse());
     if (!device) return updateNotice();
     const auto profile = deviceProfileName(library, *device);
     {
@@ -584,8 +631,8 @@ void AppWindow::showDevice() {
             // A hidden tab bar doesn't tell its layout about new tabs.
             deviceTabs->updateGeometry();
         }
-        for (int i = 1; i < deviceTabs->count(); ++i) deviceTabs->setTabEnabled(i, !connected);
-        deviceTabs->setCurrentIndex(!connected && tabs.contains(selected) ? deviceTabIndex(selected) : 0);
+        for (int i = 1; i < deviceTabs->count(); ++i) deviceTabs->setTabEnabled(i, !profileInUse());
+        deviceTabs->setCurrentIndex(!profileInUse() && tabs.contains(selected) ? deviceTabIndex(selected) : 0);
     }
     deviceName->setText(device->name);
     const auto address = device->mode == Mode::palmSerial ? device->serialPort : device->peer;
@@ -638,6 +685,8 @@ void AppWindow::startConnection() {
     const auto* device = selectedDevice();
     if (!device) return;
     shownSyncCount = savedSyncCount = lastSyncCount = frondSync::SyncManager::Get().Status().syncs;
+    const bool keepOpen = oneNotePage && oneNotePage->usesHandheld() && device->mode == Mode::activeSync;
+    connection.setKeepOpen(keepOpen);
     const auto error = connection.start(device->mode,
                                         {deviceProfileName(library, *device), device->profileId, device->profilePcId,
                                          expectedHandheld(library, root, *device)}, device->serialPort,
@@ -648,9 +697,18 @@ void AppWindow::startConnection() {
     }
     showResult({});
     connected = true;
+    if (oneNotePage) oneNotePage->setHandheld({}, keepOpen);
     connectingFor.start();
     showDevice();
     updateStatus({});
+}
+
+// Only OneNote needs the link after a sync, and only while its page is set to the connected handheld.
+void AppWindow::closeUnusedLink() {
+    if (!connection.kept() || !oneNotePage || oneNotePage->busy() || stopping || !oneNotePage->usesEmulator()) return;
+    disconnecting = true;
+    connection.stop();
+    disconnecting = false;
 }
 
 void AppWindow::updateStatus(const QString& text) {
@@ -665,7 +723,9 @@ void AppWindow::updateStatus(const QString& text) {
     const auto status = frondSync::SyncManager::Get().Status();
     using State = frondSync::SyncStatus::State;
     QString message;
-    if (status.syncs > lastSyncCount && (status.state == State::done || status.state == State::failed)) {
+    if (disconnecting && oneNoteUsesLink()) {
+        message = tr("Stopping the OneNote sync…");
+    } else if (status.syncs > lastSyncCount && (status.state == State::done || status.state == State::failed)) {
         rememberSync();
         message = syncResult(status, connection.leftOut());
         if (shownSyncCount != status.syncs) {
@@ -747,6 +807,14 @@ bool AppWindow::eventFilter(QObject* object, QEvent* event) {
     return QWidget::eventFilter(object, event);
 }
 
+// The engine has finished with the profile once it only keeps the link open.
+bool AppWindow::profileInUse() const { return connected && !connection.kept(); }
+
+// A sync with the emulator leaves the link alone.
+bool AppWindow::oneNoteUsesLink() const {
+    return connection.kept() && oneNotePage && oneNotePage->busy() && !oneNotePage->usesEmulator();
+}
+
 bool AppWindow::busy() const {
     return connection.syncing() || sources->busy() || (oneNotePage && oneNotePage->busy());
 }
@@ -769,7 +837,7 @@ void AppWindow::stopAndClose() {
     navigation->setEnabled(false);
     pages->setEnabled(false);
     add->setEnabled(false);
-    connection.requestStop();
+    if (!oneNoteUsesLink()) connection.requestStop();
     updateNotice();
     closeTimer.start();
 }
@@ -778,6 +846,7 @@ void AppWindow::finishClosing() {
     // Repeated, as a worker that is still starting misses a stop.
     sources->stop();
     if (oneNotePage) oneNotePage->stop();
+    if (!oneNoteUsesLink()) connection.requestStop();
     if (busy() || connection.isOpen()) return;
     closeTimer.stop();
     stopping = false;

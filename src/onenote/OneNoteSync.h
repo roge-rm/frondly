@@ -5,7 +5,10 @@
 #include <QMap>
 #include <QString>
 
+#include <memory>
 #include <optional>
+
+namespace frondSync { class RapiAccess; }
 
 namespace oneNote {
 
@@ -66,6 +69,7 @@ struct Result {
 
 struct Target {
     QString prefix;
+    std::shared_ptr<frondSync::RapiAccess> handheld;  // the connected handheld, or nothing to use the socket
     QString socket;
     Section section;
 };

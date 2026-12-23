@@ -8,15 +8,20 @@
 
 #include <QByteArray>
 #include <QHostAddress>
+#include <QMap>
 #include <QTcpSocket>
 
 struct MobileSimulator {
     QTcpSocket control, rapi;
     int versions{0}, folders{0}, lists{0}, others{0};
     bool failFolder{};  // The device can't make its sync folder.
+    QByteArray documents;  // its documents folder, empty if it doesn't say
     bool syncing{};     // The device says it is in the middle of a Pocket Outlook sync.
     int asked{0};       // how often it said whether it is
     std::function<void()> syncStarted;
+    bool silent{};      // The device stops answering.
+    QMap<QString, QByteArray> files;
+    QString program;    // the last one started
 
     explicit MobileSimulator(quint16 port) {
         const QHostAddress desktop(QStringLiteral("127.0.0.1"));
@@ -36,7 +41,7 @@ struct MobileSimulator {
         QObject::connect(&rapi, &QTcpSocket::connected, [this] { rapi.write(words({1})); });
         QObject::connect(&rapi, &QTcpSocket::readyRead, [this] {
             calls += rapi.readAll();
-            while (calls.size() >= 8 && calls.size() >= 4 + int(word(0))) {
+            while (!silent && calls.size() >= 8 && calls.size() >= 4 + int(word(0))) {
                 const auto call = word(4);
                 const auto body = calls.mid(8, int(word(0)) - 4);
                 calls.remove(0, 4 + int(word(0)));
@@ -58,14 +63,46 @@ struct MobileSimulator {
         for (int i = 3; i >= 0; --i) value = value << 8 | uint8_t(calls[at + i]);
         return value;
     }
+    static uint32_t number(const QByteArray& body, int at) {
+        uint32_t value = 0;
+        for (int i = 3; i >= 0; --i) value = value << 8 | uint8_t(body[at + i]);
+        return value;
+    }
+    // A string starts with its size and ends with a zero.
+    static QString text(const QByteArray& body) {
+        return QString::fromUtf16(reinterpret_cast<const char16_t*>(body.mid(4).constData()), number(body, 0) / 2 - 1);
+    }
     // Each answer has its length, the last error and the result.
     QByteArray answer(uint32_t call, const QByteArray& body) {
         switch (call) {
             case 0x0e: return configure(body);
+            case 0x4b: {
+                QByteArray path;
+                for (const char letter : documents) path += letter, path += '\0';
+                return words({uint32_t(8 + path.size()), 0, uint32_t(documents.size())}) + path;
+            }
             case 0x43: ++versions; return words({8, 0, 1});
             case 0x28: ++folders; return failFolder ? words({8, 5, 0}) : words({8, 0, 1});
             case 0x1a: ++lists; return words({12, 0, 1, 0});
             case 0x59: if (syncStarted) syncStarted(); return words({8, 0, 0});
+            case 0x16: {
+                const auto path = text(body);
+                const bool writes = number(body, 4 + int(number(body, 0))) & 0x40000000;
+                if (!writes && !files.contains(path)) return words({8, 2, UINT32_MAX});
+                if (writes) files[path].clear();
+                open = path;
+                offset = 0;
+                return words({8, 0, 7});
+            }
+            case 0x17: {
+                const auto part = files[open].mid(offset, number(body, 4));
+                offset += part.size();
+                return words({uint32_t(12 + part.size()), 0, 1, uint32_t(part.size())}) + part;
+            }
+            case 0x18: files[open] += body.mid(8, number(body, 4)); return words({12, 0, 1, number(body, 4)});
+            case 0x19: return words({8, 0, 1});
+            case 0x2d: return files.remove(text(body)) ? words({8, 0, 1}) : words({8, 2, 0});
+            case 0x2a: program = text(body); return words({24, 0, 1, 0, 0, 0, 0});
             default: ++others; return words({8, 0, 1});
         }
     }
@@ -111,5 +148,7 @@ struct MobileSimulator {
         return words({uint32_t(12 + reply.size()), 0, 0, uint32_t(reply.size())}) + reply;
     }
 
+    QString open;
+    qsizetype offset{0};
     QByteArray fromDesktop, calls, slot, source, sourceId, current{"0"};
 };

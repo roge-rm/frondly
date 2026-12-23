@@ -3,6 +3,7 @@
 #include "OneNoteSync.h"
 
 #include <memory>
+#include <optional>
 
 namespace oneNote {
 
@@ -47,7 +48,22 @@ public:
     virtual bool write(quint32 oid, const QByteArray& expected, const QByteArray& contents) = 0;
 };
 
-// Runs the handheld helper through a Frond RAPI socket. The wait is for each reply from the helper, in milliseconds.
+// Files and programs on the handheld. All of them throw Failure, and none may run on the UI thread.
+class HandheldFiles {
+public:
+    virtual ~HandheldFiles() = default;
+    // Nothing if the file isn't there.
+    virtual std::optional<QByteArray> get(const QString& path) = 0;
+    virtual void put(const QString& path, const QByteArray& bytes) = 0;
+    // Clears running if the program surely didn't start.
+    virtual void run(const QString& path, const QString& args, bool& running) = 0;
+    virtual void remove(const QString& path) = 0;
+};
+
+// Runs the handheld helper. The wait is for each reply from the helper, in milliseconds.
+std::unique_ptr<MobileLink> openMobile(std::unique_ptr<HandheldFiles> handheld, const QByteArray& helper, int wait = 25000);
+
+// The same through a Frond RAPI socket.
 std::unique_ptr<MobileLink> openMobile(const QString& socket, const QByteArray& helper, int wait = 25000);
 
 // The unlocked sections of the notebooks stored on this computer.

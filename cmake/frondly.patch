@@ -203,17 +203,37 @@
  }
  
  void SyncWindow::showQueue() {
+@@ -1024,8 +1081,15 @@
+     const auto assignments = library.Assignments();
+     for (const auto& item : profile.InstallQueue()) {
+         if (!frondSync::InstallItemFitsKind(item, deviceKind)) continue;
+-        const auto state = item.state == "queued" ? tr("Queued") : item.state == "done" ? tr("Installed") : tr("Failed");
+-        addRow(queue, {text(item.fileName), deviceName(machineNames, assignments, item.deviceKey), state, text(item.message)},
++        const bool queued = item.state == "queued";
++        // Windows Mobile doesn't say whether a CAB was installed.
++        const auto done = item.target == "cab" ? tr("Sent") : tr("Installed");
++        const auto state = queued ? tr("Queued") : item.state == "done" ? done : tr("Failed");
++        // The sync notes which device took an item queued for the next one. Older items don't have it.
++        const auto key = queued || !item.deviceKey.empty() ? item.deviceKey
++                                                           : profile.DeviceValue({}, "install-device-" + std::to_string(item.id));
++        const auto device = queued || !key.empty() ? deviceName(machineNames, assignments, key) : tr("Not recorded");
++        addRow(queue, {text(item.fileName), device, state, text(item.message)},
+                QVariant::fromValue<qlonglong>(item.id));
+     }
+ }
 --- a/InstallerRunner.cpp
 +++ b/InstallerRunner.cpp
-@@ -53,14 +53,23 @@
+@@ -51,16 +51,25 @@
+ #include "sync/PalmConduitStorage.h"
+ #include "sync/SyncStore.h"
  #endif
 +#ifdef FRONDLY_STANDALONE
 +#include "HelperPaths.h"
 +#endif
-
+ 
  namespace frondInstallerRunner {
  namespace {
-
+ 
 -QString shims() { return QCoreApplication::applicationDirPath() + "/installer-shims"; }
 +QString shims() {
 +#ifdef FRONDLY_STANDALONE
@@ -222,7 +242,7 @@
 +    return QCoreApplication::applicationDirPath() + "/installer-shims";
 +#endif
 +}
-
+ 
  QString runtime(const QString& folder) {
  #ifdef Q_OS_WIN
      return folder + "/RunInstaller.exe";
@@ -231,7 +251,7 @@
      Q_UNUSED(folder);
      return QStandardPaths::findExecutable("wine");
  #else
-@@ -116,7 +116,7 @@
+@@ -116,7 +125,7 @@
      waitForWorker(progress, std::forward<Work>(work));
  }
  
@@ -240,7 +260,7 @@
  bool waitForExit(QProcess& process, int timeout) {
      if (process.state() == QProcess::NotRunning) return true;
      QEventLoop loop;
-@@ -753,7 +753,7 @@
+@@ -753,7 +762,7 @@
      return program.isEmpty() ? QStandardPaths::findExecutable("7zz") : program;
  }
  
@@ -249,7 +269,7 @@
  bool legacyWinZipInstaller(const QString& installer) {
      if (QFileInfo(installer).suffix().compare("exe", Qt::CaseInsensitive) != 0) return false;
      QFile file(installer);
-@@ -957,7 +957,7 @@
+@@ -957,7 +966,7 @@
  
  bool available() {
      const QDir helpers(shims());
@@ -258,7 +278,7 @@
      if (wineServer().isEmpty()) return false;
  #endif
      return !runtime(helpers.path()).isEmpty() && helpers.exists("RunInstaller.exe") && helpers.exists("InstAide.dll") &&
-@@ -967,7 +967,7 @@
+@@ -967,7 +976,7 @@
  QString unavailableReason() {
      if (available()) return {};
      const QDir helpers(shims());
@@ -267,7 +287,7 @@
      if (runtime(helpers.path()).isEmpty()) return QObject::tr("Run Windows installer needs Wine, which isn't installed.");
      if (wineServer().isEmpty()) return QObject::tr("Run Windows installer needs wineserver, which isn't installed (it comes with Wine).");
  #else
-@@ -975,7 +975,7 @@
+@@ -975,7 +984,7 @@
  #endif
      for (const auto* name : {"RunInstaller.exe", "InstAide.dll", "Instapp.exe", "CEAppMgr.exe"})
          if (!helpers.exists(QString::fromLatin1(name)))
@@ -276,7 +296,7 @@
      return QObject::tr("Run Windows installer isn't available.");
  }
  
-@@ -1008,7 +1008,7 @@
+@@ -1008,7 +1017,7 @@
      }
  
      auto launchPath = installer;
@@ -285,7 +305,7 @@
      if (legacyWinZipInstaller(installer)) {
          finishOnWorker(parent, [&] {
              const auto setup = stageLegacyWinZipSetup(installer, stage.path());
-@@ -1082,7 +1082,7 @@
+@@ -1082,7 +1091,7 @@
      if (manageConduits && conduitUserId) env.insert("FROND_INSTALL_USER_ID", QString::number(conduitUserId));
      else env.remove("FROND_INSTALL_USER_ID");
      QStringList args{windowsPath(launchPath)};
@@ -294,7 +314,7 @@
      // Palm conduits need their installed DLLs and desktop files on later syncs.
      const auto prefix = manageConduits ? conduitFolder.filePath("wine") : stage.filePath("wine");
      if (QFileInfo(prefix).isSymLink()) {
-@@ -1167,7 +1167,7 @@
+@@ -1167,7 +1176,7 @@
      process.setProcessEnvironment(env);
      process.setStandardOutputFile(QProcess::nullDevice());
      process.setStandardErrorFile(QProcess::nullDevice());
@@ -303,7 +323,7 @@
      process.setChildProcessModifier([] {
          if (setpgid(0, 0) != 0) _exit(1);
      });
-@@ -1185,13 +1185,13 @@
+@@ -1185,13 +1194,13 @@
      else if (process.exitStatus() == QProcess::CrashExit) report(QObject::tr("The installer launcher crashed."));
  #ifdef Q_OS_WIN
      else if (process.exitCode())
@@ -319,7 +339,7 @@
      if (cancelled && process.state() != QProcess::NotRunning) {
          QFile stop(stage.filePath("stop"));
          if (stop.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
-@@ -1213,7 +1213,7 @@
+@@ -1213,7 +1222,7 @@
  #endif
      finishOnWorker(parent, [&] {
          bool stopped = launcherStopped;
@@ -328,7 +348,7 @@
          const QFileInfo winePrefix(prefix);
          if (winePrefix.isSymLink()) {
              stopped = false;
-@@ -1277,7 +1277,7 @@
+@@ -1277,7 +1286,7 @@
          }
          if (started && stopped && result.files.empty() && !result.conduitsChanged && !result.palmDesktopSaved &&
              result.error.isEmpty()) report(QObject::tr("The installer supplied no files for this device."));
@@ -345,16 +365,16 @@
  
  #include <algorithm>
  #include <chrono>
-@@ -9,6 +10,8 @@
- namespace {
+@@ -10,6 +11,8 @@
  
  using Clock = std::chrono::steady_clock;
-+
-+std::atomic<uint32_t> networkHostAddress{0};
  
++std::atomic<uint32_t> networkHostAddress{0};
++
  int MsLeft(Clock::time_point deadline) {
      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
-@@ -274,7 +277,7 @@
+     return left > 0 ? int(std::min<long long>(left, 1 << 30)) : 0;
+@@ -283,7 +286,7 @@
  
  // The desktop's two handshake messages after the handheld's first (type 0x90), taken from a
  // standard desktop's exchange with a Palm OS 5 handheld. Bytes 30-33 of the first are the
@@ -363,7 +383,7 @@
  const uint8_t netSyncReply1[50] = {0x12, 0x01, 0, 0, 0, 0, 0, 0, 0, 0x20, 0, 0, 0, 0x24, 0xff, 0xff, 0xff, 0xff, 0x3c, 0x00, 0x3c, 0x00,
                                     0, 0, 0, 0, 0, 0, 0, 0, 0x0a, 0x00, 0x02, 0x02, 0x04, 0x27, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
  const uint8_t netSyncReply2[46] = {0x13, 0x01, 0, 0, 0, 0, 0, 0, 0, 0x20, 0, 0, 0, 0x20, 0xff, 0xff, 0xff, 0xff,
-@@ -298,6 +301,10 @@
+@@ -321,6 +324,10 @@
  
  }  // namespace
  
@@ -374,25 +394,7 @@
  uint16_t SlpCrc(const uint8_t* data, size_t size, uint16_t crc) {
      for (size_t i = 0; i < size; ++i) {
          crc ^= uint16_t(data[i]) << 8;
-@@ -344,14 +351,12 @@
-             const uint8_t* cmp = f.body.data() + 4;
-             if (cmp[0] != 1) continue;  // not a wakeup
-             auto padp = std::make_unique<PadpLink>(stream, in, uint8_t(0xff));
--            // Acknowledge the wakeup, then answer it on its own ID. A serial line moves to the
--            // handheld's top rate, as a desktop does; USB and the modem keep theirs.
-+            // Acknowledge the wakeup, then answer on its own ID. The serial cradle stays at 9600 baud.
-             Bytes ack{padpAck, f.body[1], f.body[2], f.body[3]};
-             const auto packet = SlpPacket(f.src, f.dest, slpTypePadp, f.xid, ack);
-             stream.Write(packet.data(), packet.size());
--            const uint32_t baud = Get32(cmp + 6);
--            const bool change = transport == Transport::serial && baud > 9600;
--            Bytes init{2, uint8_t(change ? 0x80 : 0), 1, 1, 0, 0, uint8_t(baud >> 24), uint8_t(baud >> 16), uint8_t(baud >> 8), uint8_t(baud)};
-+            const uint32_t baud = transport == Transport::serial ? 9600 : Get32(cmp + 6);
-+            Bytes init{2, 0, 1, 1, 0, 0, uint8_t(baud >> 24), uint8_t(baud >> 16), uint8_t(baud >> 8), uint8_t(baud)};
-             if (!padp->SendAs(init, f.xid)) {
-                 error = "The handheld didn't take the HotSync answer: " + padp->error;
-                 return nullptr;
-@@ -382,7 +387,14 @@
+@@ -422,7 +429,14 @@
              if (kind != 0x90) continue;
              auto net = std::make_unique<NetSyncLink>(stream, in, transport);
              Bytes message;
@@ -436,18 +438,7 @@
      info.partner = Get32(data.data() + pos + 12);
      pos += 20;
      for (unsigned i = 0; i < 2; ++i) {
-@@ -230,7 +235,9 @@
-         // WM5 sends nothing at the end of a sync, but it can be asked whether one is running.
-         const auto running = [&] { return ActiveSyncDesktopSyncRunning(client, profile.PcId(), guid, kinds); };
-         for (const auto end = Clock::now() + waits.begin; running().value_or(false) && Clock::now() < end;)
--            std::this_thread::sleep_for(waits.ask);
-+            // In short steps, so closing the connection ends it.
-+            for (const auto next = Clock::now() + waits.ask; Clock::now() < next && !pipes[1]->Ended();)
-+                std::this_thread::sleep_for(std::min(waits.ask, Waits::Time(50)));
-         StartActiveSyncDesktopSync(client, profile.PcId(), guid, kinds);
-         // The guest connects about a second after the start and syncs each folder in turn.
-         const auto start = Clock::now();
-@@ -293,7 +300,11 @@
+@@ -298,7 +303,11 @@
      server.Stop();
      for (auto& pipe : open) pipe->Close();
      for (auto& thread : threads) thread.join();
@@ -460,7 +451,7 @@
      if (!failure.empty()) throw std::runtime_error(failure);
      std::string error;
      if (!server.FinishActions(error)) throw std::runtime_error(error);
-@@ -304,9 +315,12 @@
+@@ -309,9 +318,12 @@
      auto summary = "Pocket Outlook synced: " + std::to_string(counts.toDevice) + " to the device, " +
                     std::to_string(counts.fromDevice) + " from it, " + std::to_string(counts.deleted) + " deleted";
      if (counts.conflicts) summary += ", " + std::to_string(counts.conflicts) + " conflicts kept as copies";
@@ -476,7 +467,7 @@
      return summary + ".";
  }
  
-@@ -318,7 +332,7 @@
+@@ -323,7 +335,7 @@
          status = {};
          status.syncs = count;
          status.state = SyncStatus::State::syncing;
@@ -485,7 +476,7 @@
          status.stage = "connecting";
      });
      running = true;
-@@ -376,8 +390,11 @@
+@@ -381,8 +393,11 @@
          // machine cannot send files into an arbitrary profile.
          const auto machine = options.machineKey.empty() ? std::string() : MachineDeviceKey(options.machineKey);
          const auto assigned = library.FindAssignment(machine);
@@ -499,14 +490,23 @@
          if (!chosen) throw std::runtime_error("Assign a sync profile to this device first.");
          ProfileSyncLock lock;
          if (!lock.Acquire(library.Root(), chosen->id, error)) throw std::runtime_error(error);
-@@ -386,11 +403,27 @@
+@@ -391,11 +406,14 @@
              throw std::runtime_error("The sync profile changed.");
          SyncProfile profile;
          if (!profile.Open(library.ProfilePath(*confirmed), error)) throw std::runtime_error(error);
 +        if (check.profilePcId && profile.PcId() != check.profilePcId)
 +            throw std::runtime_error("The sync profile " + options.profile + " was replaced.");
-         const auto info = Connect(control, rapi);
-         const auto key = machine.empty() ? "winmo:" + info.guid : machine;
+         DeviceInfo info;
+         try {
+             info = Connect(control, rapi);
+         } catch (const std::exception& failure) {
+-            profile.Log(machine, "ActiveSync: " + std::string(failure.what()) + " Wake-ups sent: " + std::to_string(wakeups) +
++            // Only an emulated device counts these.
++            if (!machine.empty()) profile.Log(machine, "ActiveSync: " + std::string(failure.what()) + " Wake-ups sent: " + std::to_string(wakeups) +
+                                      ", connections taken: " + std::to_string(connections) + ", refused: " + std::to_string(refused) + ".");
+             throw;
+         }
+@@ -403,6 +421,20 @@
  
          client = OpenRapi(rapi);
          if (rapiAccess) rapiAccess->Set(RapiAccess::State::busy);
@@ -527,7 +527,7 @@
  
          const auto current = library.FindAssignment(key);
          if (assigned && (!current || current->profileId != assigned->profileId))
-@@ -409,11 +442,14 @@
+@@ -421,11 +453,14 @@
              connected.generation = made->generation;  // so FinishAssignment after pairing finds the new row
          }
          manager.Update([&](SyncStatus& status) { status.profile = confirmed->name; });
@@ -544,7 +544,7 @@
          auto pairing = profile.ActiveSyncPairing(key);
          bool partnershipMissing = false, paired = false, guest = false;
          std::string pairingNote;
-@@ -427,13 +463,16 @@
+@@ -439,13 +474,16 @@
                  pairing = profile.ActiveSyncPairing(key);
              }
          }
@@ -562,7 +562,7 @@
              }
          }
          if (pairing == "requested") {
-@@ -450,6 +489,7 @@
+@@ -462,6 +500,7 @@
                  if (!automatic || !FrondRapiConnected(client.get())) throw;
                  pairingNote = "Couldn't set up a desktop partnership: " + std::string(failure.what());
                  profile.Log(key, "ActiveSync: " + pairingNote);
@@ -570,7 +570,7 @@
              }
          }
  
-@@ -462,6 +502,7 @@
+@@ -474,6 +513,7 @@
              files = "File exchange failed: " + std::string(failure.what());
              profile.Log(key, "ActiveSync: " + files);
              if (!FrondRapiConnected(client.get())) throw std::runtime_error(files);
@@ -578,7 +578,7 @@
          }
  
          std::string outlook;
-@@ -477,6 +518,7 @@
+@@ -489,6 +529,7 @@
                      outlook = "Pocket Outlook sync failed: " + std::string(error.what());
                      profile.Log(key, "ActiveSync: " + outlook);
                      if (!FrondRapiConnected(client.get())) throw std::runtime_error(outlook);
@@ -586,7 +586,7 @@
                  }
              }
          }
-@@ -484,7 +526,7 @@
+@@ -496,7 +537,7 @@
          auto queue = profile.PendingInstalls(key);
          queue.erase(std::remove_if(queue.begin(), queue.end(), [](const auto& item) { return item.target != "cab"; }), queue.end());
          int sent = 0;
@@ -595,6 +595,14 @@
          // overlapping installs. The next queued CAB can be sent by the next sync.
          if (!queue.empty()) {
              const auto& item = queue.front();
+@@ -507,6 +548,7 @@
+                 profile.Log(key, "ActiveSync: " + item.fileName + ": " + error);
+                 throw std::runtime_error(error);
+             }
++            profile.SetDeviceValue({}, "install-device-" + std::to_string(item.id), key);
+             if (!profile.FinishInstall(item.id, true, "Sent to Windows Mobile installer"))
+                 throw std::runtime_error("The CAB was sent, but its queue entry couldn't be updated.");
+             sent = 1;
 --- a/HotSync.cpp
 +++ b/HotSync.cpp
 @@ -1,7 +1,10 @@
@@ -691,7 +699,18 @@
          result.fast = user.lastSyncPc == profile.PcId() && !assignment.slowNext && !newUser;
          manager.Update([&](SyncStatus& s) { s.profile = info.name, s.user = user.name; });
          Log(std::string(newUser ? "New user " : "HotSync with ") + user.name + " over " + TransportName(transport) +
-@@ -304,8 +340,13 @@
+@@ -151,7 +187,9 @@
+         for (const auto& item : items) {
+             Progress(index++, item.dbName);
+             std::string why;
+-            if (InstallOne(item, why)) {
++            const bool installed = InstallOne(item, why);
++            profile.SetDeviceValue({}, "install-device-" + std::to_string(item.id), result.deviceKey);
++            if (installed) {
+                 ++result.installed;
+                 if (!profile.FinishInstall(item.id, true, "Installed"))
+                     throw Failure("Could not update the install queue");
+@@ -304,8 +342,13 @@
              return SaveRecovery(*existing, original, source, why);
          };
          if (!RunPalmConduits(dlp, library.ProfilePath(info), result.deviceKey, user, stop, wasFast, recovery,
@@ -707,7 +726,7 @@
      }
  
      void Backup() {
-@@ -431,6 +472,24 @@
+@@ -431,6 +474,24 @@
  
  }  // namespace
  
@@ -732,7 +751,7 @@
  HotSyncResult RunHotSync(PacketLink& link, const SyncOptions& options, const std::string& root, Transport transport,
                           SyncManager& manager, const std::atomic<bool>* stop) {
      Session s(link, options, manager, transport);
-@@ -438,18 +497,21 @@
+@@ -438,18 +499,21 @@
          s.Stage("user");
          Must(s.dlp.ReadSysInfo(s.sys), s.dlp, "Reading the handheld's system info");
          Must(s.dlp.ReadUserInfo(s.user), s.dlp, "Reading the handheld's user");

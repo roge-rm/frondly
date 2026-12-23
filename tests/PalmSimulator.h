@@ -22,6 +22,9 @@ class PalmSimulator {
     std::function<void(const QByteArray&)> send;
     int holdAt{-1};         // Never answers this request.
     bool held{};
+    uint32_t topRate{9600};   // The serial rate it asks for.
+    uint32_t lineRate{9600};  // The one it uses now.
+    bool quietAtRate{};       // Stops answering once the rate has changed.
     bool lockedDatabase{};  // Lists one database that can't be opened.
 
     PalmSimulator(uint32_t userId, std::string name, bool serial) : userId(userId), name(std::move(name)), serial(serial) {}
@@ -36,7 +39,8 @@ class PalmSimulator {
     }
 
     void start() {
-        if (serial) padp(1, {1, 0xc0, 0, 10, 1, 0, 1, 1, 0, 0, 0, 0, 0x25, 0x80});
+        lineRate = 9600;
+        if (serial) padp(1, {1, 0xc0, 0, 10, 1, 0, 1, 1, 0, 0, uint8_t(topRate >> 24), uint8_t(topRate >> 16), uint8_t(topRate >> 8), uint8_t(topRate)});
         else send(QByteArray::fromHex("01ff0000000190"));
     }
 
@@ -81,10 +85,13 @@ class PalmSimulator {
         const auto id = uint8_t(input[8]);
         const auto body = input.mid(10, size);
         input.remove(0, 12 + size);
-        if (body[0] != 1) return true;
+        if (body[0] != 1 || (quietAtRate && lineRate != 9600)) return true;
         padp(id, {2, uint8_t(body[1]), uint8_t(body[2]), uint8_t(body[3])});
         const auto message = body.mid(4);
-        if (message[0] == '\x02') return true;  // the answer to the wakeup
+        if (message[0] == '\x02') {  // the answer to the wakeup
+            if (message[1] & 0x80) lineRate = uint32_t(get16(message, 6)) << 16 | get16(message, 8);
+            return true;
+        }
         const auto answer = dlp(message);
         if (held) return false;
         frondSync::Bytes reply{1, 0xc0, uint8_t(answer.size() >> 8), uint8_t(answer.size())};

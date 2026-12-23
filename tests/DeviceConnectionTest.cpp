@@ -1,3 +1,4 @@
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -10,8 +11,10 @@
 #include <QThread>
 
 #if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <stdlib.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include "sync/Link.h"
@@ -20,8 +23,20 @@
 #include "DeviceConnection.h"
 #include "MobileSimulator.h"
 #include "PalmSimulator.h"
+#include "sync/RapiAccess.h"
 #include "sync/SyncStore.h"
 #include "sync/Wbxml.h"
+
+#if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
+// A pseudoterminal takes every rate, so this stands in for a port that doesn't.
+static speed_t fastestRate = B115200;
+extern "C" int tcsetattr(int fd, int when, const termios* settings) noexcept {
+    static const auto real = reinterpret_cast<int (*)(int, int, const termios*)>(dlsym(RTLD_NEXT, "tcsetattr"));
+    if (cfgetospeed(settings) <= fastestRate) return real(fd, when, settings);
+    errno = EINVAL;
+    return -1;
+}
+#endif
 
 namespace {
 
@@ -575,6 +590,77 @@ bool stopWithoutWaiting() {
     return true;
 }
 
+// With OneNote in use the link stays open after the sync, for calls from another thread, and closes in each of these ways.
+bool keptLink() {
+    enum { disconnected, stopping, closed, gone, midCall, goneMidCall };
+    for (const int how : {disconnected, stopping, closed, gone, midCall, goneMidCall}) {
+        TestProfile profile("Kept " + std::to_string(how));
+        auto session = std::make_unique<Session>();
+        auto& connection = session->connection;
+        int kept = 0;
+        QObject::connect(&connection, &DeviceConnection::partnershipRequested,
+                         [] { frondSync::SyncManager::Get().AnswerPartnership(false); });
+        QObject::connect(&connection, &DeviceConnection::linkIsKept, [&] { ++kept; });
+        connection.setKeepOpen(true);
+        CHECK(connection.start(DeviceConnection::Mode::activeSync, profile.target(mobileHandheld), {}, local, local).isEmpty());
+        CHECK(!connection.kept() && !connection.keptHandheld());
+        MobileSimulator mobile(19990);
+        CHECK(until([&] { return kept; }) && succeeded());
+        CHECK(!until([&] { return session->stopped; }, 300) && connection.isOpen() && connection.kept() && !connection.syncing());
+
+        const auto access = connection.keptHandheld();
+        CHECK(access);
+        std::atomic<int> removed{-1};
+        const auto remove = [&] {
+            access->WithClient([&](frondSync::RapiAccess::State state, FrondRapi* client) {
+                removed = state == frondSync::RapiAccess::State::ready && FrondRapiRemove(client, reinterpret_cast<const uint16_t*>(u"\\a"));
+            });
+        };
+        mobile.files["\\a"] = "a";
+        std::unique_ptr<QThread> worker(QThread::create(remove));
+        worker->start();
+        CHECK(until([&] { return removed >= 0; }) && removed == 1 && mobile.files.isEmpty());
+        worker->wait();
+
+        const bool calling = how == midCall || how == goneMidCall;
+        if (calling) {
+            removed = -1;
+            mobile.silent = true;
+            worker.reset(QThread::create(remove));
+            worker->start();
+            // The window keeps going while the call waits for the handheld.
+            CHECK(!until([&] { return session->stopped || removed >= 0; }, 300) && connection.kept());
+        }
+        QElapsedTimer timer;
+        timer.start();
+        if (how == closed) session.reset();
+        else if (how == stopping) connection.requestStop();
+        else if (how == gone || how == goneMidCall) {
+            mobile.rapi.abort();
+            mobile.control.abort();
+        } else connection.stop();
+        if (session) CHECK(until([&] { return session->stopped; }) && !connection.kept() && !connection.keptHandheld() && !connection.isOpen());
+        CHECK(timer.elapsed() < 1000 && succeeded() && kept == 1);
+        if (!calling) {
+            removed = -1;
+            remove();
+        } else {
+            worker->wait();
+        }
+        CHECK(removed == 0);
+    }
+    // A sync that didn't work closes the link as before.
+    TestProfile profile("Kept not");
+    Session session;
+    session.connection.setKeepOpen(true);
+    CHECK(session.connection.start(DeviceConnection::Mode::activeSync, profile.target({"winmo:00", "Other"}), {}, local, local).isEmpty());
+    MobileSimulator mobile(19990);
+    CHECK(until([&] { return session.questions == 1; }));
+    session.connection.answerHandheld(false);
+    CHECK(until([&] { return session.stopped; }) && failed() && !session.connection.kept());
+    return true;
+}
+
 bool backupFailure() {
     TestProfile profile("Backup");
     Session session;
@@ -615,6 +701,104 @@ bool sharedCradle(int master, const QString& port) {
     return true;
 }
 
+uint32_t portRate(int master) {
+    termios settings{};
+    if (tcgetattr(master, &settings)) return 0;
+    switch (cfgetospeed(&settings)) {
+        case B9600: return 9600;
+        case B19200: return 19200;
+        case B57600: return 57600;
+        case B115200: return 115200;
+        default: return 0;
+    }
+}
+
+// The port follows the rate the handheld agrees to and is back at 9600 for the next HotSync.
+bool cradleRate(int master, const QString& port) {
+    TestProfile profile("Rate");
+    Session session;
+    uint32_t used = 0;
+    int wrong = 0;
+    const auto hotSync = [&](PalmSimulator& palm, const std::function<bool()>& done, int timeoutMs = 3000) {
+        used = 0;
+        palm.send = [&](const QByteArray& bytes) {
+            wrong += portRate(master) != palm.lineRate;
+            if (write(master, bytes.data(), size_t(bytes.size())) < 0) qCritical("write");
+        };
+        palm.start();
+        return until([&] {
+            char chunk[256];
+            const auto count = read(master, chunk, sizeof(chunk));
+            if (count > 0) {
+                wrong += portRate(master) != palm.lineRate;
+                palm.receive({chunk, qsizetype(count)});
+                used = palm.lineRate;
+            }
+            return done();
+        }, timeoutMs);
+    };
+    const auto listen = [&] {
+        return session.connection.start(DeviceConnection::Mode::palmSerial, profile.target(), port, {}, {}).isEmpty();
+    };
+    // Whether a whole HotSync works at this rate.
+    const auto works = [&](uint32_t asked, uint32_t rate) {
+        PalmSimulator palm(0x1234, "Dan", true);
+        palm.topRate = asked;
+        const auto syncs = status().syncs;
+        CHECK(hotSync(palm, [&] { return status().syncs == syncs + 1; }));
+        CHECK(succeeded() && palm.ended && used == rate && !wrong);
+        CHECK(until([&] { return portRate(master) == 9600; }));
+        until([] { return false; }, 100);  // the port settles
+        return true;
+    };
+    CHECK(listen());
+    CHECK(works(115200, 115200) && works(57600, 57600) && works(9600, 9600));
+
+    // The handheld goes quiet after the change. The next one stays at 9600, then it changes again.
+    PalmSimulator lost(0x1234, "Dan", true);
+    lost.topRate = 115200;
+    lost.quietAtRate = true;
+    auto syncs = status().syncs;
+    CHECK(hotSync(lost, [&] { return status().syncs == syncs + 1; }, 40000) && failed());
+    CHECK(until([&] { return portRate(master) == 9600; }));
+    until([] { return false; }, 100);
+    CHECK(works(115200, 9600) && works(115200, 115200));
+
+    // The port stops taking the rate it took at the start.
+    fastestRate = B9600;
+    PalmSimulator refused(0x1234, "Dan", true);
+    refused.topRate = 115200;
+    syncs = status().syncs;
+    CHECK(hotSync(refused, [&] { return status().syncs == syncs + 1; }) && failed() && portRate(master) == 9600);
+    CHECK(works(115200, 9600));
+    session.connection.stop();
+
+    // A port that only takes less, or only 9600.
+    CHECK(listen() && works(115200, 9600));
+    session.connection.stop();
+    fastestRate = B19200;
+    CHECK(listen() && works(115200, 19200));
+    fastestRate = B115200;
+    session.connection.stop();
+
+    // Stopping while the engine waits for the port.
+    for (const bool wait : {true, false}) {
+        CHECK(listen());
+        PalmSimulator palm(0x1234, "Dan", true);
+        palm.topRate = 115200;
+        CHECK(hotSync(palm, [&] { return palm.lineRate == 115200; }));
+        until([] { return false; }, 20);
+        CHECK(portRate(master) == 9600);
+        QElapsedTimer timer;
+        timer.start();
+        session.stopped = false;
+        if (wait) session.connection.stop();
+        else session.connection.requestStop();
+        CHECK(until([&] { return session.stopped; }) && timer.elapsed() < 1000);
+    }
+    return true;
+}
+
 bool palmSerial(int master, const QString& port) {
     DeviceConnection connection;
     const auto error = connection.start(DeviceConnection::Mode::palmSerial, {"Test"}, port, {}, {});
@@ -622,7 +806,7 @@ bool palmSerial(int master, const QString& port) {
         qCritical().noquote() << error;
         return false;
     }
-    // The handheld advertises 115200. The desktop keeps the cradle at 9600.
+    // The handheld advertises 115200. The desktop agrees and its first request follows the change.
     const auto wakeup = frondSync::SlpPacket(3, 3, 2, 7, {1, 0xc0, 0, 10, 1, 0, 1, 1, 0, 0, 0, 1, 0xc2, 0});
     if (write(master, wakeup.data(), wakeup.size()) != ssize_t(wakeup.size())) return false;
     QByteArray response;
@@ -632,7 +816,7 @@ bool palmSerial(int master, const QString& port) {
             if (count > 0) response.append(chunk, count);
             return response.size() >= 42;
         })) return false;
-    if (response.mid(16 + 14, 10) != QByteArray::fromHex("02000101000000002580")) return false;
+    if (response.mid(16 + 14, 10) != QByteArray::fromHex("0280010100000001c200")) return false;
     const auto ack = frondSync::SlpPacket(3, 3, 2, 7, {2, 0xc0, 0, 10});
     if (write(master, ack.data(), ack.size()) != ssize_t(ack.size())) return false;
     return until([&] {
@@ -694,9 +878,11 @@ int main(int argc, char** argv) {
     run("unconfirmed change", unconfirmedChange());
     run("partnership question once", stalePartnership());
     run("stop without waiting", stopWithoutWaiting());
+    run("link kept for OneNote", keptLink());
     run("backup failure", backupFailure());
 #if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
     run("shared cradle", runPalmSerial(sharedCradle));
+    run("cradle rate", runPalmSerial(cradleRate));
 #endif
     return failures ? 1 : 0;
 }

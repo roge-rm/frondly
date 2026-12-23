@@ -80,6 +80,7 @@ qt_add_executable(frondly WIN32 MACOSX_BUNDLE
     src/DeviceConnection.cpp
     src/DeviceConnection.h
     src/pim/PimSourcesPage.cpp
+    src/onenote/ConnectedHandheld.cpp
     src/onenote/OneNoteCodec.cpp
     src/onenote/OneNotePage.cpp
     src/onenote/OneNoteSync.cpp
@@ -202,9 +203,10 @@ endif()
 option(FRONDLY_TEST_ONENOTE "Build the focused OneNote sync regression test" OFF)
 if(FRONDLY_TEST_ONENOTE)
     enable_testing()
-    add_executable(test-onenote tests/OneNoteSyncTest.cpp src/onenote/OneNoteCodec.cpp
-        src/onenote/OneNoteSync.cpp)
-    target_include_directories(test-onenote PRIVATE src)
+    # The test has its own RAPI client, so it doesn't link Frond's.
+    add_executable(test-onenote tests/OneNoteSyncTest.cpp src/onenote/ConnectedHandheld.cpp
+        src/onenote/OneNoteCodec.cpp src/onenote/OneNoteSync.cpp)
+    target_include_directories(test-onenote PRIVATE src "${frond_common}")
     target_link_libraries(test-onenote PRIVATE Qt6::Core Qt6::Network Qt6::Xml)
     add_test(NAME onenote-sync COMMAND test-onenote)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -238,8 +240,9 @@ if(FRONDLY_TEST_PIM)
         add_test(NAME sources-page COMMAND test-sources-page)
         set_tests_properties(sources-page PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen TIMEOUT 60)
         add_executable(test-app-window tests/AppWindowTest.cpp src/AppWindow.cpp src/Theme.cpp src/DeviceSetup.cpp
-            src/DeviceConnection.cpp src/DeviceConnection.h src/pim/PimSourcesPage.cpp src/onenote/OneNoteCodec.cpp
-            src/onenote/OneNotePage.cpp src/onenote/OneNoteSync.cpp "${adapted}/InstallerRunner.cpp"
+            src/DeviceConnection.cpp src/DeviceConnection.h src/pim/PimSourcesPage.cpp
+            src/onenote/ConnectedHandheld.cpp src/onenote/OneNoteCodec.cpp src/onenote/OneNotePage.cpp
+            src/onenote/OneNoteSync.cpp "${adapted}/InstallerRunner.cpp"
             "${adapted}/SyncWindow.cpp" "${adapted}/SyncWindow.h" "${frond_desktop}/SyncFiles.cpp")
         set_target_properties(test-app-window PROPERTIES AUTOMOC ON)
         target_compile_definitions(test-app-window PRIVATE FRONDLY_STANDALONE)
@@ -248,6 +251,10 @@ if(FRONDLY_TEST_PIM)
         if(TARGET Qt6::SerialPort)
             target_compile_definitions(test-app-window PRIVATE FRONDLY_SERIAL)
             target_link_libraries(test-app-window PRIVATE Qt6::SerialPort)
+        endif()
+        if(TARGET frondly-onenote-helpers)
+            add_dependencies(test-app-window frondly-onenote-helpers)
+            target_compile_definitions(test-app-window PRIVATE FRONDLY_ONENOTE)
         endif()
         if(MINGW)
             target_link_options(test-app-window PRIVATE -Wl,--wrap=rename)

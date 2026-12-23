@@ -45,4 +45,6 @@ QString deviceConnectionName(DeviceConnection::Mode mode);
 QString deviceProfileName(frondSync::SyncLibrary& library, const SavedDevice& device);
 // The saved handheld, or for a device without one, the only one of its kind assigned to the profile.
 Handheld expectedHandheld(frondSync::SyncLibrary& library, const QString& syncRoot, const SavedDevice& device);
+// The handheld's folder the profile's files sync with, or nothing until they have.
+QString handheldFilesFolder(frondSync::SyncLibrary& library, const QString& syncRoot, const SavedDevice& device);
 QString handheldQuestionText(const QString& device, const QString& profile, const Handheld& expected, const Handheld& connected);

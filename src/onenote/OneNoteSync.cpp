@@ -1,4 +1,5 @@
 #include "OneNoteLink.h"
+#include "ConnectedHandheld.h"
 #include "HelperPaths.h"
 
 #include <QCoreApplication>
@@ -85,7 +86,7 @@ QByteArray line(Device& device, QByteArray& buffer, int remaining, Wait wait, Al
     }
 }
 
-class Socket {
+class Socket : public HandheldFiles {
 public:
     explicit Socket(const QString& path) {
         if (!QDir::isAbsolutePath(path)) fail(tr("Enter the absolute path to the private Frond RAPI socket."));
@@ -119,11 +120,12 @@ public:
         const QByteArray bytes = QJsonDocument(fields).toJson(QJsonDocument::Compact) + '\n';
         if (socket.write(bytes) != bytes.size() ||
             (socket.bytesToWrite() && !socket.waitForBytesWritten(timeout)))
-            fail(tr("Could not send a request to Frond."));
+            fail(connected() ? tr("Could not send a request to Frond.") : tr("The Frond emulator disconnected."));
         QJsonObject result;
         do {
             const auto reply = line(socket, buffer, timeout, [this](int ms) { socket.waitForReadyRead(ms); },
-                [this] { return socket.state() == QLocalSocket::ConnectedState; });
+                [this] { return connected(); });
+            if (reply.isEmpty()) fail(connected() ? tr("The Frond emulator did not reply.") : tr("The Frond emulator disconnected."));
             result = QJsonDocument::fromJson(reply).object();
             // A stop can leave the reply to an earlier request unread.
         } while (result.value("id").toInt() > 0 && result.value("id").toInt() < counter);
@@ -140,7 +142,7 @@ public:
         fail(tr("Frond RAPI returned an error (%1).").arg(result.value("message").toString()));
     }
 
-    std::optional<QByteArray> get(const QString& path) {
+    std::optional<QByteArray> get(const QString& path) override {
         const auto reply = request("get", path);
         if (reply.value("kind") == "guest" && reply.value("code").toInt() == 2) return {};
         expect(reply);
@@ -150,12 +152,19 @@ public:
         return *data;
     }
 
-    void put(const QString& path, const QByteArray& bytes) {
+    void put(const QString& path, const QByteArray& bytes) override {
         expect(request("put", path, {{"data", QString::fromLatin1(bytes.toBase64())}}));
     }
 
+    void run(const QString& path, const QString& args, bool& running) override {
+        const auto reply = request("exec", path, {{"args", args}});
+        running = reply.value("ok").toBool() && reply.value("launched").toBool();
+        expect(reply);
+        if (!running) fail(tr("Could not start the OneNote Mobile helper."));
+    }
+
     // Windows CE keeps a program's file locked until it has closed, just after its reply appears.
-    void remove(const QString& path) {
+    void remove(const QString& path) override {
         for (int attempt = 0; attempt < 5; ++attempt) {
             if (attempt) QThread::msleep(200);
             const auto reply = request("remove", path);
@@ -165,6 +174,8 @@ public:
     }
 
 private:
+    bool connected() const { return socket.state() == QLocalSocket::ConnectedState; }
+
     QLocalSocket socket;
     QByteArray buffer;
     int counter{0};
@@ -178,20 +189,21 @@ void appendWord(QByteArray& bytes, quint32 value) {
 
 class Mobile : public MobileLink {
 public:
-    Mobile(const QString& endpoint, const QByteArray& executable, int wait)
-        : socket(endpoint), executable(executable), wait(wait) {}
+    Mobile(std::unique_ptr<HandheldFiles> handheld, const QByteArray& executable, int wait)
+        : handheld(std::move(handheld)), executable(executable), wait(wait) {}
 
     QString identity() override {
-        const auto existing = socket.get(deviceIdPath);
-        if (existing) {
+        const auto existing = handheld->get(deviceIdPath);
+        // A link cut while saving a new identifier can leave the file empty.
+        if (existing && !existing->isEmpty()) {
             static const QRegularExpression idPattern(R"(\A[0-9a-f]{32}\z)");
             const auto id = QString::fromLatin1(*existing);
             if (idPattern.match(id).hasMatch()) return id;
             fail(tr("The Windows Mobile OneNote device identifier is invalid."));
         }
         const auto id = token();
-        socket.put(deviceIdPath, id.toLatin1());
-        if (socket.get(deviceIdPath) != id.toLatin1()) fail(tr("Could not save the mobile device identifier."));
+        handheld->put(deviceIdPath, id.toLatin1());
+        if (handheld->get(deviceIdPath) != id.toLatin1()) fail(tr("Could not save the mobile device identifier."));
         return id;
     }
 
@@ -222,7 +234,7 @@ public:
 private:
     // One helper run's files on the handheld. They hold note text, so they go however the run ends.
     struct HelperFiles {
-        Socket& socket;
+        HandheldFiles& handheld;
         const QString path;
         bool running{false};
 
@@ -233,10 +245,10 @@ private:
                 QElapsedTimer clock;
                 clock.start();
                 while (running && clock.elapsed() < 5000) {
-                    if (socket.get(path + ".out")) break;
+                    if (handheld.get(path + ".out")) break;
                     QThread::msleep(200);
                 }
-                for (const auto* ending : {".out", ".in", ".tmp", ".exe"}) socket.remove(path + ending);
+                for (const auto* ending : {".out", ".in", ".tmp", ".exe"}) handheld.remove(path + ending);
             } catch (const Failure&) {
                 // The next helper run clears what is left.
             }
@@ -249,32 +261,30 @@ private:
         QByteArray input;
         appendWord(input, action);
         appendWord(input, oid);
-        appendWord(input, 1);
+        appendWord(input, 0);  // The helper picks the partner number.
         input += QByteArray::fromHex("0e000000000000008e120000e8030000");
         input += packets;
-        HelperFiles files{socket, path};
-        socket.put(path + ".exe", executable);
-        socket.put(path + ".in", input);
+        HelperFiles files{*handheld, path};
+        handheld->put(path + ".exe", executable);
+        handheld->put(path + ".in", input);
         checkCancellation();
         files.running = true;
-        const auto launched = socket.request("exec", path + ".exe", {{"args", unique}});
-        files.running = launched.value("ok").toBool() && launched.value("launched").toBool();
-        socket.expect(launched);
-        if (!launched.value("launched").toBool()) fail(tr("Could not start the OneNote Mobile helper."));
+        handheld->run(path + ".exe", unique, files.running);
         QElapsedTimer clock;
         clock.start();
         while (clock.elapsed() < wait) {
-            if (auto output = socket.get(path + ".out")) {
+            checkCancellation();
+            if (auto output = handheld->get(path + ".out")) {
                 files.running = false;
                 return parseMobileReply(*output);
             }
             QThread::msleep(400);
         }
         files.running = false;
-        fail(tr("The OneNote Mobile helper did not reply. Check that Office Mobile 2010 is installed and the device is awake."));
+        fail(tr("The OneNote Mobile helper did not reply. Check that OneNote Mobile is installed and the handheld is awake."));
     }
 
-    Socket socket;
+    const std::unique_ptr<HandheldFiles> handheld;
     const QByteArray executable;
     const int wait;
 };
@@ -885,8 +895,12 @@ QList<Section> localSections(DesktopLink& desktop) {
     return result;
 }
 
+std::unique_ptr<MobileLink> openMobile(std::unique_ptr<HandheldFiles> handheld, const QByteArray& helper, int wait) {
+    return std::make_unique<Mobile>(std::move(handheld), helper, wait);
+}
+
 std::unique_ptr<MobileLink> openMobile(const QString& socket, const QByteArray& helper, int wait) {
-    return std::make_unique<Mobile>(socket, helper, wait);
+    return openMobile(std::make_unique<Socket>(socket), helper, wait);
 }
 
 quint32 MobileReply::word(qsizetype index) const { return qFromLittleEndian<quint32>(report.constData() + index * 4); }
@@ -988,9 +1002,9 @@ Result sync(const Target& target, const Choices& choices) {
     Result result;
     try {
         const auto prefix = QFileInfo(target.prefix).canonicalFilePath();
-        const auto path = QFileInfo(target.socket).canonicalFilePath();
-        if (prefix.isEmpty() || path.isEmpty() || target.section.id.isEmpty())
-            fail(tr("Choose a Wine prefix, local notebook section and private Frond RAPI socket."));
+        const auto path = target.handheld ? QString{} : QFileInfo(target.socket).canonicalFilePath();
+        if (prefix.isEmpty() || target.section.id.isEmpty()) fail(tr("Choose a Wine prefix and a local notebook section."));
+        if (!target.handheld && path.isEmpty()) fail(tr("Choose a private Frond RAPI socket."));
         const auto dataRoot = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
         const auto library = dataRoot + "/onenote";
         const auto userRuntime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
@@ -1001,7 +1015,7 @@ Result sync(const Target& target, const Choices& choices) {
         QLockFile desktopLock(runtime + "/onenote-" + key + ".lock");
         acquire(desktopLock);
         QLockFile deviceLock(runtime + "/rapi-" + lockKey(path.toUtf8()) + ".lock");
-        acquire(deviceLock);
+        if (!target.handheld) acquire(deviceLock);
         Desktop desktop(prefix);
         const auto sections = localSections(desktop);
         const auto destination = std::find_if(sections.begin(), sections.end(),
@@ -1009,7 +1023,8 @@ Result sync(const Target& target, const Choices& choices) {
         if (destination == sections.end()) fail(tr("Open the selected local notebook in OneNote and try again."));
         QFile program(helper("mobile.exe"));
         if (!program.open(QIODevice::ReadOnly)) fail(tr("The Windows Mobile OneNote helper is missing."));
-        const auto mobile = openMobile(path, program.readAll());
+        const auto mobile = target.handheld ? openMobile(connectedHandheld(target.handheld), program.readAll())
+                                            : openMobile(path, program.readAll());
         syncSection(desktop, *mobile, destination->id, library + '/' + key + ".json", choices, result);
     } catch (const Failure& failure) {
         result.error = failure.text;

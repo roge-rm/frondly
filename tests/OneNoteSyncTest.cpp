@@ -1,4 +1,5 @@
-#include "onenote/OneNoteLink.h"
+#include "onenote/ConnectedHandheld.h"
+#include "sync/RapiAccess.h"
 
 #include <QCoreApplication>
 #include <QDebug>
@@ -18,12 +19,7 @@
 #include <initializer_list>
 
 namespace {
-QByteArray sample(const QByteArray& body = "First line.", const QByteArray& title = "A mobile note") {
-    const QByteArray rtf = "{\\urtf1\\ansi\\ansicpg1252\\deff0\\deflang1033"
-        "{\\fonttbl{\\f0\\fswiss\\fcharset0 Tahoma;}}\r\n"
-        "{\\*\\generator msftedit 5.50.30.2001;}\\viewkind4\\uc1\\pard\\f0\\fs18 "
-        + title + "\\par\r\n" + body + "\\par\r\n}\r\n" + QByteArray(1, '\0');
-    const QByteArray name = title + ".00000001.1sp";
+QByteArray wrap(const QByteArray& name, const QByteArray& rtf) {
     QByteArray packet(7 + name.size() * 2 + 4, '\0');
     packet[4] = 1;
     qToLittleEndian<quint16>(name.size(), packet.data() + 5);
@@ -33,6 +29,14 @@ QByteArray sample(const QByteArray& body = "First line.", const QByteArray& titl
     packet += rtf;
     qToLittleEndian<quint32>(packet.size() - 4, packet.data());
     return packet;
+}
+
+QByteArray sample(const QByteArray& body = "First line.", const QByteArray& title = "A mobile note") {
+    const QByteArray rtf = "{\\urtf1\\ansi\\ansicpg1252\\deff0\\deflang1033"
+        "{\\fonttbl{\\f0\\fswiss\\fcharset0 Tahoma;}}\r\n"
+        "{\\*\\generator msftedit 5.50.30.2001;}\\viewkind4\\uc1\\pard\\f0\\fs18 "
+        + title + "\\par\r\n" + body + "\\par\r\n}\r\n" + QByteArray(1, '\0');
+    return wrap(title + ".00000001.1sp", rtf);
 }
 
 int failed = 0;
@@ -792,7 +796,275 @@ void checkHelperFiles() {
         Handheld handheld(Handheld::disconnects);
         QElapsedTimer time;
         time.start();
-        check(!read(handheld, packet).isEmpty() && time.elapsed() < 5000, "A lost connection ends the cleanup");
+        check(read(handheld, packet) == "The Frond emulator disconnected." && time.elapsed() < 5000,
+              "A lost connection says so and ends the cleanup");
+    }
+}
+
+// Packets with the structure OneNote Mobile 2007 gave, and made-up text.
+QByteArray plain2007() {
+    return wrap("Trail day.00000002.1sp", "{\\urtf1\\ansi\\ansicpg1252\\deff0\\deflang4105{\\fonttbl{\\f0\\fswiss\\fcharset0 Tahoma;}}\r\n"
+        "{\\*\\generator msftedit 5.50.30.2001;}\\viewkind4\\uc1\\pard\\f0\\fs18 Trail day\\par\r\n\\par\r\nBring two maps\\par\r\n}\r\n"
+        + QByteArray(1, '\0'));
+}
+
+QByteArray formatted2007() {
+    return wrap("Packing list.00000001.1sp", "{\\urtf1\\ansi\\ansicpg0\\deff0{\\fonttbl{\\f0\\fswiss\\fprq2\\fcharset0 System;}{\\f1\\fnil\\fcharset2 Symbol;}}\r\n"
+        "{\\*\\listtable\r\n{\\list\\listhybrid\r\n"
+        "{\\listlevel\\levelnfc0\\leveljc0\\levelstartat1{\\leveltext\\'02\\'00.;}{\\levelnumbers\\'01;}\\jclisttab\\tx0}\r\n"
+        "{\\listlevel\\levelnfc23\\leveljc0\\levelstartat0{\\leveltext\\'01\\'B7;}{\\levelnumbers;}\\f1\\jclisttab\\tx0}\\listid1}}\r\n"
+        "{\\*\\listoverridetable{\\listoverride\\listid1\\listoverridecount0\\ls1}}\r\n"
+        "{\\*\\generator Riched20 12.0.3417.1003;}\\viewkind4\\uc1\\pard\\tx720\\b\\f0\\fs20\\lang1033 Packing list\\par\r\n"
+        "\\b0 Pack the \\b tent\\b0 , the \\i stove\\i0  and the \\ul rope\\ulnone .\\par\r\n\\par\r\n\\pard\r\n"
+        "{\\listtext\\f0 \\'c2\\'b7\\tab}\\ls1\\ilvl1\\fi-300\\li300\\tx720 Two maps\\par\r\n{\\listtext\\f0 0)\\tab}Lunch\\par\r\n"
+        "\\pard\\tx720\\par\r\nCaf\xc3\xa9 at noon.\\par\r\n}\r\n" + QByteArray(1, '\0'));
+}
+
+void checkMobile2007() {
+    const auto plain = decodeMobile(plain2007());
+    check(plain && plain->text == Text{"Trail day", "\nBring two maps"}, "A plain note from OneNote Mobile 2007 decodes");
+    check(!decodeMobile(formatted2007()) && replaceMobileText(formatted2007(), {"Packing list", "Lunch"}).isEmpty(),
+          "A formatted note from OneNote Mobile 2007 is left alone");
+    Bench bench;
+    bench.mobile.notes = {{1, formatted2007()}, {2, plain2007()}};
+    auto result = bench.run();
+    check(result.error.isEmpty() && result.skipped == 1 && result.desktop == 1 && bench.desktop.pages.size() == 1 && bench.entry(1).isEmpty(),
+          "The sync goes on after a formatted note");
+    bench.desktop.pages["page-1"].lines = {"", "Bring one map"};
+    result = bench.run();
+    check(result.skipped == 1 && result.mobile == 1 && bench.mobile.notes[1] == formatted2007() &&
+          decodeMobile(bench.mobile.notes[2])->text.body == "\nBring one map", "The plain note syncs both ways beside it");
+}
+}
+
+// A RAPI client whose handheld has OneNote Mobile and our helper.
+struct FrondRapi {
+    QMap<QString, QByteArray> files{{"\\Temp\\other.txt", "Someone else's"}};
+    QMap<quint32, QByteArray> notes;
+    QMap<uint32_t, QString> handles;
+    QMap<uint32_t, qsizetype> offsets;
+    uint32_t lastHandle{0}, error{0};
+    std::atomic<bool> launched{false};
+    int calls{0}, cutAt{-1};  // the call the link drops in
+    int delay{0};             // before the helper's reply, in milliseconds
+    bool connected{true}, partnerGiven{false};
+    QElapsedTimer started;
+    QString resultPath;
+    QByteArray result;
+
+    bool call() {
+        if (calls++ == cutAt) connected = false;
+        error = 0;
+        if (connected && !resultPath.isEmpty() && started.elapsed() >= delay) {
+            files[resultPath] = result;
+            resultPath.clear();
+        }
+        return connected;
+    }
+    bool answer(uint32_t code) { return !(error = code); }
+
+    void help(const QByteArray& input) {
+        const auto word = [&input](int index) { return qFromLittleEndian<quint32>(input.constData() + index * 4); };
+        QByteArray report(MobileReply::words * 4, '\0'), payload;
+        const auto put = [&report](int index, quint32 value) { qToLittleEndian(value, report.data() + index * 4); };
+        put(MobileReply::magic, 0x4f4e4652);
+        put(MobileReply::version, 2);
+        put(MobileReply::stage, word(0) == 1 ? 6 : 10);
+        put(MobileReply::count, 1);
+        partnerGiven |= word(2) != 0;
+        const auto oid = word(1);
+        if (word(0) == 1) {
+            put(MobileReply::count, notes.size());
+            put(MobileReply::unchanged, notes.size());
+            for (const auto id : notes.keys()) {
+                payload.resize(payload.size() + 4);
+                qToLittleEndian(id, payload.data() + payload.size() - 4);
+            }
+        } else if (word(0) == 2) {
+            payload = notes[oid];
+            put(MobileReply::packetResult, 0x00140001);
+        } else if (input.mid(28).startsWith(notes[oid])) {
+            notes[oid] = input.mid(28 + notes[oid].size());
+        } else {
+            put(MobileReply::setupResult, 0x80040001);
+        }
+        result = payload + report;
+    }
+};
+
+extern "C" {
+bool FrondRapiConnected(const FrondRapi* client) { return client->connected; }
+uint32_t FrondRapiError(FrondRapi* client) { return client->error; }
+uint32_t FrondRapiOpenFile(FrondRapi* client, const uint16_t* path) {
+    const auto name = QString::fromUtf16(reinterpret_cast<const char16_t*>(path));
+    if (!client->call() || !client->answer(client->files.contains(name) ? 0 : 2)) return UINT32_MAX;
+    client->handles[++client->lastHandle] = name;
+    return client->lastHandle;
+}
+uint32_t FrondRapiReplace(FrondRapi* client, const uint16_t* path) {
+    if (!client->call()) return UINT32_MAX;
+    const auto name = QString::fromUtf16(reinterpret_cast<const char16_t*>(path));
+    client->files[name].clear();
+    client->handles[++client->lastHandle] = name;
+    return client->lastHandle;
+}
+bool FrondRapiRead(FrondRapi* client, uint32_t handle, void* data, uint32_t capacity, uint32_t* count) {
+    if (!client->call()) return false;
+    const auto part = client->files[client->handles[handle]].mid(client->offsets[handle], capacity);
+    memcpy(data, part.constData(), size_t(part.size()));
+    client->offsets[handle] += part.size();
+    *count = uint32_t(part.size());
+    return true;
+}
+bool FrondRapiWrite(FrondRapi* client, uint32_t handle, const void* data, uint32_t size) {
+    if (!client->call()) return false;
+    client->files[client->handles[handle]].append(static_cast<const char*>(data), size);
+    return true;
+}
+bool FrondRapiCloseFile(FrondRapi* client, uint32_t handle) {
+    if (!client->call()) return false;
+    return client->handles.remove(handle);
+}
+bool FrondRapiRemove(FrondRapi* client, const uint16_t* path) {
+    if (!client->call()) return false;
+    const auto name = QString::fromUtf16(reinterpret_cast<const char16_t*>(path));
+    // The program stays locked until it has replied.
+    if (name.endsWith(".exe") && !client->resultPath.isEmpty()) return client->answer(32);
+    return client->answer(client->files.remove(name) ? 0 : 2);
+}
+bool FrondRapiRun(FrondRapi* client, const uint16_t* path, const uint16_t* args) {
+    if (!client->call()) return false;
+    const auto stem = QString::fromUtf16(reinterpret_cast<const char16_t*>(path)).chopped(4);
+    if (!client->files.contains(stem + ".exe") || !stem.endsWith(QString::fromUtf16(reinterpret_cast<const char16_t*>(args))))
+        return client->answer(2);
+    client->help(client->files[stem + ".in"]);
+    client->resultPath = stem + ".out";
+    client->started.start();
+    client->launched = true;
+    return true;
+}
+}
+
+namespace {
+struct Link {
+    FrondRapi client;
+    frondSync::SyncPipe control, rapi;
+    std::shared_ptr<frondSync::RapiAccess> access = std::make_shared<frondSync::RapiAccess>();
+
+    Link() { access->Set(frondSync::RapiAccess::State::ready, &client, &control, &rapi); }
+    Result sync(FakeDesktop& desktop, const QString& ledger) {
+        Result result;
+        try {
+            const auto mobile = openMobile(connectedHandheld(access), QByteArray(3000, 'x'), 3000);
+            syncSection(desktop, *mobile, "section", ledger, {}, result);
+        } catch (const Failure& failure) {
+            result.error = failure.text;
+        }
+        return result;
+    }
+    bool clean() const {
+        for (const auto& path : client.files.keys()) if (path.startsWith("\\Temp\\frondly")) return false;
+        return client.files.contains("\\Temp\\other.txt") && client.handles.isEmpty();
+    }
+};
+
+void checkConnectedHandheld() {
+    using State = frondSync::RapiAccess::State;
+    const QString dropped = "The handheld disconnected.";
+    int calls = 0;
+    {
+        QTemporaryDir folder;
+        FakeDesktop desktop;
+        Link link;
+        link.client.notes = {{1, formatted2007()}, {2, plain2007()}};
+        const auto ledger = folder.filePath("ledger.json");
+        auto result = link.sync(desktop, ledger);
+        check(result.error.isEmpty() && result.desktop == 1 && result.skipped == 1 && link.clean(), "Notes come from the connected handheld");
+        desktop.pages["page-1"].lines = {"Desktop edit."};
+        link.client.calls = 0;
+        result = link.sync(desktop, ledger);
+        calls = link.client.calls;
+        check(result.error.isEmpty() && result.mobile == 1 && link.clean() && link.client.notes[1] == formatted2007() &&
+              decodeMobile(link.client.notes[2])->text.body == "Desktop edit.", "A desktop edit reaches the connected handheld");
+        check(link.sync(desktop, ledger).unchanged == 1 && !link.client.partnerGiven, "The helper is left to pick the partner number");
+
+        // The same handheld is needed the next time.
+        link.client.files["\\frondly-onenote-device.id"] = QByteArray(32, 'a');
+        check(link.sync(desktop, ledger).error.contains("paired with a different"), "A section stays with one handheld");
+
+        link.access->Set(State::busy);
+        check(link.sync(desktop, ledger).error == "Wait for the current ActiveSync operation to finish.", "A busy link says so");
+        link.access->Set(State::disconnected);
+        check(link.sync(desktop, ledger).error == dropped, "A closed link says so");
+    }
+    // A drop during the first sync can leave the identifier file empty.
+    {
+        const QString idPath = "\\frondly-onenote-device.id";
+        bool left = false;
+        for (int cut = 0; !left && cut < calls; ++cut) {
+            QTemporaryDir folder;
+            FakeDesktop desktop;
+            Link link;
+            link.client.notes = {{2, plain2007()}};
+            link.client.cutAt = cut;
+            const auto ledger = folder.filePath("ledger.json");
+            auto result = link.sync(desktop, ledger);
+            left = link.client.files.contains(idPath) && link.client.files[idPath].isEmpty();
+            if (!left) continue;
+            check(result.error == dropped, "A dropped first sync says so");
+            link.client.connected = true;
+            link.client.cutAt = -1;
+            link.client.handles.clear();
+            result = link.sync(desktop, ledger);
+            check(result.error.isEmpty() && result.desktop == 1 && link.client.files[idPath].size() == 32,
+                  "An empty identifier file is written again");
+            link.client.files[idPath] = "not an identifier";
+            check(link.sync(desktop, ledger).error.contains("identifier is invalid") &&
+                  link.client.files[idPath] == "not an identifier", "Any other identifier is left and fails");
+        }
+        check(left, "A drop leaves an empty identifier file");
+    }
+    // The link drops in each call of a sync that writes to the handheld, and the next sync finishes it.
+    check(calls > 20, "The write takes several calls");
+    for (int cut = 0; cut < calls; ++cut) {
+        QTemporaryDir folder;
+        FakeDesktop desktop;
+        Link link;
+        link.client.notes = {{2, plain2007()}};
+        const auto ledger = folder.filePath("ledger.json");
+        link.sync(desktop, ledger);
+        desktop.pages["page-1"].lines = {"Desktop edit."};
+        link.client.calls = 0;
+        link.client.cutAt = cut;
+        auto result = link.sync(desktop, ledger);
+        // Clearing up after the last reply isn't part of the result.
+        check(result.error == dropped || (result.error.isEmpty() && result.mobile + result.skipped == 1) , "A dropped link says so");
+        link.client.connected = true;
+        link.client.cutAt = -1;
+        link.client.handles.clear();
+        result = link.sync(desktop, ledger);
+        check(result.error.isEmpty() && result.conflicts == 0 && result.mobile + result.unchanged == 1 && desktop.pages.size() == 1 &&
+              decodeMobile(link.client.notes[2])->text.body == "Desktop edit.", "The sync after a dropped link finishes the write");
+    }
+    // Closing the window stops the sync, which clears its files. A closed link ends it at once.
+    for (const bool closeLink : {false, true}) {
+        QTemporaryDir folder;
+        FakeDesktop desktop;
+        Link link;
+        link.client.notes = {{2, plain2007()}};
+        link.client.delay = 700;
+        Result result;
+        const std::unique_ptr<QThread> worker(QThread::create([&] { result = link.sync(desktop, folder.filePath("ledger.json")); }));
+        worker->start();
+        while (!link.client.launched) QThread::msleep(1);
+        QElapsedTimer time;
+        time.start();
+        if (closeLink) link.rapi.Close();
+        else worker->requestInterruption();
+        worker->wait();
+        check(time.elapsed() < 3000 && desktop.pages.isEmpty() && result.error == (closeLink ? dropped : "OneNote sync stopped."),
+              "Closing midway ends the sync");
+        check(closeLink || link.clean(), "A stopped sync clears its files off the handheld");
     }
 }
 }
@@ -847,5 +1119,7 @@ int main(int argc, char** argv) {
     checkPages();
     checkLedger();
     checkHelperFiles();
+    checkMobile2007();
+    checkConnectedHandheld();
     return failed != 0;
 }

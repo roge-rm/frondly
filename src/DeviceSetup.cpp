@@ -1,4 +1,5 @@
 #include "DeviceSetup.h"
+#include "sync/ActiveSyncFiles.h"
 
 #include <QCollator>
 #include <QComboBox>
@@ -443,6 +444,15 @@ Handheld expectedHandheld(frondSync::SyncLibrary& library, const QString& syncRo
         only = {key, handheldName(assignment.userName)};
     }
     return only;
+}
+
+QString handheldFilesFolder(frondSync::SyncLibrary& library, const QString& syncRoot, const SavedDevice& device) {
+    const auto key = expectedHandheld(library, syncRoot, device).key;
+    const auto info = library.FindProfile(device.profileId);
+    frondSync::SyncProfile profile;
+    std::string error;
+    if (key.isEmpty() || !info || !profile.Open(library.ProfilePath(*info), error) || profile.PcId() != device.profilePcId) return {};
+    return QString::fromStdString(frondSync::ActiveSyncGuestFolder(profile, key.toStdString()));
 }
 
 QString handheldQuestionText(const QString& device, const QString& profile, const Handheld& expected, const Handheld& connected) {

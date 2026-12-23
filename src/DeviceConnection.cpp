@@ -10,8 +10,13 @@
 #include <QNetworkDatagram>
 #include <QTcpSocket>
 #include <QThread>
+#ifdef Q_OS_LINUX
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#endif
 #ifdef FRONDLY_SERIAL
-#include <QSerialPort>
+#include "SerialPortRate.h"
 #endif
 
 using namespace frondSync;
@@ -80,7 +85,9 @@ QString DeviceConnection::start(Mode next, const SyncTarget& target, const QStri
         serial->setReadBufferSize(SyncPipe::queueBytes);
         if (!serial->setBaudRate(QSerialPort::Baud9600) || !serial->open(QIODevice::ReadWrite))
             return tr("Could not open %1: %2").arg(serialPort, serial->errorString());
-        palm.Start(Transport::serial);
+        const auto maxRate = highestSerialRate(*serial);
+        if (!maxRate) return tr("Could not open %1: %2").arg(serialPort, serial->errorString());
+        palm.Start(Transport::serial, maxRate);
         channels.push_back({serial.release(), palm.Pipe(), {}});
 #else
         Q_UNUSED(serialPort);
@@ -115,6 +122,10 @@ QString DeviceConnection::start(Mode next, const SyncTarget& target, const QStri
         }
         if (mode == Mode::activeSync) {
             active = std::make_unique<ActiveSyncSession>();
+            if (keepOpen) {
+                access = std::make_shared<RapiAccess>();
+                active->SetRapiAccess(access);
+            }
             active->Start();
         }
     }
@@ -177,6 +188,8 @@ bool DeviceConnection::syncing() const {
 
 void DeviceConnection::closeLink() {
     timer.stop();
+    linkKept = false;
+    access.reset();
     {
         std::lock_guard lock(handheldMutex);
         stopping = true;
@@ -194,6 +207,26 @@ void DeviceConnection::closeLink() {
     channels.clear();
     activeChannels = 0;
     asked = false;
+}
+
+// Nothing is sent between OneNote syncs, so TCP has to find out when the handheld is gone. That takes about 25 seconds.
+void DeviceConnection::keepLink() {
+    linkKept = true;
+#ifdef Q_OS_LINUX
+    for (const auto& channel : channels) {
+        const auto* socket = qobject_cast<QTcpSocket*>(channel.io);
+        if (!socket) continue;
+        const auto set = [socket](int level, int option, int value) {
+            setsockopt(int(socket->socketDescriptor()), level, option, &value, sizeof(value));
+        };
+        set(IPPROTO_TCP, TCP_KEEPIDLE, 10);
+        set(IPPROTO_TCP, TCP_KEEPINTVL, 5);
+        set(IPPROTO_TCP, TCP_KEEPCNT, 3);
+        set(IPPROTO_TCP, TCP_USER_TIMEOUT, 25000);
+        set(SOL_SOCKET, SO_KEEPALIVE, 1);
+    }
+#endif
+    emit linkIsKept();
 }
 
 bool DeviceConnection::admit(const ConnectedHandheld& found, const std::function<bool()>& keepAlive) {
@@ -316,6 +349,9 @@ bool DeviceConnection::pump(Channel& channel) {
         if (count && io.write(reinterpret_cast<const char*>(bytes.data()), count) != qint64(count))
             return false;
     }
+#ifdef FRONDLY_SERIAL
+    if (auto* serial = qobject_cast<QSerialPort*>(&io)) palm.FollowRate(*serial);
+#endif
     return !pipe.Closed() || pipe.PendingToDevice() || io.bytesToWrite();
 }
 
@@ -362,6 +398,9 @@ void DeviceConnection::poll() {
     }
     if (active || palm.Running())
         emit statusChanged(QString::fromStdString(status.Describe()));
+    // Only the engine uses the lock until the link is kept, so this doesn't wait.
+    if (access && !linkKept && access->WithClient([](RapiAccess::State state, FrondRapi*) { return state == RapiAccess::State::ready; }))
+        keepLink();
     const bool drained = std::all_of(channels.begin(), channels.end(), [](const Channel& channel) {
         return !channel.pipe->PendingToDevice() && !channel.io->bytesToWrite();
     });

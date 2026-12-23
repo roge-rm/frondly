@@ -1,19 +1,29 @@
 #include <QAbstractItemView>
 #include <QApplication>
+#include <QComboBox>
+#include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QSettings>
+#include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QTabBar>
+#include <QTableWidget>
 #include <QTimer>
 
+#include <algorithm>
 #include <memory>
 
 #include "AppWindow.h"
 #include "DavServer.h"
 #include "MobileSimulator.h"
 #include "PalmSimulator.h"
+#include "onenote/OneNoteSync.h"
 #include "pim/PimDesktopSync.h"
 #include "pim/dav/DavProvider.h"
 #include "sync/SyncManager.h"
@@ -157,6 +167,43 @@ void partnershipFirst() {
     CHECK(setup.saved().lastSync > oldSync && setup.window->close());
 }
 
+// Names the handheld's folder once the profile has used it.
+void filesFolder() {
+    const auto showFiles = [](QWidget& window) {
+        for (auto* tabs : window.findChildren<QTabBar*>())
+            for (int i = 0; i < tabs->count(); ++i)
+                if (tabs->isVisible() && tabs->tabText(i) == "Files") return tabs->setCurrentIndex(i);
+        CHECK(!"tab");
+    };
+    for (const bool before : {false, true}) {
+        Setup setup(Mode::activeSync);
+        const std::string guid = "abababababababababababababababab";  // the simulator's
+        CHECK(!frondSync::ActiveSyncFilesFolder(setup.library.ProfilePath(setup.info), true).empty());
+        // As a profile that synced files before Frond asked for the folder has it.
+        if (before) {
+            auto device = setup.saved();
+            device.handheld = {QString::fromStdString("winmo:" + guid), "Sam"};
+            CHECK(changeDevices(setup.folder.path(), device, DeviceChange::rememberSync));
+            CHECK(setup.store.SetDeviceValue("winmo:" + guid + ":" + guid, "activesync-files-v1", ""));
+        }
+        setup.open();
+        auto& window = *setup.window;
+        showFiles(window);
+        CHECK(shows(window, before ? "The Home folder syncs with \\My Documents\\Frond Sync on Handheld."
+                                   : "The Home folder syncs with Frond Sync in the documents folder on Handheld."));
+        button(window, "Connect")->click();
+        MobileSimulator mobile(19990);
+        mobile.documents = "\\Mes documents";
+        CHECK(until([&] { return QApplication::activeModalWidget(); }));
+        button(*QApplication::activeModalWidget(), "Connect as guest")->click();
+        CHECK(until([&] { return button(window, "Connect")->isVisible(); }) && mobile.lists == 1);
+        showFiles(window);
+        CHECK(shows(window, before ? "syncs with \\My Documents\\Frond Sync on Handheld."
+                                   : "syncs with \\Mes documents\\Frond Sync on Handheld."));
+        CHECK(window.close());
+    }
+}
+
 // The write being sent finishes and is recorded. The one after it is left for the next sync.
 void closeDuringDesktopSync() {
     Setup setup;
@@ -211,15 +258,246 @@ void closeDuringDesktopSync() {
     CHECK(apply() == 1 && server.writes.size() == 2 && apply() == 0);
 }
 
+// Stands in for Wine and our helper, with one empty section.
+void writeFakeWine(const QString& path) {
+    const auto xml = [](const QByteArray& text) {
+        return ("<?xml version=\"1.0\"?><one:" + text).replace("ID=", "xmlns:one=\"http://schemas.microsoft.com/office/onenote/2010/onenote\" ID=").toHex();
+    };
+    QFile script(path);
+    CHECK(script.open(QIODevice::WriteOnly));
+    // While there is a hold file, the hierarchy waits for it to go and then fails.
+    script.write("#!/bin/sh\ndir=${0%/*}\necho 'frondly ready'\nwhile read -r op rest; do case $op in\n"
+        "hierarchy) if [ -e \"$dir/hold\" ]; then : > \"$dir/held\"; n=0\n"
+        "  while [ -e \"$dir/hold\" ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done\n"
+        "  echo 'frondly error 80004005'; continue; fi\n"
+        "  echo 'frondly ok " + xml("Notebook ID=\"n\" name=\"Notes\" path=\"C:\\Notes\"><one:Section ID=\"s\" name=\"Trips\"/></one:Notebook>") + "';;\n"
+        "pages) echo 'frondly ok " + xml("Section ID=\"s\"/>") + "';;\n*) echo 'frondly error 80004005';;\nesac; done\n");
+    CHECK(script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+}
+
+// OneNote uses the link after the sync. Leaving in the middle finishes there first.
+void oneNoteOnLink() {
+    if (!oneNote::available()) return;
+    QTemporaryDir wine;
+    CHECK(QDir(wine.path()).mkdir("drive_c"));
+    QFile registry(wine.filePath("system.reg"));
+    CHECK(registry.open(QIODevice::WriteOnly));
+    writeFakeWine(wine.filePath("wine"));
+    const auto path = qgetenv("PATH");
+    qputenv("PATH", QFile::encodeName(wine.path()) + ':' + path);
+
+    {
+        // Saved before there was a choice.
+        QSettings().setValue("onenote/socket", "/run/rapi.sock");
+        Setup setup;
+        setup.open();
+        setup.showPage(2);
+        auto& window = *setup.window;
+        CHECK(window.findChild<QComboBox*>("oneNoteDevice")->currentText() == "Frond emulator");
+        CHECK(window.findChild<QLineEdit*>("oneNoteSocket")->text() == "/run/rapi.sock");
+        CHECK(!window.findChild<QLineEdit*>("oneNoteSocket")->isHidden());
+        QSettings().remove("onenote/socket");
+    }
+    const auto hold = [&] {
+        QFile::remove(wine.filePath("held"));
+        QFile file(wine.filePath("hold"));
+        CHECK(file.open(QIODevice::WriteOnly));
+    };
+    const auto held = [&] { return QFile::exists(wine.filePath("held")); };
+    const auto release = [&] { CHECK(QFile::remove(wine.filePath("hold"))); };
+    enum { closeIdle, lostIdle, emulatorIdle, emulatorEarly, emulatorBusy, emulatorDisconnect, closeBusy, disconnectBusy,
+           disconnectTwice, lost, lostReconnect };
+    for (const int how : {closeIdle, lostIdle, emulatorIdle, emulatorEarly, emulatorBusy, emulatorDisconnect, closeBusy,
+                          disconnectBusy, disconnectTwice, lost, lostReconnect}) {
+        Setup setup(Mode::activeSync);
+        setup.open();
+        auto& window = *setup.window;
+        auto* sync = button(window, "Sync notes");
+        const auto status = [&] { return window.findChild<QLabel*>("oneNoteStatus")->text(); };
+        window.findChild<QLineEdit*>("oneNotePrefix")->setText(wine.path());
+        window.findChild<QPushButton*>("oneNoteLoad")->click();
+        CHECK(until([&] { return window.findChild<QComboBox*>("oneNoteSection")->count() == 1; }) && !sync->isEnabled());
+        const auto hint = [&](const QString& text) {
+            for (auto* label : window.findChildren<QLabel*>()) if (label->text() == text) return true;
+            return false;
+        };
+        CHECK(hint("Not connected. Connect it on the Devices page."));
+        button(window, "Connect")->click();
+        CHECK(hint("Waiting for the handheld to sync."));
+        MobileSimulator mobile(19990);
+        // The section is paired with this handheld.
+        mobile.files["\\frondly-onenote-device.id"] = QByteArray(32, 'a');
+        CHECK(until([&] { return QApplication::activeModalWidget(); }));
+        auto* device = window.findChild<QComboBox*>("oneNoteDevice");
+        const auto synced = [&] { return shows(window, "Windows Mobile connected. No CABs queued."); };
+        const bool emulatorSync = how == emulatorBusy || how == emulatorDisconnect;
+        if (how == emulatorEarly || emulatorSync) device->setCurrentText("Frond emulator");
+        button(*QApplication::activeModalWidget(), "Connect as guest")->click();
+        if (how == emulatorEarly) {
+            // The page changed while the handheld was syncing.
+            CHECK(until([&] { return button(window, "Connect")->isVisible(); }));
+            CHECK(synced() && !shows(window, "disconnected") && setup.saved().lastSync > oldSync);
+            device->setCurrentText("Connected handheld");
+            CHECK(window.close());
+            continue;
+        }
+        if (emulatorSync) {
+            // The emulator sync starts before the handheld's link is kept.
+            window.findChild<QLineEdit*>("oneNoteSocket")->setText(registry.fileName());
+            hold();
+            CHECK(sync->isEnabled());
+            sync->click();
+            setup.showPage(1);
+            CHECK(until([&] { return held() && !shows(window, "Unavailable while"); }));
+            setup.showPage(0);
+            CHECK(button(window, "Disconnect")->isVisible());
+            if (how == emulatorDisconnect) {
+                button(window, "Disconnect")->click();
+                CHECK(!button(window, "Connect")->isHidden() && !device->isEnabled());
+            }
+            release();
+            CHECK(until([&] { return status().contains("OneNote 2010 could not hierarchy"); }));
+            CHECK(until([&] { return !button(window, "Connect")->isHidden() && button(window, "Disconnect")->isHidden(); }));
+            CHECK(until([&] { return mobile.rapi.state() == QAbstractSocket::UnconnectedState; }));
+            CHECK(!shows(window, "The handheld disconnected."));
+            device->setCurrentText("Connected handheld");
+            CHECK(window.close());
+            continue;
+        }
+        CHECK(until([&] { return sync->isEnabled(); }));
+        CHECK(button(window, "Disconnect")->isVisible() && setup.saved().lastSync > oldSync);
+        setup.showPage(1);
+        CHECK(!shows(window, "Unavailable while"));
+        setup.showPage(0);
+        if (how == closeIdle) {
+            CHECK(window.close() && !setup.question->isVisible());
+            continue;
+        }
+        if (how == lostIdle || how == emulatorIdle) {
+            CHECK(synced());
+            setup.showPage(2);
+            if (how == lostIdle) {
+                mobile.rapi.abort();
+                mobile.control.abort();
+            } else {
+                device->setCurrentText("Frond emulator");
+            }
+            CHECK(until([&] { return !button(window, "Connect")->isHidden() && button(window, "Disconnect")->isHidden(); }));
+            CHECK(until([&] { return mobile.rapi.state() == QAbstractSocket::UnconnectedState; }));
+            device->setCurrentText("Connected handheld");
+            CHECK(!sync->isEnabled() && hint("Not connected. Connect it on the Devices page."));
+            CHECK(shows(window, "Handheld: The handheld disconnected.") == (how == lostIdle));
+            setup.showPage(0);
+            CHECK(synced() && shows(window, "The handheld disconnected.") == (how == lostIdle));
+            CHECK(window.close());
+            continue;
+        }
+        if (how == lostReconnect) {
+            // A new connection is made before the stopped sync has ended.
+            hold();
+            sync->click();
+            CHECK(until(held));
+            button(window, "Disconnect")->click();
+            mobile.rapi.abort();
+            mobile.control.abort();
+            CHECK(until([&] { return !button(window, "Connect")->isHidden(); }));
+            button(window, "Connect")->click();
+            MobileSimulator again(19990);
+            CHECK(!device->isEnabled());  // still syncing
+            CHECK(until([&] { return status().contains("OneNote sync stopped."); }));
+            CHECK(button(window, "Disconnect")->isVisible() && button(window, "Connect")->isHidden());
+            release();
+            // The new connection goes on to sync and keep its link.
+            CHECK(until([&] { return QApplication::activeModalWidget(); }));
+            button(*QApplication::activeModalWidget(), "Connect as guest")->click();
+            CHECK(until([&] { return sync->isEnabled(); }));
+            CHECK(window.close());
+            continue;
+        }
+        sync->click();
+        CHECK(until([&] { return !mobile.program.isEmpty(); }));
+        const auto reply = mobile.program.chopped(4) + ".out";
+        QElapsedTimer time;
+        time.start();
+        if (how == closeBusy) {
+            CHECK(!window.close() && setup.question->isVisible());
+            button(*setup.question, "Stop and close")->click();
+        } else if (how == lost) {
+            mobile.rapi.abort();
+            mobile.control.abort();
+        } else {
+            button(window, "Disconnect")->click();
+        }
+        if (how == disconnectTwice) button(window, "Disconnect")->click();
+        if (how == closeBusy || how == disconnectBusy) {
+            // The link stays for the helper to finish.
+            CHECK(!until([&] { return !button(window, "Disconnect")->isVisible(); }, 500));
+            CHECK(how == closeBusy || shows(window, "Stopping the OneNote sync…"));
+            mobile.files[reply] = "late";
+        }
+        CHECK(until([&] { return how == closeBusy ? !window.isVisible() : button(window, "Connect")->isVisible(); }));
+        CHECK(until([&] { return status().contains(how == lost || how == disconnectTwice ? "The handheld disconnected." : "OneNote sync stopped."); }));
+        CHECK(time.elapsed() < 4000);
+        if (how == closeBusy || how == disconnectBusy) CHECK(mobile.files.keys() == QStringList{"\\frondly-onenote-device.id"});
+        if (how != closeBusy) CHECK(!sync->isEnabled() && hint("Not connected. Connect it on the Devices page.") && window.close());
+    }
+    QSettings().clear();
+    qputenv("PATH", path);
+}
+
+// A CAB is only sent, and once. The row names the device that took it.
+void appsQueue() {
+    Setup setup(Mode::activeSync);
+    std::string error;
+    frondSync::InstallItem item, old;
+    frondSync::Bytes cab(100);
+    std::copy_n("MSCF", 4, cab.begin());
+    // Sent before the device was noted.
+    CHECK(setup.store.QueueInstall({}, "Old.cab", cab, old, error, "cab"));
+    CHECK(setup.store.FinishInstall(old.id, true, "Sent to Windows Mobile installer"));
+    CHECK(setup.store.QueueInstall({}, "New.cab", cab, item, error, "cab"));
+    setup.open();
+    auto& window = *setup.window;
+    const auto rows = [&] {
+        for (auto* tabs : window.findChildren<QTabBar*>())
+            for (int i = 0; i < tabs->count(); ++i)
+                if (tabs->isVisible() && tabs->tabText(i) == "Apps") tabs->setCurrentIndex(i);
+        QStringList found;
+        for (const auto* table : window.findChildren<QTableWidget*>("syncInstallQueue"))
+            for (int row = 0; table->isVisible() && row < table->rowCount(); ++row)
+                found += table->item(row, 0)->text() + '/' + table->item(row, 1)->text() + '/' + table->item(row, 2)->text();
+        return found;
+    };
+    const QStringList before{"Old.cab/Not recorded/Sent", "New.cab/Next device to sync/Queued"};
+    const QStringList after{"Old.cab/Not recorded/Sent", "New.cab/Handheld/Sent"};
+    CHECK(rows() == before);
+    for (int sync = 0; sync < 2; ++sync) {
+        button(window, "Connect")->click();
+        MobileSimulator mobile(19990);
+        CHECK(until([&] { return QApplication::activeModalWidget(); }));
+        button(*QApplication::activeModalWidget(), "Connect as guest")->click();
+        CHECK(until([&] { return !button(window, "Connect")->isHidden(); }));
+        CHECK(mobile.program == (sync ? "" : "\\Windows\\wceload.exe") && mobile.files.size() == !sync);
+        CHECK(rows() == after);
+    }
+    CHECK(window.close());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Away from the real settings.
+    QTemporaryDir config;
+    for (const auto* name : {"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR"}) qputenv(name, QFile::encodeName(config.path()));
     QApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
     partialSync();
     closeWithoutSync();
     closeDuringHotSync();
     partnershipFirst();
+    filesFolder();
     closeDuringDesktopSync();
+    oneNoteOnLink();
+    appsQueue();
     return 0;
 }

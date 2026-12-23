@@ -43,6 +43,8 @@ class AppWindow : public QWidget {
     void startConnection();
     void updateStatus(const QString& text);
     void showResult(const QString& text, const QString& problem = {});
+    void closeUnusedLink();
+    QHash<QString, QString> windowsMobileNames() const;
     void updateNotice();
     void rememberSync();
     void rememberHandheld(const Handheld& handheld);
@@ -50,6 +52,8 @@ class AppWindow : public QWidget {
     void showHandheldQuestion();
     void updateSources();
     bool busy() const;
+    bool profileInUse() const;
+    bool oneNoteUsesLink() const;
     void stopAndClose();
     void finishClosing();
     const SavedDevice* selectedDevice() const;
@@ -59,6 +63,7 @@ class AppWindow : public QWidget {
     DeviceConnection connection;
     frondSync::SyncLibrary library;
     bool connected{false}, disconnecting{false}, stopping{false};
+    bool linkWasKept{false};  // whether this connection's link stayed open after its sync
     QElapsedTimer connectingFor;
     QTimer closeTimer;
     uint64_t lastSyncCount{0}, savedSyncCount{0}, shownSyncCount{0};

@@ -63,10 +63,19 @@ typedef struct {
 } VTable;
 struct Handler { VTable *methods; };
 
-typedef Result (*SyncData)(SyncRequest*);
-typedef Result (*FindObjects)(FindInfo*);
-typedef Bool (*InitObjType)(Path, Handler**, Dword);
-typedef Bool (*ReportStatus)(Path, Dword, Dword);
+// Calls a function in OneNote's DLL from ARM code. OneNote Mobile 2007's DLL returns with "pop {pc}",
+// which can't go back to Thumb code on an ARMv4T processor. The words are:
+// push {r4, lr}; ldr ip, [sp, #8]; mov lr, pc; bx ip; pop {r4, lr}; bx lr
+__asm__(".text\n.balign 4\narm_call:\n"
+        ".long 0xe92d4010\n.long 0xe59dc008\n.long 0xe1a0e00f\n"
+        ".long 0xe12fff1c\n.long 0xe8bd4010\n.long 0xe12fff1e\n");
+extern const Byte arm_call[];
+
+static Dword provider(const void *function, Dword a, Dword b, Dword c, Dword d) {
+    typedef Dword (*ArmCall)(Dword, Dword, Dword, Dword, const void*);
+    // The linker marks code addresses as Thumb.
+    return ((ArmCall)((Dword)arm_call & ~3u))(a, b, c, d, function);
+}
 
 static SyncRequest request = {.object_type = L"OneNote Note"};
 static FindInfo find = {.object_type = L"OneNote Note"};
@@ -90,6 +99,9 @@ static Byte buffer[max_packet];
 static __WCHAR_TYPE__ input_path[] = L"\\Temp\\frondly-note-00000000000000000000000000000000.in";
 static __WCHAR_TYPE__ temp_path[] = L"\\Temp\\frondly-note-00000000000000000000000000000000.tmp";
 static __WCHAR_TYPE__ result_path[] = L"\\Temp\\frondly-note-00000000000000000000000000000000.out";
+
+// Listing as partner 1 or 2 clears the change markers that another computer paired with the handheld needs.
+enum { default_partner = 3 };
 
 static Bool read_token(void) {
     Path command = __imp_GetCommandLineW();
@@ -128,17 +140,17 @@ static Bool matches_current(Handler *handler, Handle input) {
         !expected_length || expected_length > max_packet ||
         !read_data(input, buffer, expected_length)) return 0;
     setup.reading = 1;
-    if (handler->methods->setup(handler, &setup) < 0) return 0;
+    if ((Result)provider(handler->methods->setup, (Dword)handler, (Dword)&setup, 0, 0) < 0) return 0;
     Byte *bytes = 0;
     Dword length = 0;
-    Result status = handler->methods->get_packet(handler, &bytes, &length, max_packet);
+    Result status = provider(handler->methods->get_packet, (Dword)handler, (Dword)&bytes, (Dword)&length, max_packet);
     Bool matches = status == last_packet && length == expected_length && bytes;
     if (matches) {
         for (Dword i = 0; i < length; ++i) {
             if (bytes[i] != buffer[i]) { matches = 0; break; }
         }
     }
-    return handler->methods->reset(handler, &setup) >= 0 && matches;
+    return (Result)provider(handler->methods->reset, (Dword)handler, (Dword)&setup, 0, 0) >= 0 && matches;
 }
 
 static void exchange(Handle input, Handle output) {
@@ -152,38 +164,39 @@ static void exchange(Handle input, Handle output) {
         if (!dll) return;
     }
     stage(2);
-    SyncData sync = (SyncData)__imp_GetProcAddressW(dll, (Path)6);
+    void *sync = __imp_GetProcAddressW(dll, (Path)6);
     if (!sync) return;
     stage(3);
     request.set = 1;
     request.code = 1;
     request.data = command.request;
     request.size = sizeof command.request;
-    report.set = sync(&request);
+    report.set = provider(sync, (Dword)&request, 0, 0, 0);
     request.set = 0;
     request.code = 2;
     request.data = 0;
     request.size = 0;
-    report.size = sync(&request);
+    report.size = provider(sync, (Dword)&request, 0, 0, 0);
     if (report.set || report.size || request.size != sizeof report.reply) return;
     request.data = report.reply;
-    report.get = sync(&request);
+    report.get = provider(sync, (Dword)&request, 0, 0, 0);
     if (report.get) return;
     stage(4);
     if (command.action == handshake) return;
+    if (!command.partner) command.partner = default_partner;
 
-    InitObjType init = (InitObjType)__imp_GetProcAddressW(dll, (Path)3);
-    ReportStatus status = (ReportStatus)__imp_GetProcAddressW(dll, (Path)5);
+    void *init = __imp_GetProcAddressW(dll, (Path)3);
+    void *status = __imp_GetProcAddressW(dll, (Path)5);
     if (!init || !status) return;
     Handler *handler = 0;
-    report.start = init(request.object_type, &handler, command.partner);
+    report.start = provider(init, (Dword)request.object_type, (Dword)&handler, command.partner, 0);
     if (!report.start || !handler) return;
     stage(5);
-    status(request.object_type, 1, 0);
+    provider(status, (Dword)request.object_type, 1, 0, 0);
     if (command.action == enumerate) {
-        FindObjects find_objects = (FindObjects)__imp_GetProcAddressW(dll, (Path)1);
+        void *find_objects = __imp_GetProcAddressW(dll, (Path)1);
         if (find_objects) {
-            report.find = find_objects(&find);
+            report.find = provider(find_objects, (Dword)&find, 0, 0, 0);
             report.unchanged = find.unchanged;
             report.changed = find.changed;
             report.more = (find.flags & find_more_volumes) != 0;
@@ -195,7 +208,7 @@ static void exchange(Handle input, Handle output) {
             }
             if (ids) {
                 find.flags = find_done;
-                report.cleanup = find_objects(&find);
+                report.cleanup = provider(find_objects, (Dword)&find, 0, 0, 0);
             }
             stage(6);
         }
@@ -209,14 +222,14 @@ static void exchange(Handle input, Handle output) {
         setup.new_oid = 0;
         setup.reading = command.action == download;
         stage(7);
-        report.setup = handler->methods->setup(handler, &setup);
+        report.setup = provider(handler->methods->setup, (Dword)handler, (Dword)&setup, 0, 0);
         if (report.setup >= 0) {
             stage(8);
             do {
                 Dword length = 0;
                 if (setup.reading) {
                     Byte *bytes = 0;
-                    report.packet = handler->methods->get_packet(handler, &bytes, &length, max_packet);
+                    report.packet = provider(handler->methods->get_packet, (Dword)handler, (Dword)&bytes, (Dword)&length, max_packet);
                     if (report.packet == 0 || report.packet == (Result)0x8007000e ||
                         report.packet == (Result)0x8007007a || length > max_packet) {
                         report.packet = unsupported_packet;
@@ -228,21 +241,21 @@ static void exchange(Handle input, Handle output) {
                 } else {
                     if (!read_data(input, &length, sizeof length)) break;
                     if (!length || length > max_packet || !read_data(input, buffer, length)) break;
-                    report.packet = handler->methods->set_packet(handler, buffer, length);
+                    report.packet = provider(handler->methods->set_packet, (Dword)handler, (Dword)buffer, length, 0);
                     if (report.packet < 0) break;
                     ++report.count;
                 }
             } while (0);
             stage(9);
-            report.reset = handler->methods->reset(handler, &setup);
+            report.reset = provider(handler->methods->reset, (Dword)handler, (Dword)&setup, 0, 0);
             report.new_oid = setup.new_oid;
             stage(10);
         }
     }
 done:
-    status(request.object_type, 2, 0);
-    handler->methods->release(handler);
-    init(0, &handler, command.partner);
+    provider(status, (Dword)request.object_type, 2, 0, 0);
+    provider(handler->methods->release, (Dword)handler, 0, 0, 0);
+    provider(init, 0, (Dword)&handler, command.partner, 0);
 }
 
 int autorun(void) {

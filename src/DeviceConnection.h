@@ -13,6 +13,7 @@
 #include <QTimer>
 #include <QUdpSocket>
 
+#include "PalmEndpoint.h"
 #include "sync/ActiveSync.h"
 
 class QIODevice;
@@ -45,6 +46,12 @@ class DeviceConnection : public QObject {
 
     QString start(Mode mode, const SyncTarget& target, const QString& serialPort,
                   const QHostAddress& host, const QHostAddress& device);
+    // Keeps the ActiveSync link open after a sync that worked, until stop or until the handheld goes. For the next start.
+    void setKeepOpen(bool keep) { keepOpen = keep; }
+    // Whether the link is being kept open after its sync.
+    bool kept() const { return linkKept; }
+    // The handheld on a kept link, or nothing. Its lock is held during each RAPI call, so don't take it on the UI thread.
+    std::shared_ptr<frondSync::RapiAccess> keptHandheld() const { return linkKept ? access : nullptr; }
     void stop();
     // The same without waiting for the engine. stopped() follows once it has ended.
     void requestStop();
@@ -64,6 +71,7 @@ class DeviceConnection : public QObject {
 
  signals:
     void statusChanged(const QString& status);
+    void linkIsKept();
     void stopped();
     void partnershipRequested();
     // Another handheld than expected connected. A new or reset Palm has an empty key.
@@ -81,6 +89,7 @@ class DeviceConnection : public QObject {
 
     void poll();
     void closeLink();
+    void keepLink();
     void finishStop();
     void accept(QTcpServer& server, bool airSync);
     bool pump(Channel& channel);
@@ -94,8 +103,10 @@ class DeviceConnection : public QObject {
     QTcpServer listener, airListener;
     QUdpSocket wakeup;
     QTimer timer;
-    frondSync::SyncEndpoint palm;
+    PalmEndpoint palm;
     std::unique_ptr<frondSync::ActiveSyncSession> active;
+    std::shared_ptr<frondSync::RapiAccess> access;  // only while the link is to be kept
+    bool keepOpen{false}, linkKept{false};
     std::vector<Channel> channels;
     size_t activeChannels{0};
     std::unique_ptr<QThread> stopper;  // ends the engine for requestStop, which owns palm and active until then

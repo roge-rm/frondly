@@ -18,16 +18,30 @@
 
 #include "Theme.h"
 
+namespace {
+enum Device { connectedHandheld, emulator };
+}
+
 OneNotePage::OneNotePage(QWidget* parent) : QWidget(parent) {
     setObjectName("oneNotePage");
     auto* content = new QVBoxLayout(this);
     content->setContentsMargins(0, 12, 0, 0);
     content->setSpacing(14);
-    auto* scope = new QLabel(tr("Plain-text notes from a Frond Windows Mobile emulator."));
+    auto* scope = new QLabel(tr("Plain-text notes from OneNote Mobile."));
     scope->setWordWrap(true);
     content->addWidget(scope);
 
-    auto* form = new QFormLayout;
+    form = new QFormLayout;
+    device = new QComboBox;
+    device->setObjectName("oneNoteDevice");
+    device->addItems({tr("Connected handheld"), tr("Frond emulator")});
+    deviceHint = new QLabel;
+    deviceHint->setObjectName("muted");
+    deviceHint->setWordWrap(true);
+    auto* deviceRow = new QHBoxLayout;
+    deviceRow->addWidget(device);
+    deviceRow->addWidget(deviceHint, 1);
+    form->addRow(tr("Sync with"), deviceRow);
     prefix = new QLineEdit;
     prefix->setObjectName("oneNotePrefix");
     socket = new QLineEdit;
@@ -37,10 +51,13 @@ OneNotePage::OneNotePage(QWidget* parent) : QWidget(parent) {
     browsePrefix = new QPushButton(tr("Browse…"));
     prefixRow->addWidget(browsePrefix);
     form->addRow(tr("Wine prefix"), prefixRow);
-    auto* socketRow = new QHBoxLayout;
-    socketRow->addWidget(socket);
+    socketRow = new QWidget;
+    auto* socketLayout = new QHBoxLayout(socketRow);
+    socketLayout->setContentsMargins(0, 0, 0, 0);
+    socketLayout->setSpacing(content->spacing());
+    socketLayout->addWidget(socket);
     browseSocket = new QPushButton(tr("Browse…"));
-    socketRow->addWidget(browseSocket);
+    socketLayout->addWidget(browseSocket);
     form->addRow(tr("Frond RAPI socket"), socketRow);
     section = new QComboBox;
     section->setObjectName("oneNoteSection");
@@ -80,6 +97,14 @@ OneNotePage::OneNotePage(QWidget* parent) : QWidget(parent) {
     QSettings settings;
     prefix->setText(settings.value("onenote/prefix").toString());
     socket->setText(settings.value("onenote/socket").toString());
+    // Settings from before there was a choice have only the emulator's socket.
+    const auto saved = settings.value("onenote/device", socket->text().isEmpty() ? "handheld" : "emulator").toString();
+    device->setCurrentIndex(saved == "emulator" ? emulator : connectedHandheld);
+    connect(device, &QComboBox::currentIndexChanged, this, [this](int index) {
+        QSettings().setValue("onenote/device", index == emulator ? "emulator" : "handheld");
+        updateSection();
+        if (deviceChanged) deviceChanged();
+    });
     connect(browsePrefix, &QPushButton::clicked, this, [this] {
         const auto selected = QFileDialog::getExistingDirectory(this, tr("Choose a Wine prefix"), prefix->text());
         if (!selected.isEmpty()) prefix->setText(selected);
@@ -122,9 +147,21 @@ void OneNotePage::stop() {
     if (worker) worker->requestInterruption();
 }
 
+bool OneNotePage::usesHandheld() const {
+    return oneNote::available() && device->currentIndex() == connectedHandheld && QDir::isAbsolutePath(prefix->text());
+}
+
+bool OneNotePage::usesEmulator() const { return device->currentIndex() == emulator; }
+
+void OneNotePage::setHandheld(std::shared_ptr<frondSync::RapiAccess> connected, bool expected) {
+    handheld = std::move(connected);
+    handheldExpected = expected;
+    updateSection();
+}
+
 void OneNotePage::setBusy(bool busy) {
     const bool enabled = oneNote::available() && !busy;
-    for (QWidget* control : {static_cast<QWidget*>(prefix), static_cast<QWidget*>(socket),
+    for (QWidget* control : {static_cast<QWidget*>(device), static_cast<QWidget*>(prefix), static_cast<QWidget*>(socket),
         static_cast<QWidget*>(section), static_cast<QWidget*>(browsePrefix), static_cast<QWidget*>(browseSocket)})
         control->setEnabled(enabled);
     updateSection();
@@ -133,7 +170,12 @@ void OneNotePage::setBusy(bool busy) {
 void OneNotePage::updateSection() {
     const bool ready = oneNote::available() && !worker && QDir::isAbsolutePath(prefix->text());
     refresh->setEnabled(ready);
-    sync->setEnabled(ready && QDir::isAbsolutePath(socket->text()) && section->currentIndex() >= 0);
+    const bool onEmulator = device->currentIndex() == emulator;
+    sync->setEnabled(ready && section->currentIndex() >= 0 && (onEmulator ? QDir::isAbsolutePath(socket->text()) : bool(handheld)));
+    form->setRowVisible(socketRow, onEmulator);
+    // Without a prefix the link wouldn't stay open.
+    deviceHint->setText(!usesHandheld() || handheld ? QString{} : handheldExpected
+        ? tr("Waiting for the handheld to sync.") : tr("Not connected. Connect it on the Devices page."));
 }
 
 void OneNotePage::saveSettings() {
@@ -156,6 +198,7 @@ void OneNotePage::refreshSections() {
         choices = state->sections;
         section->clear();
         QSettings settings;
+        if (state->error.isEmpty()) settings.setValue("onenote/prefix", prefix->text());
         const auto saved = settings.value("onenote/section").toString();
         int previous = -1;
         for (int index = 0; index < choices.size(); ++index) {
@@ -167,6 +210,7 @@ void OneNotePage::refreshSections() {
             choices.isEmpty() ? tr("Open a local notebook in OneNote, then load its sections.") : QString{});
         theme::reveal(status);
         setBusy(false);
+        if (finished) finished();
     });
     status->setText(tr("Opening OneNote…"));
     setBusy(true);
@@ -177,7 +221,8 @@ void OneNotePage::syncNotes(const oneNote::Choices& picked) {
     const auto index = section->currentIndex();
     if (worker || index < 0 || index >= choices.size()) return;
     saveSettings();
-    const oneNote::Target target{prefix->text(), socket->text(), choices[index]};
+    const oneNote::Target target{prefix->text(),
+        device->currentIndex() == connectedHandheld ? handheld : nullptr, socket->text(), choices[index]};
     const auto result = std::make_shared<oneNote::Result>();
     worker = QThread::create([target, picked, result] { *result = oneNote::sync(target, picked); });
     connect(worker, &QThread::finished, this, [this, result] {
@@ -197,6 +242,7 @@ void OneNotePage::syncNotes(const oneNote::Choices& picked) {
         undecided = result->interrupted;
         interrupted->setVisible(!undecided.isEmpty());
         setBusy(false);
+        if (finished) finished();
     });
     status->setText(tr("Syncing OneNote notes…"));
     conflicts->hide();
