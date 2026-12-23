@@ -18,12 +18,36 @@ using frondSync::PimKind;
 
 namespace {
 
+QByteArray gzip(const QByteArray& data) {
+    quint32 crc = ~0u;
+    for (const char byte : data) {
+        crc ^= static_cast<unsigned char>(byte);
+        for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ (crc & 1 ? 0xedb88320u : 0u);
+    }
+    crc = ~crc;
+    const auto number = [](quint32 value) {
+        QByteArray bytes;
+        for (int i = 0; i < 4; ++i) bytes += char(value >> (8 * i));
+        return bytes;
+    };
+    // qCompress() puts a length and a zlib header before the data and a checksum after it.
+    const auto packed = qCompress(data);
+    return QByteArray("\x1f\x8b\x08\0\0\0\0\0\0\x03", 10) + packed.mid(6, packed.size() - 10) + number(crc) + number(quint32(data.size()));
+}
+
 // One address book on a loopback port, with replies that can be refused or dropped.
 class Server {
  public:
     struct Stored {
         QByteArray body;
         QByteArray etag;
+    };
+
+    enum class Gzip {
+        never,
+        suffix,  // Adds -gzip to the ETag, like Apache.
+        weak,    // Makes the ETag weak, like nginx.
+        always   // Also when the client doesn't ask for it.
     };
 
     Server() {
@@ -46,6 +70,9 @@ class Server {
     bool drop{};             // Stores a write and closes the connection. Qt then sends it again.
     bool vanish{};           // The same, with every later connection closed too.
     bool down{};             // Closes every connection.
+    Gzip packing{Gzip::never};
+    int packed{};            // Replies sent as gzip.
+    bool calendar{};         // A calendar in place of the address book.
     QStringList writes;      // Method and condition of each write.
 
  private:
@@ -65,7 +92,15 @@ class Server {
         answer(socket, first.at(0), first.at(1), headers, body);
     }
 
-    void send(QTcpSocket* socket, int status, const QByteArray& body = {}, const QByteArray& etag = {}) {
+    void send(QTcpSocket* socket, int status, QByteArray body = {}, QByteArray etag = {}) {
+        if (!body.isEmpty() && (packing == Gzip::always || (packing != Gzip::never && acceptsGzip))) {
+            ++packed;
+            body = gzip(body);
+            if (!etag.isEmpty() && packing == Gzip::suffix) etag.insert(etag.size() - 1, "-gzip");
+            if (!etag.isEmpty() && packing == Gzip::weak) etag.prepend("W/");
+            etag += "\r\nContent-Encoding: gzip";
+            if (!etag.startsWith('"') && !etag.startsWith('W')) etag.prepend("\"none\"");
+        }
         socket->write("HTTP/1.1 " + QByteArray::number(status) + " Test\r\nConnection: close\r\nContent-Length: " +
                       QByteArray::number(body.size()) + "\r\n" + (etag.isEmpty() ? QByteArray{} : "ETag: " + etag + "\r\n") + "\r\n" + body);
         socket->disconnectFromHost();
@@ -73,9 +108,11 @@ class Server {
 
     void answer(QTcpSocket* socket, const QByteArray& method, const QByteArray& path,
                 const QMap<QByteArray, QByteArray>& headers, const QByteArray& body) {
+        acceptsGzip = headers.value("accept-encoding").contains("gzip");
         if (method == "PROPFIND") {
-            QByteArray xml = "<d:multistatus xmlns:d=\"DAV:\" xmlns:a=\"urn:ietf:params:xml:ns:carddav\"><d:response><d:href>/book/</d:href>"
-                "<d:propstat><d:prop><d:resourcetype><d:collection/><a:addressbook/></d:resourcetype></d:prop>"
+            QByteArray xml = "<d:multistatus xmlns:d=\"DAV:\" xmlns:a=\"urn:ietf:params:xml:ns:carddav\" "
+                "xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:response><d:href>/book/</d:href>"
+                "<d:propstat><d:prop><d:resourcetype><d:collection/>" + QByteArray(calendar ? "<c:calendar/>" : "<a:addressbook/>") + "</d:resourcetype></d:prop>"
                 "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>";
             if (headers.value("depth") == "1")
                 for (auto it = stored.cbegin(); it != stored.cend(); ++it)
@@ -102,6 +139,7 @@ class Server {
     QTcpServer server;
     QMap<QTcpSocket*, QByteArray> pending;
     int revision{};
+    bool acceptsGzip{};
 };
 
 QByteArray card(const QByteArray& uid, const QByteArray& name, const QByteArray& lines = {}) {
@@ -184,6 +222,39 @@ void provider() {
     const auto nobody = makeDavProvider(closed, {}, {});
     const Collection book{"contacts|" + closed.toString(), "Closed", PimKind::contacts};
     CHECK(nobody->write(book, create, stored).status == Status::unavailable);
+}
+
+void compressed() {
+    for (const auto packing : {Server::Gzip::suffix, Server::Gzip::weak, Server::Gzip::always}) {
+        for (const bool calendar : {false, true}) {
+            Server server;
+            server.packing = packing;
+            server.calendar = calendar;
+            const QByteArray name = calendar ? "/book/one.ics" : "/book/one.vcf";
+            server.put(name, calendar ? "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:one\r\n"
+                "DTSTAMP:20260301T120000Z\r\nDTSTART:20260302T091500\r\nDTEND:20260302T100000\r\nSUMMARY:One\r\n"
+                "END:VEVENT\r\nEND:VCALENDAR\r\n" : card("one", "One"));
+            const auto dav = makeDavProvider(server.url(), {}, {});
+            QString account;
+            QList<Collection> found;
+            CHECK(dav->collections(account, found).status == Status::ok && !found.isEmpty());
+            CHECK(found[0].kind == (calendar ? PimKind::calendar : PimKind::contacts));
+            Snapshot snapshot;
+            const auto error = dav->snapshot(found[0], snapshot);
+            if (error.status != Status::ok) std::fprintf(stderr, "Compressed: %s\n", qPrintable(error.message));
+            CHECK(error.status == Status::ok && snapshot.records.size() == 1);
+            const auto one = snapshot.records[0];
+            const char* key = calendar ? "summary" : "firstName";
+            if (!one.supported) std::fprintf(stderr, "Compressed: %s\n", qPrintable(one.problem));
+            CHECK(one.supported && one.revision == "\"1\"" && one.record.fields.at(key) == "One");
+            WriteRequest update{WriteRequest::Operation::update, one.record, one.id, one.revision, {}};
+            update.record.fields[key] = "Two";
+            RemoteRecord stored;
+            CHECK(dav->write(found[0], update, stored).status == Status::ok && stored.record.fields.at(key) == "Two");
+            CHECK(server.stored[name].body.contains("Two") && server.writes == QStringList{"PUT \"1\""});
+            CHECK((server.packed > 0) == (packing == Server::Gzip::always));
+        }
+    }
 }
 
 struct Local {
@@ -270,6 +341,7 @@ void lostUpdate() {
 int main(int argc, char** argv) {
     QCoreApplication application(argc, argv);
     provider();
+    compressed();
     engine();
     lostUpdate();
     return 0;

@@ -138,7 +138,7 @@ Open OneNote again using the same prefix.
 
 ## Build from source
 
-Install CMake 3.20 or later, Git, a C++17 compiler and Qt 6.4 or later with Widgets, Network and XML. Add Qt Serial Port for serial cradles.
+Install CMake 3.20 or later, Git, a C++17 compiler and Qt 6.5 or later with Widgets, Network and XML. Add Qt Serial Port for serial cradles.
 
 On Windows, use MinGW-w64 with Qt. Run the fetch script in a POSIX shell such as Git Bash. Installer helpers need GNU make and MinGW-w64. The 32-bit tools build the Palm conduit host and support older installers. Use checkout and build paths without spaces for the helper build.
 

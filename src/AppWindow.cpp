@@ -129,7 +129,12 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     body->setSpacing(18);
     auto* header = new QHBoxLayout;
     title = label({}, "pageTitle");
-    header->addWidget(title, 1);
+    title->setWordWrap(false);
+    header->addWidget(title);
+    // Beside the title, so nothing moves on the page when it appears.
+    notice = label({}, "warning");
+    header->addSpacing(16);
+    header->addWidget(notice, 1);
     add = new QPushButton(tr("Add device…"));
     header->addWidget(add);
     body->addLayout(header);
@@ -308,10 +313,16 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
         partnership->hide();
         profiles->refresh();
         const auto status = frondSync::SyncManager::Get().Status();
-        const auto message = status.syncs > lastSyncCount && !status.message.empty()
-            ? QString::fromStdString(status.message) : tr("Disconnected");
+        const bool synced = status.syncs > lastSyncCount && !status.message.empty();
+        // A finished sync that is already shown stays, however the connection ended.
+        if (!synced || status.syncs != shownSyncCount) {
+            const bool done = synced && status.state == frondSync::SyncStatus::State::done;
+            if (done) shownSyncCount = status.syncs;
+            const auto text = synced ? QString::fromStdString(status.message)
+                : disconnecting ? tr("Disconnected") : tr("The handheld disconnected.");
+            showResult(text, done ? connection.leftOut() : disconnecting ? QString{} : text);
+        }
         showDevice();
-        deviceStatus->setText(message);
     });
 
     connect(navigation, &QListWidget::currentRowChanged, this, &AppWindow::showPage);
@@ -334,7 +345,11 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     connect(edit, &QPushButton::clicked, this, [this] { editDevice(true); });
     connect(remove, &QPushButton::clicked, this, &AppWindow::removeDevice);
     connect(connectDevice, &QPushButton::clicked, this, &AppWindow::startConnection);
-    connect(disconnect, &QPushButton::clicked, &connection, &DeviceConnection::stop);
+    connect(disconnect, &QPushButton::clicked, this, [this] {
+        disconnecting = true;
+        connection.stop();
+        disconnecting = false;
+    });
     connect(openFolder, &QPushButton::clicked, this, [this] {
         if (const auto* device = selectedDevice(); !connected && device && device->mode == Mode::activeSync &&
             !deviceProfileName(library, *device).isEmpty()) {
@@ -360,6 +375,7 @@ void AppWindow::showPage(int page) {
     if (page == devicesPage) showDevice();
     else deviceTools->selectProfile(0);
     if (page == sourcesPage) updateSources();
+    updateNotice();
 }
 
 int AppWindow::deviceTabIndex(DeviceTab tab) const {
@@ -368,7 +384,26 @@ int AppWindow::deviceTabIndex(DeviceTab tab) const {
     return -1;
 }
 
+void AppWindow::showResult(const QString& text, const QString& problem) {
+    const auto* device = selectedDevice();
+    if (!device) return;
+    result = text;
+    resultDevice = device->id;
+    unseenProblem = problem;
+    deviceStatus->setText(text);
+    updateNotice();
+}
+
+// Shows a problem on the other pages and tabs until Overview has shown it.
+void AppWindow::updateNotice() {
+    const auto* device = selectedDevice();
+    const bool overview = navigation->currentRow() == devicesPage && deviceTabs->currentIndex() == 0;
+    if (!device || device->id != resultDevice || overview) unseenProblem.clear();
+    notice->setText(unseenProblem.isEmpty() ? QString{} : tr("%1: %2").arg(device->name, unseenProblem));
+}
+
 void AppWindow::showDeviceTab(int index) {
+    updateNotice();
     const auto tab = DeviceTab(deviceTabs->tabData(index).toInt());
     const auto* device = selectedDevice();
     const auto profile = device ? deviceProfileName(library, *device) : QString{};
@@ -494,7 +529,7 @@ void AppWindow::showDevice() {
     deviceList->setEnabled(!connected);
     profiles->setEnabled(!connected);
     profileTools->setEnabled(!connected);
-    if (!device) return;
+    if (!device) return updateNotice();
     const auto profile = deviceProfileName(library, *device);
     {
         const QSignalBlocker block(deviceTabs);
@@ -528,7 +563,9 @@ void AppWindow::showDevice() {
     disconnect->setVisible(connected);
     edit->setEnabled(!connected);
     remove->setEnabled(!connected);
-    if (!connected) deviceStatus->setText(profile.isEmpty() ? tr("Choose a profile in Edit device.") : tr("Disconnected"));
+    if (device->id != resultDevice) result.clear();
+    if (!connected)
+        deviceStatus->setText(profile.isEmpty() ? tr("Choose a profile in Edit device.") : result.isEmpty() ? tr("Disconnected") : result);
     if (navigation->currentRow() == devicesPage) showDeviceTab(deviceTabs->currentIndex());
 }
 
@@ -562,15 +599,16 @@ void AppWindow::removeDevice() {
 void AppWindow::startConnection() {
     const auto* device = selectedDevice();
     if (!device) return;
-    savedSyncCount = lastSyncCount = frondSync::SyncManager::Get().Status().syncs;
+    shownSyncCount = savedSyncCount = lastSyncCount = frondSync::SyncManager::Get().Status().syncs;
     const auto error = connection.start(device->mode,
                                         {deviceProfileName(library, *device), device->profileId, device->profilePcId,
                                          expectedHandheld(library, root, *device)}, device->serialPort,
                                         QHostAddress(device->host), QHostAddress(device->peer));
     if (!error.isEmpty()) {
-        deviceStatus->setText(error);
+        showResult(error, error);
         return;
     }
+    showResult({});
     connected = true;
     showDevice();
     updateStatus({});
@@ -578,7 +616,9 @@ void AppWindow::startConnection() {
 
 void AppWindow::updateStatus(const QString& text) {
     if (!connected) {
-        if (!text.isEmpty()) deviceStatus->setText(text);
+        // Only a lost link reports anything after the connection has stopped. A sync that finished before it stays.
+        const auto syncs = frondSync::SyncManager::Get().Status().syncs;
+        if (!text.isEmpty() && (syncs == lastSyncCount || syncs != shownSyncCount)) showResult(text, text);
         return;
     }
     const auto* device = selectedDevice();
@@ -589,6 +629,10 @@ void AppWindow::updateStatus(const QString& text) {
     if (status.syncs > lastSyncCount && (status.state == State::done || status.state == State::failed)) {
         rememberSync();
         message = QString::fromStdString(status.message);
+        if (shownSyncCount != status.syncs) {
+            shownSyncCount = status.syncs;
+            showResult(message, status.state == State::failed ? message : connection.leftOut());
+        }
     } else if (handheldQuestion->isVisible()) {
         message = tr("Waiting for your answer");
     } else if (status.state == State::syncing && status.stage != "connecting") {

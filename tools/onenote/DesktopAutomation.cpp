@@ -112,9 +112,23 @@ HRESULT run(IDispatch& app, const std::vector<std::string>& fields, Text& reply)
         VARIANT args[] = {value(VT_I4, 1), value(VT_I4, 0), output(reply.value), input(data.value)};
         return invoke(app, L"GetPageContent", args, 4);
     }
-    if (op == "create" && fields.size() == 2) {
+    if (op == "create" && fields.size() == 3) {
+        std::wstring changes;
+        const std::wstring slot = L"{page}";
+        if (!decode(fields[2], changes)) return E_INVALIDARG;
+        const auto position = changes.find(slot);
+        if (position == std::wstring::npos) return E_INVALIDARG;
         VARIANT args[] = {value(VT_I4, 0), output(reply.value), input(data.value)};
-        return invoke(app, L"CreateNewPage", args, 3);
+        const HRESULT created = invoke(app, L"CreateNewPage", args, 3);
+        if (FAILED(created) || !reply.value) return created;
+        changes.replace(position, slot.size(), std::wstring(reply.value, SysStringLen(reply.value)));
+        Text page(changes);
+        VARIANT timestamp{};
+        timestamp.vt = VT_DATE;
+        VARIANT updateArgs[] = {value(VT_BOOL, VARIANT_FALSE), value(VT_I4, 1), timestamp, input(page.value)};
+        // The page exists even if this fails, so its ID is still returned.
+        invoke(app, L"UpdatePageContent", updateArgs, 4);
+        return S_OK;
     }
     if (op == "write" && fields.size() == 5) {
         char* end = nullptr;

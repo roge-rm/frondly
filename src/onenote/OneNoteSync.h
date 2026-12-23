@@ -2,6 +2,7 @@
 
 #include <QByteArray>
 #include <QList>
+#include <QMap>
 #include <QString>
 
 #include <optional>
@@ -40,6 +41,16 @@ struct Conflict {
     Text desktop;
 };
 
+// A note whose desktop page may or may not have been created.
+struct Interrupted {
+    quint32 oid;
+    Text text;
+    bool leftOut;
+};
+
+enum class Choice { tryAgain, leaveOut };
+using Choices = QMap<quint32, Choice>;
+
 struct Result {
     QString error;
     QStringList notices;
@@ -50,6 +61,7 @@ struct Result {
     int skipped{0};
     bool usedDesktopPreflight{false};
     QList<Conflict> versions;
+    QList<Interrupted> interrupted;
 };
 
 struct Target {
@@ -60,6 +72,6 @@ struct Target {
 
 bool available();
 QList<Section> sections(const QString& prefix, QString& error);
-Result sync(const Target& target);
+Result sync(const Target& target, const Choices& choices = {});
 
 } // namespace oneNote

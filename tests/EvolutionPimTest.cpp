@@ -236,6 +236,39 @@ void testCalendar(Provider& provider, const Collection& collection) {
         g_clear_error(&error);
     }
 
+    // Evolution's editor names a zone by its libical ID.
+    const QByteArray zone = ";TZID=" + QByteArray(i_cal_timezone_get_tzid(timezone)) + ':';
+    check(zone.contains("/freeassociation.sourceforge.net/"), "Evolution no longer prefixes its zone names");
+    const QByteArray native = QByteArray(initial).replace(";TZID=America/Edmonton:", zone).replace("frondly-provider-test", "native-zone")
+                                  .replace("COUNT=6", "UNTIL=20260407T055959Z");
+    auto* zoned = i_cal_component_new_from_string(native.constData());
+    gchar* zonedId = nullptr;
+    check(e_cal_client_create_object_sync(client, zoned, E_CAL_OPERATION_FLAG_DISABLE_ITIP_MESSAGE, &zonedId, nullptr, &error),
+          error ? error->message : "creating an event with an Evolution zone failed");
+    auto prefixed = read(provider, collection, QString::fromUtf8(zonedId));
+    if (!prefixed.supported) qCritical("%s", qPrintable(prefixed.problem));
+    check(prefixed.supported && prefixed.record.fields.at("startTime") == "09:15"
+          && prefixed.record.fields.at("exceptions") == "2026-03-09" && prefixed.record.fields.at("repeatUntil") == "2026-04-06",
+          "an event with an Evolution zone was not read");
+    WriteRequest move;
+    move.operation = WriteRequest::Operation::update;
+    move.id = prefixed.id;
+    move.expectedRevision = prefixed.revision;
+    move.record = prefixed.record;
+    move.record.fields["startTime"] = "09:30";
+    check(provider.write(collection, move, prefixed));
+    ICalComponent* moved = nullptr;
+    check(e_cal_client_get_object_sync(client, zonedId, nullptr, &moved, nullptr, &error),
+          error ? error->message : "reading the moved event failed");
+    gchar* movedText = i_cal_component_as_ical_string(moved);
+    const auto unfolded = QByteArray(movedText).replace("\r\n ", "");
+    check(unfolded.contains("DTSTART" + zone + "20260302T093000") && unfolded.contains("EXDATE" + zone + "20260309T093000"),
+          "the update changed the event's zone name");
+    g_free(movedText);
+    g_free(zonedId);
+    g_object_unref(moved);
+    g_object_unref(zoned);
+
     // An edited occurrence is separate data and has no handheld representation.
     const QByteArray detached =
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n" + initial +

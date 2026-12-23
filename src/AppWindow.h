@@ -38,6 +38,8 @@ class AppWindow : public QWidget {
     void removeDevice();
     void startConnection();
     void updateStatus(const QString& text);
+    void showResult(const QString& text, const QString& problem = {});
+    void updateNotice();
     void rememberSync();
     void rememberHandheld(const Handheld& handheld);
     void askHandheld(const Handheld& expected, const Handheld& connected);
@@ -49,15 +51,17 @@ class AppWindow : public QWidget {
     QList<SavedDevice> devices;
     DeviceConnection connection;
     frondSync::SyncLibrary library;
-    bool connected{false};
-    uint64_t lastSyncCount{0}, savedSyncCount{0};
+    bool connected{false}, disconnecting{false};
+    uint64_t lastSyncCount{0}, savedSyncCount{0}, shownSyncCount{0};
+    QString result, resultDevice;  // how the last connection ended, and the device's ID
+    QString unseenProblem;         // what went wrong, until Overview has shown the result
 
     QListWidget *navigation, *deviceList;
     QStackedWidget *pages, *deviceDetail, *devicePanels;
     QTabBar* deviceTabs;
     SyncWindow *profiles, *deviceTools;
     frondly::pim::SourcesPage* sources;
-    QLabel *title, *deviceName, *deviceDetails, *deviceStatus, *lastSync, *filesInfo;
+    QLabel *title, *notice, *deviceName, *deviceDetails, *deviceStatus, *lastSync, *filesInfo;
     QPushButton *add, *edit, *remove, *connectDevice, *disconnect, *openFolder;
     QToolButton* profileTools;
     QMessageBox *partnership, *handheldQuestion;

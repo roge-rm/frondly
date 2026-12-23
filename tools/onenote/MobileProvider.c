@@ -16,8 +16,9 @@ extern Bool (*__imp_MoveFileW)(Path, Path);
 extern Path (*__imp_GetCommandLineW)(void);
 
 enum { handshake = 0, enumerate = 1, download = 2, upload = 3 };
-enum { max_packet = 16384, last_packet = 0x00140001 };
-enum { changed_before_write = 0x80040001, unsupported_packet = 0x80040002 };
+enum { max_packet = 16384, max_notes = 16384, last_packet = 0x00140001 };
+enum { changed_before_write = 0x80040001, unsupported_packet = 0x80040002, incomplete_list = 0x80040003 };
+enum { find_more_volumes = 1, find_done = 2 };
 
 typedef struct {
     __WCHAR_TYPE__ object_type[100];
@@ -76,11 +77,12 @@ static struct {
     Dword action, oid, partner, request[4];
 } command;
 
+// Follows the packets or note IDs. Raise the version here and in OneNoteSync.cpp when this changes.
 static struct {
-    Dword magic, stage, error, reply[5], count, unchanged, changed, ids[32];
+    Dword magic, version, stage, error, reply[5], count, unchanged, changed, more;
     Result set, size, get, start, find, setup, packet, reset, cleanup;
     Dword new_oid;
-} report = {.magic = 0x4f4e4652};
+} report = {.magic = 0x4f4e4652, .version = 2};
 
 static Byte buffer[max_packet];
 static __WCHAR_TYPE__ input_path[] = L"\\Temp\\frondly-note-00000000000000000000000000000000.in";
@@ -182,15 +184,16 @@ static void exchange(Handle input, Handle output) {
             report.find = find_objects(&find);
             report.unchanged = find.unchanged;
             report.changed = find.changed;
-            Dword count = find.unchanged + find.changed;
-            if (count > 32) count = 32;
-            if (find.ids) {
-                for (Dword i = 0; i < count; ++i)
-                    report.ids[i] = find.ids[i];
-                find.flags = 2;
+            report.more = (find.flags & find_more_volumes) != 0;
+            Dword *ids = find.ids;
+            if (!report.find && find.unchanged <= max_notes && find.changed <= max_notes - find.unchanged) {
+                const Dword count = find.unchanged + find.changed;
+                if (!count || (ids && write_data(output, ids, count * sizeof *ids))) report.count = count;
+                else report.find = incomplete_list;
+            }
+            if (ids) {
+                find.flags = find_done;
                 report.cleanup = find_objects(&find);
-            } else if (count) {
-                report.find = -1;
             }
             stage(6);
         }

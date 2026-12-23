@@ -266,9 +266,16 @@ Error contactChanges(const QJsonObject& current, const WriteRequest& request, QJ
     const auto previous = contactRecord(current).record;
     if (!sameFields(previous, desired, {"firstName", "lastName"})) {
         auto item = first(current, "names");
-        if (!item.value("unstructuredName").toString().isEmpty())
-            return {Status::unsupported, tr("Edit this Google contact’s unstructured name in Google.")};
-        for (const auto* name : {"displayName", "displayNameLastFirst"}) item.remove(name);
+        const auto present = [](const PimRecord& record) {
+            return !field(record, "firstName").isEmpty() || !field(record, "lastName").isEmpty();
+        };
+        const auto partial = [&item](const char* key) { return !item.value(key).toString().isEmpty(); };
+        // Without a first or last name, the whole name read from Google also has these parts in it.
+        const bool named = partial("givenName") || partial("familyName");
+        if ((!named || !present(desired)) && (partial("middleName") || partial("honorificPrefix") || partial("honorificSuffix")))
+            return {Status::unsupported, tr("Edit the other parts of this Google contact’s name in Google.")};
+        // Google makes the whole name again from the parts.
+        for (const auto* name : {"displayName", "displayNameLastFirst", "unstructuredName"}) item.remove(name);
         setText(item, "givenName", field(desired, "firstName"));
         setText(item, "familyName", field(desired, "lastName"));
         patch["names"] = replacingFirst(current, "names", item);

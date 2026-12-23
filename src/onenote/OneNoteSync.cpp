@@ -1,4 +1,4 @@
-#include "OneNoteSync.h"
+#include "OneNoteLink.h"
 #include "HelperPaths.h"
 
 #include <QCoreApplication>
@@ -23,6 +23,7 @@
 #include <QStandardPaths>
 #include <QThread>
 #include <QUuid>
+#include <QXmlStreamReader>
 #include <QtEndian>
 
 #include <algorithm>
@@ -37,12 +38,12 @@ namespace oneNote {
 namespace {
 constexpr int timeout = 10000;
 constexpr int maxReply = 16 * 1024 * 1024;
+// The helper has the same limit.
+constexpr quint32 maxNotes = 16384;
 const auto temporaryPath = QStringLiteral("\\Temp\\frondly-note-");
 const auto deviceIdPath = QStringLiteral("\\frondly-onenote-device.id");
 const auto xmlSchema = QStringLiteral("http://schemas.microsoft.com/office/onenote/2010/onenote");
 const auto markerName = QStringLiteral("Frondly.MobileNote");
-
-struct Failure { QString text; };
 
 QString tr(const char* text) { return QCoreApplication::translate("OneNoteSync", text); }
 
@@ -160,7 +161,7 @@ void appendWord(QByteArray& bytes, quint32 value) {
     qToLittleEndian(value, bytes.data() + end);
 }
 
-class Mobile {
+class Mobile : public MobileLink {
 public:
     explicit Mobile(const QString& endpoint) : socket(endpoint) {
         QFile file(helper("mobile.exe"));
@@ -168,7 +169,7 @@ public:
         executable = file.readAll();
     }
 
-    QString identity() {
+    QString identity() override {
         const auto existing = socket.get(deviceIdPath);
         if (existing) {
             static const QRegularExpression idPattern(R"(\A[0-9a-f]{32}\z)");
@@ -182,49 +183,32 @@ public:
         return id;
     }
 
-    QList<quint32> list() {
-        const auto result = call(1, 0);
-        quint64 count = quint64(result.word(9)) + result.word(10);
-        if (result.word(1) != 6 || result.word(47) || result.word(51) || count > 32)
-            fail(tr("Could not list up to 32 OneNote Mobile notes."));
-        QList<quint32> ids;
-        QSet<quint32> seen;
-        for (quint64 i = 0; i < count; ++i) {
-            const auto id = result.word(11 + i);
-            if (!id || seen.contains(id)) fail(tr("OneNote Mobile returned invalid note identifiers."));
-            seen.insert(id);
-            ids.append(id);
-        }
-        return ids;
-    }
+    MobileList list() override { return mobileList(call(1, 0)); }
 
-    QByteArray read(quint32 oid) {
+    QByteArray read(quint32 oid) override {
         const auto result = call(2, oid);
-        if (result.word(1) == 10 && !result.word(48) && result.word(49) == 0x80040002) return {};
-        if (result.word(1) != 10 || result.word(48) || result.word(50) ||
-            result.word(49) != 0x00140001 || !result.word(8))
+        if (result.word(MobileReply::stage) == 10 && !result.word(MobileReply::setupResult) &&
+            result.word(MobileReply::packetResult) == 0x80040002) return {};
+        if (result.word(MobileReply::stage) != 10 || result.word(MobileReply::setupResult) ||
+            result.word(MobileReply::resetResult) ||
+            result.word(MobileReply::packetResult) != 0x00140001 || !result.word(MobileReply::count))
             fail(tr("Could not read OneNote Mobile note %1.").arg(oid));
-        return result.word(8) == 1 ? result.payload : QByteArray{};
+        return result.word(MobileReply::count) == 1 ? result.payload : QByteArray{};
     }
 
-    bool write(quint32 oid, const QByteArray& expected, const QByteArray& contents) {
+    bool write(quint32 oid, const QByteArray& expected, const QByteArray& contents) override {
         const auto result = call(3, oid, expected + contents);
-        if (result.word(48) == 0x80040001) return false;
-        if (result.word(1) != 10 || result.word(48) || result.word(50) ||
-            result.word(49) || result.word(8) != 1 ||
-            (result.word(52) && result.word(52) != oid))
+        if (result.word(MobileReply::setupResult) == 0x80040001) return false;
+        if (result.word(MobileReply::stage) != 10 || result.word(MobileReply::setupResult) ||
+            result.word(MobileReply::resetResult) ||
+            result.word(MobileReply::packetResult) || result.word(MobileReply::count) != 1 ||
+            (result.word(MobileReply::newOid) && result.word(MobileReply::newOid) != oid))
             fail(tr("Could not write OneNote Mobile note %1.").arg(oid));
         return true;
     }
 
 private:
-    struct Report {
-        QByteArray payload;
-        QByteArray report;
-        quint32 word(qsizetype index) const { return qFromLittleEndian<quint32>(report.constData() + index * 4); }
-    };
-
-    Report call(quint32 action, quint32 oid, const QByteArray& packets = {}) {
+    MobileReply call(quint32 action, quint32 oid, const QByteArray& packets = {}) {
         const auto unique = token();
         const auto path = temporaryPath + unique;
         QByteArray input;
@@ -245,12 +229,7 @@ private:
                 socket.removeQuietly(path + ".out");
                 socket.removeQuietly(path + ".in");
                 socket.removeQuietly(path + ".exe");
-                constexpr qsizetype reportSize = 53 * 4;
-                if (output->size() < reportSize) fail(tr("The OneNote Mobile helper returned an incomplete reply."));
-                Report result{output->left(output->size() - reportSize), output->right(reportSize)};
-                if (result.word(0) != 0x4f4e4652 || result.word(43) || result.word(44) || result.word(45))
-                    fail(tr("The installed OneNote Mobile provider did not respond to the setup exchange."));
-                return result;
+                return parseMobileReply(*output);
             }
             QThread::msleep(400);
         }
@@ -261,7 +240,7 @@ private:
     QByteArray executable;
 };
 
-class Desktop {
+class Desktop : public DesktopLink {
 public:
     explicit Desktop(const QString& prefix) {
         if (!QFileInfo(prefix + "/system.reg").isFile() || !QFileInfo(prefix + "/drive_c").isDir())
@@ -278,7 +257,7 @@ public:
         if (reply != "frondly ready") fail(tr("Could not open OneNote 2010 (%1).").arg(QString::fromLatin1(reply)));
     }
 
-    ~Desktop() {
+    ~Desktop() override {
         if (process.state() == QProcess::NotRunning) return;
         process.closeWriteChannel();
         if (!process.waitForFinished(1500)) {
@@ -287,13 +266,21 @@ public:
         }
     }
 
-    QByteArray call(const QByteArray& op, const QString& text = {}) {
+    QByteArray call(const QByteArray& op, const QString& text = {}) override {
         QByteArray request = op;
         if (!text.isEmpty()) request += ' ' + text.toUtf8().toHex();
         return send(request, op);
     }
 
-    bool write(const QString& id, const QString& changes, const QByteArray& expected, double date) {
+    // The helper marks the page as soon as it's made, so it can be found again if the reply is lost.
+    QString create(const QString& section, const QString& marker) override {
+        const auto page = QString("<one:Page xmlns:one=\"%1\" ID=\"{page}\">"
+            "<one:Meta name=\"%2\" content=\"%3\"/></one:Page>")
+            .arg(xmlSchema, markerName, marker);
+        return QString::fromUtf8(send("create " + section.toUtf8().toHex() + ' ' + page.toUtf8().toHex(), "create"));
+    }
+
+    bool write(const QString& id, const QString& changes, const QByteArray& expected, double date) override {
         const auto reply = send("write " + changes.toUtf8().toHex() + ' ' +
             QByteArray::number(date, 'g', 17) + ' ' + id.toUtf8().toHex() + ' ' + expected.toHex(),
             "write", true);
@@ -309,7 +296,9 @@ private:
         const auto reply = read();
         if (allowRetry && reply == "frondly error 800704d5") return "retry";
         if (!reply.startsWith("frondly ok "))
-            fail(tr("OneNote 2010 could not %1 (%2).").arg(QString::fromLatin1(op), QString::fromLatin1(reply)));
+            throw DesktopError{{tr("OneNote 2010 could not %1 (%2).").arg(QString::fromLatin1(op),
+                                   QString::fromLatin1(reply))},
+                               reply.mid(14).toUInt(nullptr, 16)};
         return QByteArray::fromHex(reply.mid(11));
     }
 
@@ -328,11 +317,9 @@ private:
 
 QDomDocument xml(const QByteArray& bytes) {
     QDomDocument doc;
-#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
-    const auto parsed = doc.setContent(bytes, QDomDocument::ParseOption::UseNamespaceProcessing);
-#else
-    const auto parsed = doc.setContent(bytes, true);
-#endif
+    const auto parsed = doc.setContent(bytes,
+        QDomDocument::ParseOptions(QDomDocument::ParseOption::UseNamespaceProcessing) |
+        QDomDocument::ParseOption::PreserveSpacingOnlyNodes);
     if (!parsed || !doc.doctype().name().isEmpty())
         fail(tr("OneNote returned an invalid notebook document."));
     return doc;
@@ -381,17 +368,46 @@ QList<Section> localSections(Desktop& desktop) {
     return result;
 }
 
+// The HTML in a T element. OneNote puts it in a CDATA section, so spacing around that is only layout.
+QString markupText(const QDomElement& element) {
+    QString text, sections;
+    bool cdata = false;
+    for (auto node = element.firstChild(); !node.isNull(); node = node.nextSibling()) {
+        if (node.isCDATASection()) {
+            cdata = true;
+            sections += node.nodeValue();
+        } else {
+            if (!node.nodeValue().trimmed().isEmpty()) sections += node.nodeValue();
+            text += node.nodeValue();
+        }
+    }
+    return cdata ? sections : text;
+}
+
+// Text as HTML in an XML text node. OneNote folds spaces at the ends and in runs unless they're in a spacerun span.
+QString textXml(const QString& text) {
+    static const QRegularExpression spaces("^ +| +$|  +");
+    QString html;
+    qsizetype end = 0;
+    for (auto matches = spaces.globalMatch(text); matches.hasNext();) {
+        const auto match = matches.next();
+        html += text.mid(end, match.capturedStart() - end).toHtmlEscaped() +
+            QString("<span style='mso-spacerun:yes'>%1</span>").arg(QString("&nbsp;").repeated(match.capturedLength()));
+        end = match.capturedEnd();
+    }
+    return (html + text.mid(end).toHtmlEscaped()).toHtmlEscaped();
+}
+
 std::optional<QString> plainHtml(QString html) {
     html.replace(QRegularExpression("<br\\s*/?>", QRegularExpression::CaseInsensitiveOption), "\n");
     html.remove(QRegularExpression("<span\\s*>", QRegularExpression::CaseInsensitiveOption));
     html.remove(QRegularExpression("</span\\s*>", QRegularExpression::CaseInsensitiveOption));
-    html.replace("&nbsp;", " ");
-    html.replace("&#160;", " ");
-    QDomDocument text;
-    if (!text.setContent(QString("<text>%1</text>").arg(html)) ||
-        !text.documentElement().firstChildElement().isNull())
-        return {};
-    const auto value = text.documentElement().text();
+    html.replace("&nbsp;", "&#160;");
+    QXmlStreamReader reader(QString("<text>%1</text>").arg(html));
+    reader.readNextStartElement();
+    const auto value = reader.readElementText();
+    while (!reader.atEnd()) reader.readNext();
+    if (reader.hasError()) return {};
     if (!isPlainText(value)) return {};
     return value;
 }
@@ -412,7 +428,7 @@ QString mobileMarker(const QDomElement& root) {
     return {};
 }
 
-std::optional<Page> readPage(Desktop& desktop, const QString& id, const QString& hierarchyTimestamp) {
+std::optional<Page> readPage(DesktopLink& desktop, const QString& id, const QString& hierarchyTimestamp) {
     Page page;
     page.expected = desktop.call("read", id);
     if (page.expected.size() > 256 * 1024) return {};
@@ -466,7 +482,8 @@ std::optional<Page> readPage(Desktop& desktop, const QString& id, const QString&
             QString text;
             for (const auto& markup : children(item)) {
                 if (markup.localName() != "T" || markup.hasAttributes()) return {};
-                const auto parsed = plainHtml(markup.text());
+                if (!children(markup).isEmpty()) return {};
+                const auto parsed = plainHtml(markupText(markup));
                 if (!parsed) return {};
                 text += *parsed;
             }
@@ -492,7 +509,7 @@ QString pageXml(const QString& id, const Page& before, const Text& desired, cons
         QString(" objectID=\"%1\"").arg(before.outlineId.toHtmlEscaped());
     const auto title = before.text.title == desired.title ? QString{} :
         QString("<one:Title><one:OE><one:T>%1</one:T></one:OE></one:Title>")
-            .arg(desired.title.toHtmlEscaped());
+            .arg(textXml(desired.title));
     QString content;
     if (before.text.body != desired.body) {
         QString body;
@@ -501,9 +518,8 @@ QString pageXml(const QString& id, const Page& before, const Text& desired, cons
             const auto id = before.paragraphIds.value(i);
             const auto paragraph = id.isEmpty() ? QString{} :
                 QString(" objectID=\"%1\"").arg(id.toHtmlEscaped());
-            // The OneNote T element contains HTML in a text node.
             body += QString("<one:OE%1><one:T>%2</one:T></one:OE>")
-                .arg(paragraph, lines[i].toHtmlEscaped().toHtmlEscaped());
+                .arg(paragraph, textXml(lines[i]));
         }
         content = QString("<one:Outline%1><one:OEChildren>%2</one:OEChildren></one:Outline>").arg(outline, body);
     }
@@ -548,6 +564,11 @@ public:
 
     void put(const QString& oid, const QJsonObject& entry) {
         notes.insert(oid, entry);
+        save();
+    }
+
+    void remove(const QString& oid) {
+        notes.remove(oid);
         save();
     }
 
@@ -596,7 +617,7 @@ struct SectionPage {
 
 class SectionIndex {
 public:
-    SectionIndex(Desktop& desktop, const QString& section) : desktop(desktop) {
+    SectionIndex(DesktopLink& desktop, const QString& section) : desktop(desktop) {
         const auto root = xml(desktop.call("pages", section)).documentElement();
         if (root.localName() != "Section" || root.attribute("ID") != section)
             fail(tr("Could not read the selected OneNote section."));
@@ -608,42 +629,92 @@ public:
         for (const auto& page : pages) {
             if (page.title.compare(title, Qt::CaseInsensitive) == 0) return true;
         }
+        return !marked(marker).isEmpty();
+    }
+
+    QStringList marked(const QString& marker) {
         if (!scanned) {
-            if (pages.size() > 256) fail(tr("Choose a section with fewer than 257 pages to add unpaired notes."));
             for (auto page = pages.cbegin(); page != pages.cend(); ++page) {
                 const auto contents = desktop.call("read", page.key());
                 const auto value = mobileMarker(xml(contents).documentElement());
-                if (!value.isEmpty()) markers.insert(value);
+                if (!value.isEmpty()) markers.insert(value, page.key());
             }
             scanned = true;
         }
-        return markers.contains(marker);
+        return markers.values(marker);
     }
 
     void add(const QString& id, const QString& title, const QString& marker) {
         pages.insert(id, {title, {}});
-        markers.insert(marker);
+        markers.insert(marker, id);
     }
 
     QMap<QString, SectionPage> pages;
 
 private:
-    Desktop& desktop;
-    QSet<QString> markers;
+    DesktopLink& desktop;
+    QMultiMap<QString, QString> markers;
     bool scanned{false};
 };
 
-void syncRecord(Ledger& ledger, Desktop& desktop, Mobile& mobile, quint32 oid, const QString& section,
-                const QString& deviceId, SectionIndex& index, QSet<QString>& keys, Result& result) {
+QString markerFor(const QString& deviceId, const QString& row, const QString& key) {
+    return lockKey(deviceId.toUtf8() + '\n' + row.toLatin1() + '\n' + key.toUtf8());
+}
+
+// OneNote's own codes for a request it turned down. Any other error can come after the page was made.
+bool creationRefused(quint32 code) {
+    return code == 0x80070057 || (code >= 0x80042000 && code <= 0x80042014) || code == 0x80042030;
+}
+
+void syncRecord(Ledger& ledger, DesktopLink& desktop, MobileLink& mobile, quint32 oid, const QString& section,
+                const QString& deviceId, SectionIndex& index, QSet<QString>& keys, std::optional<Choice> choice,
+                Result& result) {
     const auto row = QString::number(oid);
-    const auto packet = mobile.read(oid);
+    QByteArray packet;
+    try {
+        packet = mobile.read(oid);
+    } catch (const Failure&) {
+        const auto now = mobile.list();
+        if (!now.complete || now.ids.contains(oid)) throw;
+        noteNotice(result, oid, tr("It was removed from the mobile during the sync."), false);
+        return;
+    }
     const auto device = decodeMobile(packet);
     if (!device) {
         noteNotice(result, oid, tr("Unsupported note format."), false);
         return;
     }
     auto entry = ledger.notes.value(row).toObject();
-    const bool known = ledger.notes.contains(row);
+    bool known = ledger.notes.contains(row);
+    QString pageId = entry.value("page").toString();
+    bool leftOut = entry.value("leftOut").toBool();
+    if (leftOut && entry.value("key").toString() != device->key) {
+        // The mobile gave the number to another note.
+        ledger.remove(row);
+        keys.remove(entry.value("key").toString());
+        entry = {};
+        known = leftOut = false;
+    }
+    if (leftOut || (entry.value("pending")["direction"] == "create" && !index.pages.contains(pageId))) {
+        const auto found = leftOut ? QStringList{} :
+            index.marked(markerFor(deviceId, row, entry.value("key").toString()));
+        if (found.size() == 1) {
+            pageId = found.first();
+            entry.insert("page", pageId);
+            ledger.put(row, entry);
+        } else if (choice == Choice::tryAgain) {
+            ledger.remove(row);
+            keys.remove(entry.value("key").toString());
+            known = false;
+        } else {
+            const bool out = leftOut || choice == Choice::leaveOut;
+            if (out && !leftOut) ledger.put(row, {{"key", device->key}, {"leftOut", true}});
+            noteNotice(result, oid, out ? tr("Left out.") :
+                tr("Its desktop page may not have been created. Choose what to do with it."), !out);
+            result.interrupted.append({oid, device->text, out});
+            return;
+        }
+    }
     if (!known && keys.contains(device->key)) {
         noteNotice(result, oid, tr("Its mobile note identity is already mapped."), true);
         return;
@@ -653,8 +724,7 @@ void syncRecord(Ledger& ledger, Desktop& desktop, Mobile& mobile, quint32 oid, c
         return;
     }
 
-    const auto marker = lockKey(deviceId.toUtf8() + '\n' + row.toLatin1() + '\n' + device->key.toUtf8());
-    QString pageId = entry.value("page").toString();
+    const auto marker = markerFor(deviceId, row, device->key);
     if (!known) {
         if (index.collision(device->text.title, marker)) {
             noteNotice(result, oid, tr("An existing desktop page may belong to this note. Both were kept."), true);
@@ -663,16 +733,17 @@ void syncRecord(Ledger& ledger, Desktop& desktop, Mobile& mobile, quint32 oid, c
         entry = {{"key", device->key}, {"pending", QJsonObject{
             {"direction", "create"}, {"before", pack({})}, {"wanted", pack(device->text)}}}};
         ledger.put(row, entry);
-        pageId = QString::fromUtf8(desktop.call("create", section));
+        try {
+            pageId = desktop.create(section, marker);
+        } catch (const DesktopError& error) {
+            if (creationRefused(error.code)) ledger.remove(row);
+            throw;
+        }
         if (pageId.isEmpty()) fail(tr("OneNote did not return the new page identifier."));
         entry.insert("page", pageId);
         ledger.put(row, entry);
         keys.insert(device->key);
         index.add(pageId, device->text.title, marker);
-    }
-    if (pageId.isEmpty()) {
-        noteNotice(result, oid, tr("A previous page creation was interrupted before OneNote returned its ID."), true);
-        return;
     }
     if (!index.pages.contains(pageId)) {
         noteNotice(result, oid, tr("Its mapped desktop page is missing from the selected section."), true);
@@ -690,50 +761,22 @@ void syncRecord(Ledger& ledger, Desktop& desktop, Mobile& mobile, quint32 oid, c
         noteNotice(result, oid, tr("The mapped desktop page has a different mobile note marker."), true);
         return;
     }
-    if (pending.isEmpty()) {
-        const auto baseline = unpack(entry.value("baseline"));
-        switch (decide(baseline, device->text, page->text)) {
-        case Action::unchanged:
-            if (baseline != device->text) checkpoint(ledger, row, entry, device->text);
-            ++result.unchanged;
-            return;
-        case Action::conflict:
-            noteNotice(result, oid, tr("Both versions changed. Both were kept."), true);
-            result.versions.append({oid, device->text, page->text});
-            return;
-        case Action::sendToDesktop:
-            pending = {{"direction", "desktop"}, {"before", pack(page->text)}, {"wanted", pack(device->text)}};
-            break;
-        case Action::sendToMobile:
-            pending = {{"direction", "mobile"}, {"before", pack(device->text)}, {"wanted", pack(page->text)}};
-            break;
-        }
-        if (device->text.title != page->text.title) {
-            noteNotice(result, oid, tr("Title changes are outside this plain-text sync format."), false);
-            return;
-        }
-        if (pending.value("direction") == "mobile" && replaceMobileText(packet, page->text).isEmpty()) {
-            noteNotice(result, oid, tr("The desktop text is outside this plain-text sync format."), false);
-            return;
-        }
-        if (pending.value("direction") == "desktop" &&
-            device->text.body.count(u'\n') + 1 < page->paragraphIds.size()) {
-            noteNotice(result, oid, tr("The mobile edit removes desktop paragraphs. The desktop page was kept."), false);
-            return;
-        }
-        entry.insert("pending", pending);
-        ledger.put(row, entry);
+    auto baseline = unpack(creating ? pending.value("before") : entry.value("baseline"));
+    if (!pending.isEmpty()) {
+        // An interrupted write either reached its target or left it alone. Edits made since are compared as usual.
+        const auto direction = pending.value("direction").toString();
+        if (direction != "mobile" && direction != "desktop" && direction != "create")
+            fail(tr("The saved OneNote checkpoint is invalid."));
+        const auto wanted = unpack(pending.value("wanted"));
+        if ((direction == "mobile" ? device->text : page->text) == wanted) baseline = wanted;
     }
-
-    const auto direction = pending.value("direction").toString();
-    if (direction != "mobile" && direction != "desktop" && direction != "create")
-        fail(tr("The saved OneNote checkpoint is invalid."));
-    const auto before = unpack(pending.value("before"));
-    const auto wanted = unpack(pending.value("wanted"));
-    const bool onMobile = direction == "mobile";
-    const auto& source = onMobile ? page->text : device->text;
-    const auto& target = onMobile ? device->text : page->text;
-    if (device->text == page->text) {
+    const auto action = decide(baseline, device->text, page->text);
+    if (action == Action::conflict) {
+        noteNotice(result, oid, tr("Both versions changed. Both were kept."), true);
+        result.versions.append({oid, device->text, page->text});
+        return;
+    }
+    if (action == Action::unchanged) {
         if (page->marker.isEmpty()) {
             result.usedDesktopPreflight |= page->date == 0;
             if (!desktop.write(pageId, pageXml(pageId, *page, page->text, marker), page->expected, page->date)) {
@@ -741,17 +784,35 @@ void syncRecord(Ledger& ledger, Desktop& desktop, Mobile& mobile, quint32 oid, c
                 return;
             }
             const auto actual = readPage(desktop, pageId, {});
-            if (!actual || actual->marker != marker || actual->text != wanted)
-                fail(tr("Could not confirm the mobile note marker in desktop OneNote."));
+            if (!actual || actual->marker != marker || actual->text != page->text) {
+                noteNotice(result, oid, tr("Could not confirm the mobile note marker in desktop OneNote."), true);
+                return;
+            }
         }
-        checkpoint(ledger, row, entry, source);
+        if (!pending.isEmpty() || baseline != device->text) checkpoint(ledger, row, entry, device->text);
         ++result.unchanged;
         return;
     }
-    if (source != wanted || target != before) {
-        noteNotice(result, oid, tr("A version changed during the previous attempt. Both were kept."), true);
-        result.versions.append({oid, device->text, page->text});
+    const bool onMobile = action == Action::sendToMobile;
+    if (!creating && device->text.title != page->text.title) {
+        noteNotice(result, oid, tr("Title changes are outside this plain-text sync format."), false);
         return;
+    }
+    if (onMobile && replaceMobileText(packet, page->text).isEmpty()) {
+        noteNotice(result, oid, tr("The desktop text is outside this plain-text sync format."), false);
+        return;
+    }
+    if (!onMobile && device->text.body.count(u'\n') + 1 < page->paragraphIds.size()) {
+        noteNotice(result, oid, tr("The mobile edit removes desktop paragraphs. The desktop page was kept."), false);
+        return;
+    }
+    const auto wanted = onMobile ? page->text : device->text;
+    pending = {{"direction", onMobile ? "mobile" : creating ? "create" : "desktop"},
+        {"before", pack(onMobile ? device->text : page->text)}, {"wanted", pack(wanted)}};
+    if (onMobile || !creating) entry.insert("baseline", pack(baseline));
+    if (entry.value("pending") != pending) {
+        entry.insert("pending", pending);
+        ledger.put(row, entry);
     }
 
     if (onMobile) {
@@ -761,8 +822,10 @@ void syncRecord(Ledger& ledger, Desktop& desktop, Mobile& mobile, quint32 oid, c
             return;
         }
         const auto actual = decodeMobile(mobile.read(oid));
-        if (!actual || actual->key != device->key || actual->text != wanted)
-            fail(tr("Could not confirm the new text on OneNote Mobile."));
+        if (!actual || actual->key != device->key || actual->text != wanted) {
+            noteNotice(result, oid, tr("Could not confirm the new text on OneNote Mobile."), true);
+            return;
+        }
         ++result.mobile;
     } else {
         result.usedDesktopPreflight |= page->date == 0;
@@ -771,13 +834,57 @@ void syncRecord(Ledger& ledger, Desktop& desktop, Mobile& mobile, quint32 oid, c
             return;
         }
         const auto actual = readPage(desktop, pageId, {});
-        if (!actual || actual->text != wanted || actual->marker != marker)
-            fail(tr("Could not confirm the new text and mobile note marker in desktop OneNote."));
+        if (!actual || actual->text != wanted || actual->marker != marker) {
+            noteNotice(result, oid, tr("Could not confirm the new text in desktop OneNote."), true);
+            return;
+        }
         ++result.desktop;
     }
     checkpoint(ledger, row, entry, wanted);
 }
 } // namespace
+
+quint32 MobileReply::word(qsizetype index) const { return qFromLittleEndian<quint32>(report.constData() + index * 4); }
+
+MobileReply parseMobileReply(const QByteArray& output) {
+    constexpr qsizetype reportSize = MobileReply::words * 4;
+    constexpr quint32 magic = 0x4f4e4652, version = 2;
+    // Helpers before version 2 ended with a fixed report of 53 words.
+    constexpr qsizetype oldReportSize = 53 * 4;
+    const auto starts = [&output](qsizetype size) {
+        return output.size() >= size && qFromLittleEndian<quint32>(output.constData() + output.size() - size) == magic;
+    };
+    if (!starts(reportSize)) {
+        if (starts(oldReportSize)) fail(tr("The OneNote Mobile helper is from another Frondly version."));
+        fail(tr("The OneNote Mobile helper returned an incomplete reply."));
+    }
+    const MobileReply result{output.left(output.size() - reportSize), output.right(reportSize)};
+    if (result.word(MobileReply::version) != version)
+        fail(tr("The OneNote Mobile helper is from another Frondly version."));
+    if (result.word(MobileReply::setResult) || result.word(MobileReply::sizeResult) || result.word(MobileReply::getResult))
+        fail(tr("The installed OneNote Mobile provider did not respond to the setup exchange."));
+    return result;
+}
+
+MobileList mobileList(const MobileReply& reply) {
+    const quint64 count = quint64(reply.word(MobileReply::unchanged)) + reply.word(MobileReply::changed);
+    if (reply.word(MobileReply::stage) == 6 && count > maxNotes)
+        fail(tr("OneNote Mobile has more than %1 notes.").arg(maxNotes));
+    if (reply.word(MobileReply::stage) != 6 || reply.word(MobileReply::findResult) ||
+        reply.word(MobileReply::cleanupResult) ||
+        reply.word(MobileReply::count) != count || quint64(reply.payload.size()) != count * 4)
+        fail(tr("Could not list the OneNote Mobile notes."));
+    MobileList list;
+    list.complete = !reply.word(MobileReply::more);
+    QSet<quint32> seen;
+    for (qsizetype i = 0; i < reply.payload.size(); i += 4) {
+        const auto id = qFromLittleEndian<quint32>(reply.payload.constData() + i);
+        if (!id || seen.contains(id)) fail(tr("OneNote Mobile returned invalid note identifiers."));
+        seen.insert(id);
+        list.ids.append(id);
+    }
+    return list;
+}
 
 bool available() {
 #ifdef FRONDLY_ONENOTE
@@ -797,7 +904,42 @@ QList<Section> sections(const QString& prefix, QString& error) {
     }
 }
 
-Result sync(const Target& target) {
+void syncSection(DesktopLink& desktop, MobileLink& mobile, const QString& section, const QString& ledgerPath,
+                 const Choices& choices, Result& result) {
+    SectionIndex index(desktop, section);
+    Ledger ledger(ledgerPath);
+    const auto deviceId = mobile.identity();
+    ledger.bind(deviceId);
+    const auto list = mobile.list();
+    QSet<QString> keys;
+    for (const auto& value : ledger.notes) keys.insert(value.toObject().value("key").toString());
+    for (const auto id : list.ids) {
+        checkCancellation();
+        const auto choice = choices.contains(id) ? std::optional(choices.value(id)) : std::nullopt;
+        syncRecord(ledger, desktop, mobile, id, section, deviceId, index, keys, choice, result);
+    }
+    if (!list.complete) {
+        result.notices.append(tr("OneNote Mobile didn't list every note."));
+        return;
+    }
+    const QSet<quint32> listed(list.ids.cbegin(), list.ids.cend());
+    QList<quint32> missing;
+    for (const auto& row : ledger.notes.keys()) {
+        if (!listed.contains(row.toUInt())) missing.append(row.toUInt());
+    }
+    if (missing.isEmpty()) return;
+    // A note can be absent from one list while OneNote Mobile is saving it.
+    const auto again = mobile.list();
+    if (!again.complete) return;
+    for (const auto id : missing) {
+        if (again.ids.contains(id)) continue;
+        const auto row = QString::number(id);
+        if (ledger.notes.value(row)["leftOut"].toBool()) ledger.remove(row);
+        else noteNotice(result, id, tr("The mobile note is missing. The desktop page was kept."), false);
+    }
+}
+
+Result sync(const Target& target, const Choices& choices) {
     Result result;
     try {
         const auto prefix = QFileInfo(target.prefix).canonicalFilePath();
@@ -820,22 +962,8 @@ Result sync(const Target& target) {
         const auto destination = std::find_if(sections.begin(), sections.end(),
             [&target](const Section& section) { return section.id == target.section.id; });
         if (destination == sections.end()) fail(tr("Open the selected local notebook in OneNote and try again."));
-        SectionIndex index(desktop, destination->id);
         Mobile mobile(path);
-        Ledger ledger(library + '/' + key + ".json");
-        const auto deviceId = mobile.identity();
-        ledger.bind(deviceId);
-        const auto ids = mobile.list();
-        QSet<QString> keys;
-        for (const auto& value : ledger.notes) keys.insert(value.toObject().value("key").toString());
-        for (const auto id : ids) {
-            checkCancellation();
-            syncRecord(ledger, desktop, mobile, id, destination->id, deviceId, index, keys, result);
-        }
-        for (auto entry = ledger.notes.begin(); entry != ledger.notes.end(); ++entry) {
-            if (!ids.contains(entry.key().toUInt()))
-                noteNotice(result, entry.key().toUInt(), tr("The mobile note is missing. The desktop page was kept."), false);
-        }
+        syncSection(desktop, mobile, destination->id, library + '/' + key + ".json", choices, result);
     } catch (const Failure& failure) {
         result.error = failure.text;
     }

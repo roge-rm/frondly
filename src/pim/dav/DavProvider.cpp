@@ -62,11 +62,7 @@ Error multistatus(const QByteArray& bytes, QList<Entry>& result)
     if (bytes.contains("<!DOCTYPE") || bytes.contains('\0'))
         return {Status::failed, QStringLiteral("The DAV server returned an unsupported XML document.")};
     QDomDocument document;
-#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
     const auto parsed = document.setContent(bytes, QDomDocument::ParseOption::UseNamespaceProcessing);
-#else
-    const bool parsed = document.setContent(bytes, true);
-#endif
     if (!parsed || document.documentElement().namespaceURI() != QLatin1String(dav) ||
         document.documentElement().localName() != QStringLiteral("multistatus"))
         return {Status::failed, QStringLiteral("The DAV server returned an invalid multistatus response.")};
@@ -256,6 +252,8 @@ HttpResponse DavProvider::request(const QByteArray& method, QUrl url, const QByt
                                   const QByteArray& condition, bool create)
 {
     HttpResponse outcome;
+    // Servers change or weaken the ETag of a compressed reply, and it has to match the stored one.
+    bool plain = true;
     for (int redirect = 0; redirect < 5; ++redirect) {
         if (!trusted(url)) {
             outcome.error = {Status::failed, translate("The DAV URL must use HTTPS or an HTTP loopback address and stay on the configured server.")};
@@ -263,6 +261,7 @@ HttpResponse DavProvider::request(const QByteArray& method, QUrl url, const QByt
         }
         QNetworkRequest requested(url);
         requested.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+        if (plain) requested.setRawHeader("Accept-Encoding", "identity");
         if (!contentType.isEmpty()) requested.setHeader(QNetworkRequest::ContentTypeHeader, contentType);
         if (!depth.isEmpty()) requested.setRawHeader("Depth", depth);
         if (create) requested.setRawHeader("If-None-Match", "*");
@@ -292,6 +291,7 @@ HttpResponse DavProvider::request(const QByteArray& method, QUrl url, const QByt
         outcome.status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         outcome.etag = reply->rawHeader("ETag");
         const auto next = reply->attribute(QNetworkRequest::RedirectionTargetAttribute).toUrl();
+        const auto encoding = reply->rawHeader("Content-Encoding").trimmed().toLower();
         const auto networkError = reply->error();
         const auto detail = reply->errorString();
         reply->deleteLater();
@@ -310,6 +310,11 @@ HttpResponse DavProvider::request(const QByteArray& method, QUrl url, const QByt
                 return outcome;
             }
             url = linkedUrl(url, QString::fromLatin1(next.toEncoded()));
+            continue;
+        }
+        if (plain && !encoding.isEmpty() && encoding != "identity" && (method == "PROPFIND" || method == "GET")) {
+            // This server compresses anyway. Qt only unpacks a reply when it chose the encodings itself.
+            plain = false;
             continue;
         }
         if (outcome.status == 401 || outcome.status == 403) {

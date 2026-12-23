@@ -17,11 +17,12 @@ public:
 
 private:
     void refreshSections();
-    void syncNotes();
+    void syncNotes(const oneNote::Choices& picked = {});
     void setBusy(bool busy);
     void updateSection();
     void saveSettings();
     void showConflicts();
+    void showInterrupted();
 
     QLineEdit* prefix{};
     QLineEdit* socket{};
@@ -32,7 +33,9 @@ private:
     QPushButton* refresh{};
     QPushButton* sync{};
     QPushButton* conflicts{};
+    QPushButton* interrupted{};
     QThread* worker{};
     QList<oneNote::Section> choices;
     QList<oneNote::Conflict> versions;
+    QList<oneNote::Interrupted> undecided;
 };

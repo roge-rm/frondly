@@ -148,6 +148,20 @@ QString recurrenceLine(icalproperty* property)
     return text.replace("\r\n ", "").replace("\r\n\t", "").trimmed();
 }
 
+QJsonArray recurrenceLines(const QByteArray& calendar)
+{
+    QJsonArray result;
+    const ICal tree(icalcomponent_new_from_string(calendar.constData()), icalcomponent_free);
+    auto* event = tree ? icalcomponent_get_first_component(tree.get(), ICAL_VEVENT_COMPONENT) : nullptr;
+    if (!event) return result;
+    for (const auto kind : {ICAL_RRULE_PROPERTY, ICAL_EXDATE_PROPERTY}) {
+        for (auto* prop = icalcomponent_get_first_property(event, kind); prop;
+             prop = icalcomponent_get_next_property(event, kind))
+            result.append(recurrenceLine(prop));
+    }
+    return result;
+}
+
 }  // namespace
 
 RemoteRecord eventRecord(const QJsonObject& event)
@@ -210,17 +224,9 @@ Error eventChanges(const QJsonObject& current, const WriteRequest& request, cons
         patch["end"] = end;
     }
 
-    const bool recurring = !sameFields(before, record, {"repeatType", "repeatUntil", "repeatOccurrences", "repeatInterval",
-                                                       "repeatOn", "repeatWeekStart", "exceptions"});
-    if (recurring || (timing && !current.value("recurrence").toArray().isEmpty())) {
-        QJsonArray rules;
-        for (const auto kind : {ICAL_RRULE_PROPERTY, ICAL_EXDATE_PROPERTY}) {
-            for (auto* prop = icalcomponent_get_first_property(event, kind); prop;
-                 prop = icalcomponent_get_next_property(event, kind))
-                rules.append(recurrenceLine(prop));
-        }
+    const auto rules = recurrenceLines(newCalendar);
+    if (rules != recurrenceLines(oldCalendar) || (timing && !current.value("recurrence").toArray().isEmpty()))
         patch["recurrence"] = rules;
-    }
 
     if (create || !sameFields(before, record, {"alarmUnit", "alarmAdvance"})) {
         QJsonArray reminders;

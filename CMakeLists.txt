@@ -16,7 +16,7 @@ endif()
 
 find_package(Git REQUIRED)
 find_package(Threads REQUIRED)
-find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets Network Xml OPTIONAL_COMPONENTS SerialPort)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Network Xml OPTIONAL_COMPONENTS SerialPort)
 
 # Apply the desktop changes to build copies so the fetched Frond tree stays usable as-is.
 set(adapted "${CMAKE_CURRENT_BINARY_DIR}/frond-adapted")
@@ -28,7 +28,9 @@ foreach(source IN ITEMS
         "${frond_desktop}/InstallerRunner.cpp"
         "${frond_sync}/ActiveSync.cpp"
         "${frond_sync}/HotSync.cpp"
-        "${frond_sync}/Link.cpp")
+        "${frond_sync}/Link.cpp"
+        "${frond_sync}/PalmConduit.cpp"
+        "${frond_sync}/PalmConduitProcess.h")
     get_filename_component(name "${source}" NAME)
     configure_file("${source}" "${adapted}/${name}" COPYONLY)
 endforeach()
@@ -51,7 +53,7 @@ add_library(frond-sync STATIC
     "${frond_sync}/Dlp.cpp"
     "${adapted}/HotSync.cpp"
     "${frond_sync}/InstallerFiles.cpp"
-    "${frond_sync}/PalmConduit.cpp"
+    "${adapted}/PalmConduit.cpp"
     "${frond_sync}/PalmDb.cpp"
     "${frond_sync}/PimRecord.cpp"
     "${frond_sync}/PimSync.cpp"
@@ -161,6 +163,8 @@ if(FRONDLY_TEST_CONNECTION)
         target_link_options(test-connection PRIVATE -Wl,--wrap=rename)
     endif()
     add_test(NAME device-connection COMMAND test-connection)
+    # Both HotSync tests listen on the same port.
+    set_property(TEST device-connection APPEND PROPERTY RESOURCE_LOCK hotsync-port)
     add_executable(test-devices tests/DeviceSetupTest.cpp src/DeviceSetup.cpp src/DeviceConnection.cpp src/DeviceConnection.h)
     set_target_properties(test-devices PROPERTIES AUTOMOC ON)
     target_include_directories(test-devices PRIVATE src)
@@ -173,14 +177,30 @@ if(FRONDLY_TEST_CONNECTION)
         target_link_options(test-devices PRIVATE -Wl,--wrap=rename)
     endif()
     add_test(NAME device-setup COMMAND test-devices)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # In a folder of its own, away from the built helpers.
+        add_executable(test-conduits tests/PalmConduitTest.cpp src/DeviceConnection.cpp src/DeviceConnection.h)
+        set_target_properties(test-conduits PROPERTIES AUTOMOC ON
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/conduit-test")
+        target_include_directories(test-conduits PRIVATE src "${adapted}")
+        target_compile_definitions(test-conduits PRIVATE FRONDLY_HELPER_DIR="${frondly_helpers_from_bin}")
+        target_link_libraries(test-conduits PRIVATE frond-sync Qt6::Core Qt6::Network)
+        if(TARGET Qt6::SerialPort)
+            target_compile_definitions(test-conduits PRIVATE FRONDLY_SERIAL)
+            target_link_libraries(test-conduits PRIVATE Qt6::SerialPort)
+        endif()
+        add_test(NAME palm-conduits COMMAND test-conduits)
+        set_property(TEST palm-conduits APPEND PROPERTY RESOURCE_LOCK hotsync-port)
+    endif()
 endif()
 
 option(FRONDLY_TEST_ONENOTE "Build the focused OneNote sync regression test" OFF)
 if(FRONDLY_TEST_ONENOTE)
     enable_testing()
-    add_executable(test-onenote tests/OneNoteSyncTest.cpp src/onenote/OneNoteCodec.cpp)
+    add_executable(test-onenote tests/OneNoteSyncTest.cpp src/onenote/OneNoteCodec.cpp
+        src/onenote/OneNoteSync.cpp)
     target_include_directories(test-onenote PRIVATE src)
-    target_link_libraries(test-onenote PRIVATE Qt6::Core)
+    target_link_libraries(test-onenote PRIVATE Qt6::Core Qt6::Network Qt6::Xml)
     add_test(NAME onenote-sync COMMAND test-onenote)
 endif()
 

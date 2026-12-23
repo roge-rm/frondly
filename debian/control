@@ -22,7 +22,7 @@ Build-Depends: appstream,
                llvm-19,
                pkgconf,
                python3,
-               qt6-base-dev (>= 6.4),
+               qt6-base-dev (>= 6.5),
                qt6-serialport-dev
 Standards-Version: 4.7.2
 Rules-Requires-Root: no

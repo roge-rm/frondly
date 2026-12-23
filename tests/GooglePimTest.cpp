@@ -137,6 +137,56 @@ void preserveAddresses()
     CHECK(google::contactChanges(entry, edit, patch).status == Status::unsupported);
 }
 
+// Google fills in the whole name beside its parts.
+void names()
+{
+    QJsonObject parts{{"givenName", "Dan"}, {"familyName", "Old"}, {"middleName", "Lee"}, {"honorificPrefix", "Dr."},
+        {"honorificSuffix", "Jr."}, {"phoneticGivenName", "Dann"}, {"phoneticFamilyName", "Oald"}, {"phoneticFullName", "Dann Oald"}};
+    const auto person = [](QJsonObject name, const QString& whole) {
+        name["displayName"] = name["displayNameLastFirst"] = name["unstructuredName"] = whole;
+        auto result = contact("people/name", "rev1", {});
+        result["names"] = QJsonArray{name};
+        return result;
+    };
+    auto entry = person(parts, "Dr. Dan Lee Old Jr.");
+    int updates = 0;
+    const auto provider = makeGoogleProvider("fake-token", PimKind::contacts, [&](const HttpRequest& request) -> HttpReply {
+        if (request.url.host() == "openidconnect.googleapis.com") return reply(200, {{"sub", "names"}});
+        if (request.method == "PATCH") {
+            ++updates;
+            const auto name = QJsonDocument::fromJson(request.body).object()["names"].toArray().first().toObject();
+            parts["givenName"] = "Dana";
+            parts["familyName"] = "New";
+            CHECK(name == parts);
+            entry = person(name, "Dr. Dana Lee New Jr.");
+        }
+        return reply(200, entry);
+    });
+    WriteRequest edit{WriteRequest::Operation::update, google::contactRecord(entry).record, "people/name", "rev1", {}};
+    edit.record.fields["firstName"] = "Dana";
+    edit.record.fields["lastName"] = "New";
+    QString account;
+    QList<Collection> books;
+    RemoteRecord stored;
+    CHECK(provider->collections(account, books).status == Status::ok);
+    CHECK(provider->write(books[0], edit, stored).status == Status::ok && updates == 1);
+    CHECK(stored.record.fields.at("firstName") == "Dana" && stored.record.fields.at("lastName") == "New");
+
+    // A name that Google has only as a whole.
+    QJsonObject patch;
+    entry = person({}, "Dan Old");
+    edit.record = google::contactRecord(entry).record;
+    CHECK(edit.record.fields.at("firstName") == "Dan Old");
+    edit.record.fields["firstName"] = "Dana Old";
+    CHECK(google::contactChanges(entry, edit, patch).status == Status::ok);
+    CHECK((patch["names"].toArray() == QJsonArray{QJsonObject{{"givenName", "Dana Old"}}}));
+    // Here the handheld's first name also holds the parts it can't tell apart.
+    entry = person({{"middleName", "Lee"}, {"honorificPrefix", "Dr."}}, "Dr. Lee");
+    edit.record = google::contactRecord(entry).record;
+    edit.record.fields["firstName"] = "Dr. Leigh";
+    CHECK(google::contactChanges(entry, edit, patch).status == Status::unsupported);
+}
+
 // A People API stand-in that keeps one contact and applies the fields named in each update.
 void contactSlots()
 {
@@ -299,6 +349,23 @@ QByteArray header(const HttpRequest& request, const QByteArray& name)
 {
     for (const auto& pair : request.headers) if (pair.first == name) return pair.second;
     return {};
+}
+
+void repeats()
+{
+    auto native = event("repeat", "Initial");
+    native["recurrence"] = QJsonArray{"RRULE:FREQ=WEEKLY;COUNT=6;BYDAY=SA"};
+    WriteRequest edit{WriteRequest::Operation::update, google::eventRecord(native).record, "repeat", "\"event-rev-1\"", {}};
+    // Windows Mobile sends the rule again in its own form.
+    edit.record.fields["summary"] = "Edited";
+    edit.record.fields["repeatWeekStart"] = "0";
+    edit.record.fields.erase("repeatOccurrences");
+    QJsonObject patch;
+    CHECK(google::eventChanges(native, edit, {}, patch).status == Status::ok && patch.keys() == QStringList{"summary"});
+    edit.record.fields["repeatOccurrences"] = "6";
+    edit.record.fields.erase("repeatUntil");
+    CHECK(google::eventChanges(native, edit, {}, patch).status == Status::ok);
+    CHECK(patch["recurrence"].toArray().size() == 1 && !patch["recurrence"].toArray()[0].toString().contains("COUNT"));
 }
 
 void calendar()
@@ -630,9 +697,11 @@ int main(int argc, char** argv)
     application.setOrganizationName("frondly-tests");
     application.setApplicationName("google-pim");
     contacts();
+    names();
     preserveAddresses();
     contactSlots();
     refusedCreate();
+    repeats();
     calendar();
     discardedContact();
     cancelledEvent();

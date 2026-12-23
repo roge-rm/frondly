@@ -1,5 +1,7 @@
 #include <QCoreApplication>
 #include <QHash>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLocale>
 #include <QMap>
 #include <QTemporaryDir>
@@ -293,7 +295,7 @@ class StoreProvider : public Provider {
     explicit StoreProvider(PimKind kind) : book{"book", "Store", kind} {}
 
     Error collections(QString& accountId, QList<Collection>& result) override {
-        accountId = "store";
+        accountId = account;
         result = {book};
         return {};
     }
@@ -363,6 +365,7 @@ class StoreProvider : public Provider {
         put(id, "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:" + id.toUtf8() + "\r\nN:;" + name + ";;;\r\nFN:" + name + "\r\n" + lines + "END:VCARD\r\n");
     }
 
+    QString account{"store"};
     Collection book;
     QMap<QString, QByteArray> texts;
     QMap<QString, int> revisions;
@@ -710,7 +713,7 @@ void testLinkedConflicts() {
     EXPECT(sync.apply().completed == 0 && store.attempts.size() == 1);
     EXPECT(sync.apply({{key, Choice::keepFrondly}}).completed == 1 && sync.settled());
     EXPECT(store.texts[id].contains("TEL;TYPE=work:111\r\n") && store.texts[id].contains("NOTE:Handheld") &&
-           !store.texts[id].contains("TITLE") && !store.texts[id].contains("999"));
+           !store.texts[id].contains("TITLE") && !store.texts[id].contains(":999"));
     key = both("Handheld again", "888");
     sync.change("Pat", "company", "Added here");
     EXPECT(sync.apply({{key, Choice::keepDesktop}}).completed == 1 && sync.settled());
@@ -801,6 +804,544 @@ void testDeleteConflicts() {
     store.faults["C"] = {Status::rejected, false};
     EXPECT(sync.apply({{itemNamed(shown, "C").key, Choice::keepFrondly}}, true).skipped.size() == 1);
     EXPECT(itemNamed(sync.preview(true), "C").action == Item::Action::conflict && sync.count() == 1);
+}
+
+QByteArray calendarText(const QByteArray& lines, const QByteArray& component = "VEVENT") {
+    return "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:" + component + "\r\nUID:uid\r\nDTSTAMP:20260301T120000Z\r\n" +
+        lines + "END:" + component + "\r\nEND:VCALENDAR\r\n";
+}
+
+// The lines of a stored item without the folding.
+QStringList storedLines(QByteArray text, const QString& name) {
+    text.replace("\r\n ", "");
+    QStringList result;
+    for (const auto& line : QString::fromUtf8(text).split("\r\n"))
+        if (line.startsWith(name)) result << line;
+    return result;
+}
+
+void testCompletedSeconds() {
+    StoreProvider store(PimKind::tasks);
+    StoreSync sync(store);
+    const auto text = calendarText("SUMMARY:Done\r\nSTATUS:COMPLETED\r\nPERCENT-COMPLETE:100\r\nCOMPLETED:20260302T031547Z\r\n", "VTODO");
+    store.put("done", text);
+    EXPECT(sync.preview().toFrondly == 1 && sync.apply().completed == 1);
+    // 22:15:47 the evening before in Toronto.
+    EXPECT(sync.find("Done").fields.at("completionDate") == "2026-03-01" && sync.find("Done").fields.at("complete") == "1");
+    EXPECT(sync.settled(true) && sync.settled() && store.attempts.isEmpty() && store.texts["done"] == text);
+    // Only a new completion date replaces the time.
+    sync.change("Done", "note", "From the handheld");
+    EXPECT(sync.apply().completed == 1 && sync.settled());
+    EXPECT(storedLines(store.texts["done"], "COMPLETED") == QStringList{"COMPLETED:20260302T031547Z"});
+    sync.change("Done", "completionDate", "2026-03-04");
+    EXPECT(sync.apply().completed == 1 && sync.settled() && sync.find("Done").fields.at("completionDate") == "2026-03-04");
+    EXPECT(storedLines(store.texts["done"], "COMPLETED") == QStringList{"COMPLETED:20260304T050000Z"});
+    // Seconds still can't be stored where they change the time.
+    PimRecord record;
+    QString error;
+    EXPECT(!decodeICalendar(calendarText("DTSTART:20260302T090030\r\nDTEND:20260302T100000\r\n"), PimKind::calendar, record, error));
+}
+
+void testUntil() {
+    const QByteArray zoned = "DTSTART;TZID=America/Toronto:", utc = "DTSTART:", allDay = "DTSTART;VALUE=DATE:";
+    const struct {
+        QByteArray start;
+        QByteArray rule;
+        const char* last;  // Empty when the event has to be skipped.
+    } cases[]{
+        {zoned + "20260302T091500", "WEEKLY;UNTIL=20260330T131500Z", "2026-03-30"},
+        {zoned + "20260302T091500", "WEEKLY;UNTIL=20260330T131459Z", "2026-03-23"},
+        {zoned + "20260302T091500", "WEEKLY;UNTIL=20260331T035959Z", "2026-03-30"},
+        {zoned + "20260302T091500", "WEEKLY;UNTIL=20260330T235959", "2026-03-30"},
+        {zoned + "20260302T091500", "WEEKLY;UNTIL=20260403", "2026-03-30"},
+        {zoned + "20260302T091500", "WEEKLY;BYDAY=MO,WE;INTERVAL=2;UNTIL=20260331T035959Z", "2026-03-30"},
+        {utc + "20260302T091500", "WEEKLY;UNTIL=20260405T235959", "2026-03-30"},
+        {utc + "20260302T091500", "WEEKLY;UNTIL=20260331T035959Z", "2026-03-30"},
+        // The evening of the 30th in Toronto is the 31st in UTC.
+        {zoned + "20260302T213000", "WEEKLY;UNTIL=20260331T013000Z", "2026-03-30"},
+        {zoned + "20260302T213000", "WEEKLY;UNTIL=20260331T012959Z", "2026-03-23"},
+        // Over the start and the end of daylight saving time.
+        {zoned + "20260307T235900", "DAILY;INTERVAL=2;UNTIL=20260312T035959Z", "2026-03-11"},
+        {zoned + "20260307T235900", "DAILY;INTERVAL=2;UNTIL=20260312T035859Z", "2026-03-09"},
+        {zoned + "20261030T013000", "DAILY;UNTIL=20261101T053000Z", "2026-11-01"},
+        {zoned + "20261030T013000", "DAILY;UNTIL=20261101T052959Z", "2026-10-31"},
+        {zoned + "20260131T100000", "MONTHLY;UNTIL=20260501T035959Z", "2026-03-31"},
+        {zoned + "20260310T100000", "MONTHLY;BYDAY=2TU;UNTIL=20260515T035959Z", "2026-05-12"},
+        {zoned + "20260130T100000", "MONTHLY;BYDAY=-1FR;UNTIL=20260424T035959Z", "2026-03-27"},
+        {zoned + "20240229T100000", "YEARLY;UNTIL=20280301T045959Z", "2028-02-29"},
+        {zoned + "20240229T100000", "YEARLY;UNTIL=20280228T235959Z", "2024-02-29"},
+        {allDay + "20260302", "WEEKLY;UNTIL=20260330", "2026-03-30"},
+        {allDay + "20260302", "WEEKLY;UNTIL=20260403", "2026-03-30"},
+        {allDay + "20260302", "DAILY;INTERVAL=3;UNTIL=20260310", "2026-03-08"},
+        {allDay + "20260601", "YEARLY;UNTIL=20320101", "2031-06-01"},
+        // A date without a time can't be compared with a time in an unknown zone.
+        {allDay + "20260302", "WEEKLY;UNTIL=20260330T235959Z", ""},
+        {zoned + "20260302T091500", "WEEKLY;UNTIL=20260302T141459Z", ""},
+        {zoned + "20260302T091500", "WEEKLY;UNTIL=99991231T235959Z", ""},
+        {zoned + "20260302T091500", "WEEKLY;UNTIL=20260332T035959Z", ""},
+        {zoned + "20260302T091500", "WEEKLY;UNTIL=20260331T035959Z;COUNT=3", ""},
+    };
+    for (const auto& item : cases) {
+        PimRecord record;
+        QString error;
+        const auto text = calendarText(item.start + "\r\nSUMMARY:Series\r\nRRULE:FREQ=" + item.rule + "\r\n");
+        const bool read = decodeICalendar(text, PimKind::calendar, record, error);
+        const auto last = read ? record.fields["repeatUntil"] : std::string{};
+        if (last != item.last || (!read && error.isEmpty()))
+            std::cerr << item.start.toStdString() << ' ' << item.rule.toStdString() << ": " << last << ' ' << error.toStdString() << '\n';
+        EXPECT(last == item.last && (read || !error.isEmpty()));
+        if (!read) continue;
+        // An edit to something else leaves the rule as it is.
+        const auto rule = storedLines(encodeICalendar(record, {}, text, error), "RRULE");
+        EXPECT(rule.size() == 1);
+        record.fields["summary"] = "Edited";
+        const auto edited = encodeICalendar(record, {}, text, error);
+        EXPECT(storedLines(edited, "RRULE") == rule && storedLines(edited, "SUMMARY") == QStringList{"SUMMARY:Edited"});
+        const auto until = QString::fromLatin1(item.rule).section("UNTIL=", 1).section(';', 0, 0);
+        EXPECT((rule[0] + ';').contains("UNTIL=" + until + ';'));
+        // What the handheld shows can be written as a new event.
+        const auto copy = encodeICalendar(record, "copy", {}, error);
+        PimRecord again;
+        EXPECT(decodeICalendar(copy, PimKind::calendar, again, error) && again.fields["repeatUntil"] == item.last);
+    }
+}
+
+void testRepeatEnds() {
+    const QByteArray start = "DTSTART;TZID=America/Toronto:20260302T091500\r\nDTEND;TZID=America/Toronto:20260302T100000\r\nSUMMARY:Class\r\n";
+    const struct {
+        QByteArray end;
+        QString expected;
+    } ends[]{{"COUNT=5", "COUNT=5"}, {"UNTIL=20260402T035959Z", "UNTIL=20260402T035959Z"}, {"UNTIL=20260330T131500Z", "UNTIL=20260330T131500Z"}};
+    for (const auto& end : ends) {
+        StoreProvider store(PimKind::calendar);
+        StoreSync sync(store);
+        const auto rule = [&] {
+            const auto lines = storedLines(store.texts["class"], "RRULE:");
+            EXPECT(lines.size() == 1);
+            return lines[0] + ';';
+        };
+        const auto edit = [&](const std::map<std::string, std::string>& values) {
+            sync.edit(values);
+            EXPECT(sync.apply().completed == 1 && sync.settled());
+        };
+        store.put("class", calendarText(start + "RRULE:FREQ=WEEKLY;" + end.end + "\r\nEXDATE;TZID=America/Toronto:20260330T091500\r\n"));
+        EXPECT(sync.apply().completed == 1 && sync.settled());
+        EXPECT(sync.only().fields.at("repeatUntil") == "2026-03-30" && sync.only().fields.at("exceptions") == "2026-03-30");
+        // Edits that leave the end alone.
+        edit({{"note", "Bring a pen"}});
+        EXPECT(rule().contains(end.expected + ';'));
+        edit({{"exceptions", "2026-03-16,2026-03-30"}});
+        EXPECT(rule().contains(end.expected + ';') && storedLines(store.texts["class"], "EXDATE").size() == 2);
+        edit({{"startTime", "09:00"}, {"endTime", "09:45"}});
+        EXPECT(rule().contains(end.expected + ';'));
+        EXPECT((storedLines(store.texts["class"], "EXDATE") == QStringList{"EXDATE;TZID=America/Toronto:20260316T090000",
+                                                                         "EXDATE;TZID=America/Toronto:20260330T090000"}));
+        // Windows Mobile sends the rule again without the count and with its own first weekday.
+        edit({{"repeatOccurrences", {}}, {"repeatWeekStart", "0"}, {"location", "Room 2"}});
+        EXPECT(rule().contains(end.expected + ';'));
+        if (end.end == "COUNT=5") edit({{"repeatOccurrences", "5"}});
+
+        // Palm keeps the old count beside a new end date.
+        edit({{"repeatUntil", "2026-04-15"}});
+        EXPECT(!rule().contains("COUNT") && rule().contains("UNTIL=20260415T130000Z;"));
+        edit({{"note", "Bring two pens"}});
+        EXPECT(!rule().contains("COUNT") && rule().contains("UNTIL=20260415T130000Z;"));
+        edit({{"repeatUntil", {}}});
+        EXPECT(!rule().contains("COUNT") && !rule().contains("UNTIL"));
+        edit({{"note", {}}});
+        EXPECT(!rule().contains("COUNT") && !rule().contains("UNTIL"));
+        // An event with an old count can still be added to another source.
+        EXPECT(store.projected(store.book, sync.only()));
+    }
+    // 0.5.0 saved an end date between two occurrences as it was.
+    {
+        StoreProvider store(PimKind::calendar);
+        StoreSync sync(store);
+        store.put("class", calendarText("DTSTART;VALUE=DATE:20260302\r\nSUMMARY:Class\r\nRRULE:FREQ=WEEKLY;UNTIL=20260403\r\n"));
+        sync.apply();
+        sync.edit({{"repeatUntil", "2026-04-03"}});
+        auto saved = QString::fromStdString(sync.local.DeviceValue("frondly:desktop-pim", "state-v1"));
+        EXPECT(saved.count("2026-03-30") == 2);
+        std::string failure;
+        EXPECT(sync.local.SetDeviceValue("frondly:desktop-pim", "state-v1", saved.replace("2026-03-30", "2026-04-03").toStdString(), &failure));
+        EXPECT(sync.settled());
+        sync.edit({{"note", "Edited"}});
+        EXPECT(sync.apply().completed == 1 && sync.settled() && store.texts["class"].contains("Edited"));
+        EXPECT(storedLines(store.texts["class"], "RRULE:")[0].contains("UNTIL=20260403"));
+    }
+    // A daily rule with the same count would end on another day.
+    PimRecord record;
+    QString error;
+    const auto text = calendarText(start + "RRULE:FREQ=WEEKLY;COUNT=5\r\n");
+    EXPECT(decodeICalendar(text, PimKind::calendar, record, error));
+    record.fields["repeatType"] = "1";
+    record.fields["repeatOn"] = "0";
+    const auto daily = storedLines(encodeICalendar(record, {}, text, error), "RRULE:");
+    EXPECT(daily.size() == 1 && daily[0].contains("UNTIL=20260330T131500Z") && !daily[0].contains("COUNT"));
+}
+
+void testZonePrefixes() {
+    for (const QByteArray prefix : {"/freeassociation.sourceforge.net/", "/freeassociation.sourceforge.net/Tzfile/",
+                                    "/softwarestudio.org/Olson_20011030_5/", "/citadel.org/20070227_1/"}) {
+        const auto zone = ";TZID=" + prefix + "America/Toronto:";
+        const auto text = calendarText("DTSTART" + zone + "20260302T091500\r\nDTEND" + zone + "20260302T100000\r\n"
+            "RRULE:FREQ=WEEKLY;UNTIL=20260331T035959Z\r\nEXDATE" + zone + "20260316T091500\r\nSUMMARY:Class\r\n");
+        PimRecord record;
+        QString error;
+        if (!decodeICalendar(text, PimKind::calendar, record, error)) std::cerr << prefix.toStdString() << error.toStdString() << '\n';
+        EXPECT(decodeICalendar(text, PimKind::calendar, record, error));
+        EXPECT(record.fields["startTime"] == "09:15" && record.fields["exceptions"] == "2026-03-16" && record.fields["repeatUntil"] == "2026-03-30");
+        // A write keeps the name that the calendar has a definition for.
+        record.fields["startTime"] = "09:30";
+        record.fields["exceptions"] = "2026-03-16,2026-03-23";
+        const auto edited = encodeICalendar(record, {}, text, error);
+        const auto name = QString::fromLatin1(zone);
+        EXPECT(storedLines(edited, "DTSTART") == QStringList{"DTSTART" + name + "20260302T093000"});
+        EXPECT(storedLines(edited, "DTEND") == QStringList{"DTEND" + name + "20260302T100000"});
+        EXPECT((storedLines(edited, "EXDATE") == QStringList{"EXDATE" + name + "20260316T093000", "EXDATE" + name + "20260323T093000"}));
+    }
+    for (const QByteArray other : {"/example.test/America/Toronto", "/freeassociation.sourceforge.net/Not/AZone", "/softwarestudio.org/America/Toronto"}) {
+        PimRecord record;
+        QString error;
+        const auto text = calendarText("DTSTART;TZID=" + other + ":20260302T091500\r\nDTEND;TZID=" + other + ":20260302T100000\r\n");
+        EXPECT(!decodeICalendar(text, PimKind::calendar, record, error) && !error.isEmpty());
+    }
+}
+
+// Two sources used in turn with one profile.
+void testOtherSource() {
+    StoreProvider first(PimKind::contacts), second(PimKind::contacts);
+    second.account = "second";
+    StoreSync sync(first);
+    const auto ledger = [&] { return sync.local.DeviceValue("frondly:desktop-pim", "state-v1"); };
+    const auto use = [&](StoreProvider& store) {
+        auto source = sync.source;
+        source.account = store.account;
+        check(storeSource(sync.profile, PimKind::contacts, source));
+        return source;
+    };
+    const auto look = [&](StoreProvider& store, bool deletions = false) {
+        const auto source = use(store);
+        const auto before = ledger();
+        Preview shown;
+        check(previewSync(sync.profile, source, store, deletions, shown));
+        EXPECT(ledger() == before);
+        return shown;
+    };
+    const auto run = [&](StoreProvider& store, const Choices& choices = {}, bool deletions = false) {
+        const auto shown = look(store, deletions);
+        Outcome outcome;
+        check(applySync(sync.profile, use(store), store, deletions, shown.ticket, outcome, choices));
+        // The checks 0.5.0 makes when it opens the ledger.
+        const auto state = QJsonDocument::fromJson(QByteArray::fromStdString(ledger())).object();
+        EXPECT(state["version"].toInt() == 1);
+        for (const auto& value : state["links"].toObject()) {
+            const auto row = value.toObject();
+            EXPECT(row["scope"].toString().size() == 64 && row["remote"].isString() && row["localBase"].isObject() &&
+                   row["remoteBase"].isObject() && row["revision"].isString());
+            EXPECT(!row["remote"].toString().isEmpty() || row["pending"].toObject()["operation"].toString() == "create");
+        }
+        return outcome;
+    };
+
+    for (const char* name : {"Same", "Edited", "Only", "Renamed", "Gone"}) sync.add({{"firstName", name}, {"note", name}});
+    EXPECT(run(first).completed == 5 && first.texts.size() == 5 && !look(first).otherSource);
+    // These never get a reply.
+    first.faults["Only"] = {Status::unconfirmed, false};
+    sync.change("Only", "note", "Unconfirmed edit");
+    sync.add({{"firstName", "Lost"}});
+    first.faults["Lost"] = {Status::unconfirmed, false};
+    EXPECT(run(first).skipped.size() == 2);
+    const auto oldTexts = first.texts;
+
+    // The new address has some of the same records.
+    second.card("same", "Same", "NOTE:Same\r\n");
+    second.card("edited", "Edited", "NOTE:Desktop\r\n");
+    second.card("renamed", "Renamed", "NOTE:Renamed\r\n");
+    second.card("gone", "Gone", "NOTE:Gone\r\n");
+    second.card("new", "New");
+    auto shown = look(second);
+    EXPECT(shown.otherSource == 6 && shown.relinked == 3 && shown.links == 3);
+    EXPECT(shown.toFrondly == 1 && !shown.toDesktop && !shown.deletions && shown.conflicts.size() == 1);
+    EXPECT(itemNamed(shown, "Same").action == Item::Action::link && !itemNamed(shown, "Same").reason.isEmpty());
+    EXPECT(itemNamed(shown, "Only").action == Item::Action::skip && itemNamed(shown, "Only").reason.contains("unconfirmed"));
+    EXPECT(offered(itemNamed(shown, "Lost")) == QList{Choice::keepFrondly});
+    // Going back without a sync changes nothing.
+    shown = look(first);
+    EXPECT(!shown.otherSource && !shown.toFrondly && !shown.deletions && shown.toDesktop == 2);
+
+    second.attempts.clear();
+    EXPECT(run(second, {{itemNamed(look(second), "Edited").key, Choice::keepDesktop}}).completed == 5);
+    EXPECT(second.attempts.isEmpty() && second.texts.size() == 5 && sync.count() == 7);
+    shown = look(second, true);
+    EXPECT(!shown.hasChanges() && shown.conflicts.isEmpty() && shown.otherSource == 2 && !shown.relinked);
+    // A record moves over when that is chosen, and a refusal leaves its old link.
+    second.faults["Lost"] = {Status::rejected, false};
+    EXPECT(run(second, {{itemNamed(look(second), "Lost").key, Choice::keepFrondly}}).completed == 0);
+    second.faults.clear();
+    EXPECT(itemNamed(look(second), "Lost").reason.contains("unconfirmed"));
+    EXPECT(run(second, {{itemNamed(look(second), "Lost").key, Choice::keepFrondly}}).completed == 1 && second.texts.size() == 6);
+    EXPECT(first.texts == oldTexts);
+
+    // Changes made while the second source is in use.
+    sync.change("Renamed", "firstName", "Another name");
+    second.texts.remove("gone");
+    EXPECT(run(second, {}, true).completed == 2 && sync.count() == 6);
+    shown = look(first, true);
+    EXPECT(!shown.deletions && !shown.toFrondly && shown.conflicts.size() == 3);
+    for (const char* name : {"Gone", "Another name", "Edited"})
+        EXPECT(itemNamed(shown, name).action == Item::Action::conflict &&
+               (offered(itemNamed(shown, name)) == QList{Choice::keepFrondly, Choice::keepDesktop}));
+    EXPECT(itemNamed(shown, "Lost").action == Item::Action::addDesktop && itemNamed(shown, "Only").action == Item::Action::changeDesktop);
+    EXPECT(itemNamed(shown, "Same").action == Item::Action::link && itemNamed(shown, "New").action == Item::Action::skip);
+    // The unconfirmed create goes out again under its own key.
+    first.faults.clear();
+    QStringList keys;
+    first.writing = [&](const WriteRequest& request) { if (request.retry) keys << request.createKey; };
+    EXPECT(run(first, {{itemNamed(shown, "Gone").key, Choice::keepDesktop},
+                       {itemNamed(shown, "Another name").key, Choice::keepFrondly},
+                       {itemNamed(shown, "Edited").key, Choice::keepFrondly}}).skipped.isEmpty());
+    EXPECT(keys.size() == 2 && first.texts.size() == 6 && sync.count() == 7);
+    shown = look(first, true);
+    EXPECT(!shown.hasChanges() && shown.conflicts.isEmpty() && shown.otherSource == 1);
+    // Back in use, a deletion counts again.
+    sync.remove("Same");
+    EXPECT(look(first, true).deletions == 1 && run(first, {}, true).completed == 1 && first.texts.size() == 5);
+    shown = look(second, true);
+    EXPECT(!shown.deletions && !shown.toFrondly && itemNamed(shown, "Same").action == Item::Action::conflict);
+
+    // 0.5.0 linked a record of the first source again, because it doesn't see the older link.
+    const auto id = sync.add({{"firstName", "Twin"}}).id;
+    auto state = QJsonDocument::fromJson(QByteArray::fromStdString(ledger())).object();
+    auto links = state["links"].toObject();
+    for (const auto& key : links.keys()) {
+        const auto row = links[key].toObject();
+        auto other = row["others"].toObject().begin().value().toObject();
+        if (row["others"].toObject().isEmpty() || other["remote"].toString().isEmpty()) continue;
+        other.remove("away");
+        links[QString::number(id)] = other;
+        break;
+    }
+    state["links"] = links;
+    std::string error;
+    EXPECT(links.contains(QString::number(id)) &&
+           sync.local.SetDeviceValue("frondly:desktop-pim", "state-v1", QJsonDocument(state).toJson().toStdString(), &error));
+    look(first);
+    look(second);
+}
+
+// An edit made while another source was in use only goes to this one when that is chosen.
+void testOtherSourceEdits() {
+    StoreProvider first(PimKind::contacts), second(PimKind::contacts);
+    second.account = "second";
+    StoreSync sync(first);
+    const auto use = [&](StoreProvider& store) {
+        auto source = sync.source;
+        source.account = store.account;
+        check(storeSource(sync.profile, PimKind::contacts, source));
+        return source;
+    };
+    const auto look = [&](StoreProvider& store) {
+        Preview shown;
+        check(previewSync(sync.profile, use(store), store, true, shown));
+        return shown;
+    };
+    const auto run = [&](StoreProvider& store, const Choices& choices = {}) {
+        Outcome outcome;
+        const auto ticket = look(store).ticket;
+        store.attempts.clear();
+        check(applySync(sync.profile, use(store), store, true, ticket, outcome, choices));
+        return outcome;
+    };
+    const auto noteOf = [&](const char* name) { return sync.find(name).fields.at("note"); };
+    const auto edit = [](StoreProvider& store, const QByteArray& name, const QByteArray& note) {
+        for (const auto& id : store.texts.keys())
+            if (store.texts[id].contains("FN:" + name + "\r\n")) return store.card(id, name, "NOTE:" + note + "\r\n");
+        EXPECT(false);
+    };
+
+    const QList<const char*> linked{"There", "Here", "Alike", "Desktop", "Waiting", "Landed", "Lost"};
+    for (const char* name : linked) sync.add({{"firstName", name}, {"note", "Old"}});
+    EXPECT(run(first).completed == linked.size());
+    // Writes to the first source that never get a reply. Some of them arrive.
+    for (const char* name : {"Waiting", "Landed", "Lost"}) sync.change(name, "note", "Sent");
+    for (const char* name : {"New waiting", "New landed", "New lost"}) sync.add({{"firstName", name}, {"note", "Sent"}});
+    for (const char* name : {"Waiting", "Lost", "New waiting", "New lost"}) first.faults[name] = {Status::unconfirmed, false};
+    for (const char* name : {"Landed", "New landed"}) first.faults[name] = {Status::unconfirmed, true};
+    // Each run stops at the third one.
+    for (int i = 0; i < 2; ++i) {
+        const auto ticket = look(first).ticket;
+        Outcome outcome;
+        EXPECT(applySync(sync.profile, use(first), first, true, ticket, outcome).status == Status::unconfirmed);
+    }
+    first.faults.clear();
+
+    int number = 0;
+    for (const auto& record : sync.local.PimRecords(PimKind::contacts))
+        second.card("card-" + QString::number(++number), record.fields.at("firstName").c_str(),
+                    "NOTE:" + QByteArray::fromStdString(record.fields.at("note")) + "\r\n");
+    EXPECT(look(second).relinked == 10 && run(second).completed == 10 && second.attempts.isEmpty());
+    for (const char* name : {"There", "Alike", "Landed", "Lost", "New landed", "New lost"}) edit(second, name, "Second");
+    EXPECT(run(second).completed == 6 && noteOf("There") == "Second");
+    sync.change("Here", "note", "Frondly");
+    EXPECT(run(second).completed == 1);
+    edit(first, "Alike", "Second");
+    edit(first, "Desktop", "First");
+
+    // Nothing from the second source is written, however often the choice is left.
+    const auto reached = [&](const QByteArray& text) {
+        int count = 0;
+        for (const auto& card : first.texts) count += card.contains(text);
+        return count;
+    };
+    EXPECT(reached("Second") == 1);
+    for (int i = 0; i < 4; ++i) {
+        const auto shown = look(first);
+        for (const char* name : {"There", "Here", "Lost"}) {
+            const auto item = itemNamed(shown, name);
+            EXPECT(item.action == Item::Action::conflict && item.reason == "Changed while another source was in use." && !item.otherSource);
+            EXPECT((offered(item) == QList{Choice::keepFrondly, Choice::keepDesktop}));
+        }
+        EXPECT(addOtherSource(shown).isEmpty());
+        if (!i) {
+            EXPECT(itemNamed(shown, "Alike").action == Item::Action::link && itemNamed(shown, "Desktop").action == Item::Action::changeLocal);
+            // The writes from before the switch are still finished.
+            EXPECT(itemNamed(shown, "Waiting").action == Item::Action::changeDesktop);
+            EXPECT(itemNamed(shown, "New waiting").action == Item::Action::addDesktop);
+        }
+        EXPECT(run(first).skipped.isEmpty() && (i == 0 || first.attempts.isEmpty()));
+        EXPECT(reached("Second") == 1 && !reached("Frondly") && noteOf("There") == "Second" && noteOf("Lost") == "Second");
+    }
+    EXPECT(noteOf("Desktop") == "First" && first.texts.size() == 10 && reached("Sent") == 5);
+    auto shown = look(first);
+    EXPECT(!shown.hasChanges() && shown.conflicts.size() == 6);
+    for (const char* name : {"Landed", "New landed", "New lost"})
+        EXPECT(itemNamed(shown, name).reason == "Changed while another source was in use.");
+
+    // A chosen write is sent until it is confirmed, and a refused one asks again.
+    first.faults["There"] = {Status::rejected, false};
+    first.faults["Here"] = {Status::unconfirmed, false};
+    EXPECT(run(first, {{itemNamed(shown, "There").key, Choice::keepFrondly}, {itemNamed(shown, "Here").key, Choice::keepFrondly}}).skipped.size() == 2);
+    first.faults.clear();
+    shown = look(first);
+    EXPECT(itemNamed(shown, "There").action == Item::Action::conflict && itemNamed(shown, "Here").action == Item::Action::changeDesktop);
+    Choices choices;
+    for (const char* name : {"There", "Landed", "Lost"}) choices.insert(itemNamed(shown, name).key, Choice::keepFrondly);
+    for (const char* name : {"New landed", "New lost"}) choices.insert(itemNamed(shown, name).key, Choice::keepDesktop);
+    EXPECT(run(first, choices).completed == 6);
+    EXPECT(reached("Second") == 4 && reached("Frondly") == 1 && noteOf("New lost") == "Sent" && noteOf("New landed") == "Sent");
+    EXPECT(!look(first).hasChanges() && look(first).conflicts.isEmpty());
+    // Back in use, an edit goes out by itself.
+    sync.change("There", "note", "Again");
+    EXPECT(look(first).toDesktop == 1 && run(first).completed == 1 && reached("Again") == 1);
+
+    // A read-only source can still replace the edit.
+    run(second);
+    sync.change("Alike", "note", "Frondly");
+    run(second);
+    first.book.writable = false;
+    EXPECT(offered(itemNamed(look(first), "Alike")) == QList{Choice::keepDesktop});
+}
+
+// One choice for every record that only waits because another source has it.
+void testAddOtherSource() {
+    StoreProvider first(PimKind::contacts), second(PimKind::contacts), third(PimKind::contacts);
+    second.account = "second";
+    third.account = "third";
+    StoreSync sync(first);
+    const auto use = [&](StoreProvider& store) {
+        auto source = sync.source;
+        source.account = store.account;
+        check(storeSource(sync.profile, PimKind::contacts, source));
+        return source;
+    };
+    const auto look = [&](StoreProvider& store, bool deletions = false) {
+        Preview shown;
+        check(previewSync(sync.profile, use(store), store, deletions, shown));
+        return shown;
+    };
+    const auto run = [&](StoreProvider& store, const Choices& choices, bool deletions = false) {
+        Outcome outcome;
+        check(applySync(sync.profile, use(store), store, deletions, look(store, deletions).ticket, outcome, choices));
+        return outcome;
+    };
+    for (const char* name : {"One", "Two", "Three", "Similar", "Pending", "Dropped", "Removed"})
+        sync.add({{"firstName", name}, {"note", name}});
+    run(first, {});
+    // Two changes that never get a reply. One of them is discarded.
+    for (const char* name : {"Pending", "Dropped"}) {
+        first.faults[name] = {Status::unconfirmed, false};
+        sync.change(name, "note", "Edited");
+    }
+    run(first, {});
+    run(first, {{itemNamed(look(first), "Dropped").key, Choice::discard}});
+    first.faults.clear();
+    sync.remove("Removed");
+    sync.add({{"firstName", "Fresh"}});
+    second.card("similar", "Similar", "NOTE:Desktop\r\n");
+    second.card("new", "New");
+
+    for (const bool deletions : {false, true}) {
+        const auto shown = look(second, deletions);
+        const auto all = addOtherSource(shown);
+        EXPECT(all.size() == 3);
+        for (const char* name : {"One", "Two", "Three"}) EXPECT(all.value(itemNamed(shown, name).key, Choice::discard) == Choice::keepFrondly);
+        for (const char* name : {"Similar", "Pending", "Dropped", "Fresh", "New"}) EXPECT(!all.contains(itemNamed(shown, name).key));
+        for (const auto& item : shown.conflicts + shown.items)
+            for (const auto& option : item.options) EXPECT(!all.contains(item.key) || !option.deletes);
+        // They can still be added one by one.
+        for (const char* name : {"Pending", "Dropped"}) EXPECT(offered(itemNamed(shown, name)) == QList{Choice::keepFrondly});
+    }
+    EXPECT(second.attempts.isEmpty());
+
+    // One is changed back afterwards.
+    auto choices = addOtherSource(look(second));
+    choices.remove(itemNamed(look(second), "Two").key);
+    run(second, choices);
+    EXPECT((QSet<QString>(second.attempts.begin(), second.attempts.end()) == QSet<QString>{"One", "Three", "Fresh"}));
+    auto shown = look(second);
+    EXPECT(addOtherSource(shown).size() == 1 && addOtherSource(shown).contains(itemNamed(shown, "Two").key));
+
+    // The unconfirmed change is still at the first source when the record moves on to a third one.
+    run(second, {{itemNamed(shown, "Pending").key, Choice::keepFrondly}, {itemNamed(shown, "Dropped").key, Choice::keepFrondly}});
+    shown = look(third);
+    EXPECT(itemNamed(shown, "Pending").reason.contains("unconfirmed") && itemNamed(shown, "Dropped").reason.contains("discarded"));
+    const auto all = addOtherSource(shown);
+    EXPECT(all.contains(itemNamed(shown, "One").key) && !all.contains(itemNamed(shown, "Pending").key) &&
+           !all.contains(itemNamed(shown, "Dropped").key));
+
+    // A read-only source takes none.
+    third.book.writable = false;
+    EXPECT(addOtherSource(look(third)).isEmpty());
+}
+
+// A discarded change stays discarded at its own source and doesn't reach the other one.
+void testOtherSourceDiscard() {
+    StoreProvider first(PimKind::contacts), second(PimKind::contacts);
+    second.account = "second";
+    StoreSync here(first);
+    auto other = here.source;
+    other.account = second.account;
+    here.add({{"firstName", "Ann"}, {"note", "Old"}});
+    here.apply();
+    here.change("Ann", "note", "Edited");
+    first.faults["Ann"] = {Status::unconfirmed, false};
+    here.apply();
+    EXPECT(here.apply({{here.preview().items[0].key, Choice::discard}}).completed == 1);
+    first.faults.clear();
+    second.card("ann", "Ann", "NOTE:Edited\r\n");
+    check(storeSource(here.profile, PimKind::contacts, other));
+    Preview shown;
+    Outcome outcome;
+    check(previewSync(here.profile, other, second, false, shown));
+    EXPECT(shown.links == 1 && shown.relinked == 1 && !shown.toDesktop);
+    check(applySync(here.profile, other, second, false, shown.ticket, outcome));
+    check(storeSource(here.profile, PimKind::contacts, here.source));
+    const auto attempts = first.attempts.size();
+    shown = here.preview();
+    EXPECT(!shown.hasChanges() && shown.items.size() == 1 && shown.items[0].reason.contains("discarded"));
+    here.apply();
+    EXPECT(first.attempts.size() == attempts && second.attempts.isEmpty());
 }
 
 void testPairs() {
@@ -1003,6 +1544,7 @@ void testRecordText() {
 }
 
 int main(int argc, char** argv) {
+    qputenv("TZ", "America/Toronto");
     QCoreApplication app(argc, argv);
     testRecordText();
     testOldLedger();
@@ -1147,6 +1689,14 @@ int main(int argc, char** argv) {
     testLinkedConflicts();
     testDeleteConflicts();
     testPairs();
+    testCompletedSeconds();
+    testUntil();
+    testRepeatEnds();
+    testZonePrefixes();
+    testOtherSource();
+    testOtherSourceEdits();
+    testAddOtherSource();
+    testOtherSourceDiscard();
 #endif
     return 0;
 }

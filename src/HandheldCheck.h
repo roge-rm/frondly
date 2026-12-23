@@ -25,6 +25,8 @@ struct HandheldCheck {
     std::function<bool(const ConnectedHandheld&, const std::function<bool()>& keepAlive)> admit;
     // Called once the handheld is assigned to the profile, with the name and key it has now.
     std::function<void(const ConnectedHandheld&)> assigned;
+    // Called when a part of the sync was left out and the rest went on, with a line for the user.
+    std::function<void(const std::string&)> leftOut;
 };
 
 constexpr int handheldKeepAliveMs = 3000;

@@ -548,7 +548,15 @@
  class Failure {
     public:
      explicit Failure(std::string why) : why(std::move(why)) {}
-@@ -83,15 +89,19 @@
+@@ -62,6 +68,7 @@
+     UserInfo user;
+     HotSyncResult result;
+     std::vector<uint32_t> conduits;
++    std::string conduitProblem;
+ 
+     Session(PacketLink& link, const SyncOptions& options, SyncManager& manager, Transport transport)
+         : link(link),
+@@ -83,15 +90,19 @@
      bool CloseDbEx() const { return (sys.romVersion >> 24) >= 3; }
  
      // Picks the profile and device key, making the user on a new handheld.
@@ -570,7 +578,7 @@
              chosen = library.FindProfile(options.profile);
              if (!chosen) {
                  ProfileInfo made;
-@@ -115,7 +125,28 @@
+@@ -115,7 +126,28 @@
              throw Failure("The sync profile was changed");
          info = *current;
          if (!profile.Open(library.ProfilePath(info), error)) throw Failure(error);
@@ -599,7 +607,7 @@
          if (newUser) {
              // A new or hard-reset handheld: name it and give it an ID, as Palm Desktop does
              // once the user picks a name.
-@@ -135,6 +166,7 @@
+@@ -135,6 +167,7 @@
              assignment.userId = user.userId;
              if (!library.RememberAssignmentUser(assignment, error)) throw Failure(error);
          }
@@ -607,7 +615,23 @@
          result.fast = user.lastSyncPc == profile.PcId() && !assignment.slowNext && !newUser;
          manager.Update([&](SyncStatus& s) { s.profile = info.name, s.user = user.name; });
          Log(std::string(newUser ? "New user " : "HotSync with ") + user.name + " over " + TransportName(transport) +
-@@ -431,6 +463,24 @@
+@@ -304,8 +337,13 @@
+             return SaveRecovery(*existing, original, source, why);
+         };
+         if (!RunPalmConduits(dlp, library.ProfilePath(info), result.deviceKey, user, stop, wasFast, recovery,
+-                            [&](const std::string& line) { Log(line); }, error))
+-            throw Failure(error);
++                            [&](const std::string& line) { Log(line); }, error)) {
++            // Until a conduit starts, nothing has changed and the rest of the sync can go on.
++            if (!conduits.empty() || !link.error.empty()) throw Failure(error);
++            conduitProblem = "Palm conduits didn't run: " + error;
++            Log(conduitProblem);
++            if (const auto check = CurrentHandheldCheck(); check.leftOut) check.leftOut(conduitProblem);
++        }
+     }
+ 
+     void Backup() {
+@@ -431,6 +469,24 @@
  
  }  // namespace
  
@@ -632,7 +656,7 @@
  HotSyncResult RunHotSync(PacketLink& link, const SyncOptions& options, const std::string& root, Transport transport,
                           SyncManager& manager, const std::atomic<bool>* stop) {
      Session s(link, options, manager, transport);
-@@ -438,7 +488,7 @@
+@@ -438,7 +494,7 @@
          s.Stage("user");
          Must(s.dlp.ReadSysInfo(s.sys), s.dlp, "Reading the handheld's system info");
          Must(s.dlp.ReadUserInfo(s.user), s.dlp, "Reading the handheld's user");
@@ -641,3 +665,118 @@
          s.Install();
          s.SyncPersonalData();
          s.SyncVendorConduits(stop);
+@@ -449,7 +505,8 @@
+                            " installed" + (s.result.installFailed ? " (" + std::to_string(s.result.installFailed) + " failed)" : "") +
+                            ", " + std::to_string(s.result.backedUp) + " backed up" +
+                            (s.result.backupFailed ? " (" + std::to_string(s.result.backupFailed) + " failed)" : "") +
+-                           (s.result.fast ? ", fast" : ", slow");
++                           (s.result.fast ? ", fast" : ", slow") +
++                           (s.conduitProblem.empty() ? "" : ". " + s.conduitProblem);
+         s.Log("Done: " + s.result.message);
+     } catch (const Failure& failure) {
+         s.result.ok = false;
+--- a/PalmConduit.cpp
++++ b/PalmConduit.cpp
+@@ -551,7 +551,7 @@
+ #endif
+     const auto host = FindHost();
+     if (host.empty()) {
+-        error = "Couldn't find the Palm conduit host.";
++        error = "The helper PalmConduitHost.exe is missing.";
+         return false;
+     }
+     std::sort(conduits.begin(), conduits.end(), [](const Registration& first, const Registration& second) {
+@@ -590,7 +590,11 @@
+         }
+         ConduitProcess child(stop);
+         if (!child.Start(host, dll, home / "wine")) {
++#ifdef _WIN32
+             error = "Couldn't start the Palm conduit host.";
++#else
++            error = child.StartProblem();
++#endif
+             return false;
+         }
+         Writer context;
+--- a/PalmConduitProcess.h
++++ b/PalmConduitProcess.h
+@@ -6,6 +6,7 @@
+ #include <filesystem>
+ #include <string>
+ #include <string_view>
++#include <system_error>
+ #include <vector>
+ 
+ #ifdef _WIN32
+@@ -164,7 +165,10 @@
+ #else
+     bool Start(const fs::path& host, const std::string& dll, const fs::path& prefix) {
+         int sockets[2];
+-        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets)) return false;
++        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets)) {
++            startError = errno;
++            return false;
++        }
+         for (int& fd : sockets) {
+             if (fd <= STDERR_FILENO) {
+                 const int duplicate = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+@@ -176,12 +180,14 @@
+         const auto closeChild = [&] { if (sockets[1] >= 0) close(sockets[1]); };
+         if (pipe < 0 || sockets[1] < 0 || fcntl(pipe, F_SETFD, FD_CLOEXEC) ||
+             fcntl(sockets[1], F_SETFD, FD_CLOEXEC) || fcntl(pipe, F_SETFL, O_NONBLOCK)) {
++            startError = errno;
+             closeChild();
+             return false;
+         }
+ #ifdef SO_NOSIGPIPE
+         int enabled = 1;
+         if (setsockopt(pipe, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled))) {
++            startError = errno;
+             closeChild();
+             return false;
+         }
+@@ -208,7 +214,7 @@
+         environment.push_back(nullptr);
+ 
+         posix_spawn_file_actions_t actions;
+-        if (posix_spawn_file_actions_init(&actions)) {
++        if ((startError = posix_spawn_file_actions_init(&actions))) {
+             closeChild();
+             return false;
+         }
+@@ -221,8 +227,10 @@
+                 !posix_spawn_file_actions_addclose(&actions, sockets[1]) &&
+                 !posix_spawn_file_actions_addclose(&actions, pipe);
+         pid_t pid;
+-        const bool ready = configured &&
+-            !posix_spawnp(&pid, command[0], &actions, &attributes, command, environment.data());
++        // Setting up the spawn only fails without memory.
++        startError = configured ? posix_spawnp(&pid, command[0], &actions, &attributes, command, environment.data()) : ENOMEM;
++        const bool ready = !startError;
++        wineFailed = configured && (startError == ENOENT || startError == EACCES || startError == ENOEXEC);
+         if (haveAttributes) posix_spawnattr_destroy(&attributes);
+         posix_spawn_file_actions_destroy(&actions);
+         closeChild();
+@@ -230,6 +238,13 @@
+         return ready;
+     }
+ 
++    // Why Start failed.
++    std::string StartProblem() const {
++        if (wineFailed && startError == ENOENT) return "Couldn't start Wine. Check that it's installed.";
++        return std::string(wineFailed ? "Couldn't start Wine: " : "Couldn't start the Palm conduit host: ") +
++               std::generic_category().message(startError) + ".";
++    }
++
+     bool Finished() {
+         int status = 0;
+         while (!Stopping()) {
+@@ -276,6 +291,8 @@
+ 
+     int pipe{-1};
+     pid_t child{-1};
++    int startError{0};
++    bool wineFailed{false};
+ #endif
+ 
+     const std::atomic<bool>* stop;

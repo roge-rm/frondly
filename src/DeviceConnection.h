@@ -49,6 +49,8 @@ class DeviceConnection : public QObject {
     void answerHandheld(bool use);
     // The last handheld assigned to the profile since start.
     Handheld handheld() const;
+    // What the last sync left out while the rest of it went on.
+    QString leftOut() const;
 
  signals:
     void statusChanged(const QString& status);
@@ -90,6 +92,7 @@ class DeviceConnection : public QObject {
     mutable std::mutex handheldMutex;
     std::condition_variable handheldAnswered;
     Handheld expected, connected, current;
+    QString problem;
     std::optional<bool> answer;
     quint64 question{0};  // counts questions, so an answer can't reach a later one
     bool questionOpen{false}, stopping{false}, accepted{false}, replaced{false};

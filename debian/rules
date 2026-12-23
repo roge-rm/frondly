@@ -19,5 +19,7 @@ execute_after_dh_auto_install:
 	test -f debian/frondly/usr/share/icons/hicolor/256x256/apps/com.rm.frondly.png
 	test -f debian/frondly/usr/libexec/frondly/installer-shims/RunInstaller.exe
 	test -f debian/frondly/usr/libexec/frondly/installer-shims/x86/PalmConduitHost.exe
+	test -f debian/frondly/usr/libexec/frondly/installer-shims/x86/Sync20.dll
+	test -f debian/frondly/usr/libexec/frondly/installer-shims/x86/HsLog20.dll
 	test -f debian/frondly/usr/libexec/frondly/onenote-helpers/desktop.exe
 	test -f debian/frondly/usr/libexec/frondly/onenote-helpers/mobile.exe

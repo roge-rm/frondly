@@ -51,6 +51,7 @@ struct Item {
     QString external;
     QString reason;
     QList<Option> options;
+    bool otherSource{};  // Only waits because another source has it. addOtherSource() can choose for it.
 };
 
 struct Preview {
@@ -61,6 +62,8 @@ struct Preview {
     int deletions{};
     int skipped{};
     int palmSkipped{};
+    int otherSource{};  // Records last linked to another source.
+    int relinked{};     // How many of those match a record here and will be linked.
     QList<Item> conflicts;
     QList<Item> items;  // Every other record that changes, is skipped or has a choice.
 
@@ -68,6 +71,9 @@ struct Preview {
 };
 
 using Choices = QHash<QString, Choice>;
+
+// Adds every record that only waits because another source has it to this one.
+Choices addOtherSource(const Preview& preview);
 
 struct Outcome {
     int completed{};

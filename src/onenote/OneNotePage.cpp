@@ -60,10 +60,14 @@ OneNotePage::OneNotePage(QWidget* parent) : QWidget(parent) {
     conflicts = new QPushButton(tr("View conflicts…"));
     conflicts->hide();
     buttons->addWidget(conflicts);
+    interrupted = new QPushButton(tr("Interrupted notes…"));
+    interrupted->setObjectName("oneNoteInterrupted");
+    interrupted->hide();
+    buttons->addWidget(interrupted);
     auto* editWarning = new QLabel(tr("Finish editing on both sides before syncing."));
     editWarning->setObjectName("muted");
-    buttons->addWidget(editWarning);
-    buttons->addStretch();
+    editWarning->setWordWrap(true);
+    buttons->addWidget(editWarning, 1);
     content->addLayout(buttons);
     status = new QLabel;
     status->setObjectName("oneNoteStatus");
@@ -87,16 +91,21 @@ OneNotePage::OneNotePage(QWidget* parent) : QWidget(parent) {
         if (!selected.isEmpty()) socket->setText(selected);
     });
     connect(refresh, &QPushButton::clicked, this, &OneNotePage::refreshSections);
-    connect(sync, &QPushButton::clicked, this, &OneNotePage::syncNotes);
+    connect(sync, &QPushButton::clicked, this, [this] { syncNotes(); });
     connect(conflicts, &QPushButton::clicked, this, &OneNotePage::showConflicts);
+    connect(interrupted, &QPushButton::clicked, this, &OneNotePage::showInterrupted);
     connect(prefix, &QLineEdit::textChanged, this, [this] {
         choices.clear();
         section->clear();
         conflicts->hide();
+        interrupted->hide();
         updateSection();
     });
     connect(socket, &QLineEdit::textChanged, this, &OneNotePage::updateSection);
-    connect(section, &QComboBox::currentIndexChanged, this, &OneNotePage::updateSection);
+    connect(section, &QComboBox::currentIndexChanged, this, [this] {
+        interrupted->hide();
+        updateSection();
+    });
     if (!oneNote::available()) status->setText(tr("This build has no Linux OneNote helpers."));
     setBusy(false);
 }
@@ -160,13 +169,13 @@ void OneNotePage::refreshSections() {
     worker->start();
 }
 
-void OneNotePage::syncNotes() {
+void OneNotePage::syncNotes(const oneNote::Choices& picked) {
     const auto index = section->currentIndex();
     if (worker || index < 0 || index >= choices.size()) return;
     saveSettings();
     const oneNote::Target target{prefix->text(), socket->text(), choices[index]};
     const auto result = std::make_shared<oneNote::Result>();
-    worker = QThread::create([target, result] { *result = oneNote::sync(target); });
+    worker = QThread::create([target, picked, result] { *result = oneNote::sync(target, picked); });
     connect(worker, &QThread::finished, this, [this, result] {
         worker->deleteLater();
         worker = nullptr;
@@ -181,10 +190,13 @@ void OneNotePage::syncNotes() {
         theme::reveal(status);
         versions = result->versions;
         conflicts->setVisible(!versions.isEmpty());
+        undecided = result->interrupted;
+        interrupted->setVisible(!undecided.isEmpty());
         setBusy(false);
     });
     status->setText(tr("Syncing OneNote notes…"));
     conflicts->hide();
+    interrupted->hide();
     setBusy(true);
     worker->start();
 }
@@ -222,4 +234,42 @@ void OneNotePage::showConflicts() {
     connect(notes, &QComboBox::currentIndexChanged, &dialog, show);
     if (!versions.isEmpty()) show(0);
     dialog.exec();
+}
+
+void OneNotePage::showInterrupted() {
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Interrupted OneNote notes"));
+    dialog.resize(560, 360);
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* notes = new QComboBox;
+    for (const auto& note : undecided)
+        notes->addItem(note.leftOut ? tr("%1 (left out)").arg(note.text.title) : note.text.title);
+    layout->addWidget(notes);
+    auto* text = new QPlainTextEdit;
+    text->setReadOnly(true);
+    text->setAccessibleName(tr("OneNote Mobile"));
+    layout->addWidget(text, 1);
+    auto* warning = new QLabel(tr("OneNote may already have an empty page for this note."));
+    warning->setWordWrap(true);
+    layout->addWidget(warning);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+    auto* again = buttons->addButton(tr("Try again"), QDialogButtonBox::AcceptRole);
+    auto* leave = buttons->addButton(tr("Leave out"), QDialogButtonBox::ActionRole);
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    oneNote::Choices picked;
+    const auto pick = [this, notes, &dialog, &picked](oneNote::Choice choice) {
+        picked.insert(undecided[notes->currentIndex()].oid, choice);
+        dialog.accept();
+    };
+    connect(again, &QPushButton::clicked, &dialog, [pick] { pick(oneNote::Choice::tryAgain); });
+    connect(leave, &QPushButton::clicked, &dialog, [pick] { pick(oneNote::Choice::leaveOut); });
+    const auto show = [this, text, leave](int index) {
+        const auto& note = undecided[index];
+        text->setPlainText(note.text.title + "\n\n" + note.text.body);
+        leave->setEnabled(!note.leftOut);
+    };
+    connect(notes, &QComboBox::currentIndexChanged, &dialog, show);
+    show(0);
+    if (dialog.exec() == QDialog::Accepted) syncNotes(picked);
 }

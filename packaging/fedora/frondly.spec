@@ -23,10 +23,10 @@ BuildRequires:  mingw64-binutils
 BuildRequires:  mingw64-gcc-c++
 BuildRequires:  ninja-build
 BuildRequires:  python3
-BuildRequires:  pkgconfig(Qt6Network) >= 6.4
-BuildRequires:  pkgconfig(Qt6SerialPort) >= 6.4
-BuildRequires:  pkgconfig(Qt6Widgets) >= 6.4
-BuildRequires:  pkgconfig(Qt6Xml) >= 6.4
+BuildRequires:  pkgconfig(Qt6Network) >= 6.5
+BuildRequires:  pkgconfig(Qt6SerialPort) >= 6.5
+BuildRequires:  pkgconfig(Qt6Widgets) >= 6.5
+BuildRequires:  pkgconfig(Qt6Xml) >= 6.5
 BuildRequires:  pkgconfig(libebook-1.2)
 BuildRequires:  pkgconfig(libecal-2.0)
 BuildRequires:  pkgconfig(libedataserver-1.2)

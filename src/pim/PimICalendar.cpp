@@ -5,10 +5,12 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QMap>
+#include <QRegularExpression>
 #include <QSet>
 #include <QStringList>
 #include <QTimeZone>
 
+#include <functional>
 #include <memory>
 
 namespace frondly::pim {
@@ -17,6 +19,9 @@ namespace {
 using frondSync::PimKind;
 using frondSync::PimRecord;
 using Component = std::unique_ptr<icalcomponent, decltype(&icalcomponent_free)>;
+using Property = std::unique_ptr<icalproperty, decltype(&icalproperty_free)>;
+
+constexpr int lastYear = 2031;
 
 const QStringList weekdays{"SU", "MO", "TU", "WE", "TH", "FR", "SA"};
 
@@ -76,9 +81,19 @@ struct DateTime {
     QDate date;
     QTime time;
     QString zone;
+    QString tzid;  // The zone as the item names it.
     QDateTime local;
     bool allDay{};
 };
+
+// Evolution puts the source of its zone definitions in front of the name.
+QString zoneName(const QString& tzid) {
+    static const QRegularExpression known(QStringLiteral(
+        "^/(?:freeassociation\\.sourceforge\\.net/(?:Tzfile/)?|softwarestudio\\.org/(?:Olson_[0-9]+_[0-9]+|Tzfile)/"
+        "|citadel\\.org/[0-9]+_[0-9]+/)([A-Za-z].*)$"));
+    const auto match = known.match(tzid);
+    return match.hasMatch() ? match.captured(1) : tzid;
+}
 
 DateTime parseDateTime(QString text, const QString& tzid = {}) {
     DateTime result;
@@ -87,14 +102,15 @@ DateTime parseDateTime(QString text, const QString& tzid = {}) {
     if (!result.date.isValid() || result.allDay) return result;
     if (text.endsWith('Z')) {
         if (!tzid.isEmpty()) return {};
-        result.zone = QStringLiteral("UTC");
+        result.zone = result.tzid = QStringLiteral("UTC");
         text.chop(1);
     } else {
-        result.zone = tzid;
+        result.zone = zoneName(tzid);
+        result.tzid = tzid;
     }
     if (text.size() != 15 || text[8] != 'T') return {};
     result.time = QTime::fromString(text.sliced(9), "HHmmss");
-    if (!result.time.isValid() || result.time.second() != 0) return {};
+    if (!result.time.isValid()) return {};
     if (result.zone.isEmpty()) {
         // A floating calendar time has no UTC offset.
         result.local = QDateTime(result.date, result.time, QTimeZone::utc());
@@ -109,11 +125,60 @@ DateTime parseDateTime(QString text, const QString& tzid = {}) {
     return result;
 }
 
-DateTime dateTime(icalproperty* prop) {
+// A time with seconds can't be stored unless only its date is used.
+DateTime dateTime(icalproperty* prop, bool allowSeconds = false) {
     if (!prop) return {};
     const auto* param = icalproperty_get_first_parameter(prop, ICAL_TZID_PARAMETER);
-    return parseDateTime(QString::fromUtf8(icalproperty_get_value_as_string(prop)),
-                         param ? QString::fromUtf8(icalparameter_get_tzid(param)) : QString{});
+    const auto result = parseDateTime(QString::fromUtf8(icalproperty_get_value_as_string(prop)),
+                                      param ? QString::fromUtf8(icalparameter_get_tzid(param)) : QString{});
+    return !allowSeconds && result.time.isValid() && result.time.second() ? DateTime{} : result;
+}
+
+bool isRuleEnd(const QString& part) {
+    return part.startsWith("COUNT=") || part.startsWith("UNTIL=");
+}
+
+// The last date of a rule for which fits() is true, or the first one after the handheld's last year.
+// The end in the rule itself isn't used.
+QDate lastOccurrence(const QString& rule, const QDate& first, const std::function<bool(const QDate&, int)>& fits) {
+    auto parts = rule.split(';');
+    parts.removeIf(isRuleEnd);
+    const Property endless(icalproperty_new_from_string("RRULE:" + parts.join(';').toUtf8()), icalproperty_free);
+    if (!endless || icalproperty_isa(endless.get()) != ICAL_RRULE_PROPERTY) return {};
+    icaltimetype start{};
+    start.is_date = 1;
+    start.year = first.year();
+    start.month = first.month();
+    start.day = first.day();
+    std::unique_ptr<icalrecur_iterator, decltype(&icalrecur_iterator_free)> iterator(
+        icalrecur_iterator_new(icalproperty_get_rrule(endless.get()), start), icalrecur_iterator_free);
+    if (!iterator) return {};
+    QDate last;
+    for (int number = 1;; ++number) {
+        const auto next = icalrecur_iterator_next(iterator.get());
+        const QDate date(next.year, next.month, next.day);
+        if (icaltime_is_null_time(next) || !date.isValid()) return {};
+        if (!fits(date, number)) return last;
+        if (date.year() > lastYear) return date;
+        last = date;
+    }
+}
+
+// The last occurrence of a rule with this end, like COUNT=5 or UNTIL=20260331T035959Z. Empty if it can't be told.
+// The start has to be floating or in the system's zone.
+QDate lastOccurrence(const QString& rule, const DateTime& start, const QString& end) {
+    const auto text = end.section('=', 1);
+    if (end.startsWith("COUNT=")) {
+        const int total = text.toInt();
+        return lastOccurrence(rule, start.date, [total](const QDate&, int number) { return number <= total; });
+    }
+    const auto until = parseDateTime(text);
+    if (!until.date.isValid() || (start.allDay && !until.allDay)) return {};
+    return lastOccurrence(rule, start.date, [&](const QDate& date, int) {
+        if (until.allDay) return date <= until.date;
+        if (until.zone.isEmpty()) return date < until.date || (date == until.date && start.time <= until.time);
+        return QDateTime(date, start.time, QTimeZone::systemTimeZone()) <= until.local;
+    });
 }
 
 bool readEventTimes(icalcomponent* item, PimRecord& record, DateTime& start, QString& error) {
@@ -227,31 +292,18 @@ bool readRepeat(icalcomponent* item, const DateTime& start, PimRecord& record, Q
 
     QDate last;
     if (!until.isEmpty()) {
-        const auto end = parseDateTime(until);
-        last = end.date;
-        if (!last.isValid() || (!end.allDay && end.time != start.time))
-            return fail(error, "The recurrence end cannot be represented on the handheld.");
+        last = lastOccurrence(raw, start, "UNTIL=" + until);
+        if (!last.isValid()) return fail(error, "The recurrence end cannot be represented on the handheld.");
     } else if (!count.isEmpty()) {
         bool validCount = false;
         const int total = count.toInt(&validCount);
         if (!validCount || total < 1 || total > 999)
             return fail(error, "The recurrence has too many occurrences for the handheld.");
-        const auto recurrence = icalproperty_get_rrule(rule);
-        const auto first = icalcomponent_get_dtstart(item);
-        std::unique_ptr<icalrecur_iterator, decltype(&icalrecur_iterator_free)> iterator(
-            icalrecur_iterator_new(recurrence, first), icalrecur_iterator_free);
-        if (!iterator) return fail(error, "The recurrence could not be expanded.");
-        icaltimetype occurrence{};
-        for (int i = 0; i < total; ++i) {
-            occurrence = icalrecur_iterator_next(iterator.get());
-            if (icaltime_is_null_time(occurrence))
-                return fail(error, "The recurrence could not be expanded.");
-        }
-        last = QDate(occurrence.year, occurrence.month, occurrence.day);
+        last = lastOccurrence(raw, start, "COUNT=" + count);
         if (!last.isValid()) return fail(error, "The recurrence could not be expanded.");
         set(record, "repeatOccurrences", total);
     }
-    if (last.isValid() && (last < start.date || last.year() > 2031))
+    if (last.isValid() && (last < start.date || last.year() > lastYear))
         return fail(error, "The recurrence ends outside the handheld date range.");
 
     QStringList dates;
@@ -332,7 +384,7 @@ bool decodeItem(icalcomponent* item, PimKind kind, PimRecord& record, QString& e
             set(record, "priority", icalproperty_get_priority(priority));
         set(record, "complete", value(item, ICAL_STATUS_PROPERTY) == "COMPLETED" ? 1 : 0);
         if (auto* completed = property(item, ICAL_COMPLETED_PROPERTY)) {
-            const auto done = dateTime(completed);
+            const auto done = dateTime(completed, true);
             if (!done.date.isValid()) return fail(error, "The task has an unsupported completion date.");
             set(record, "completionDate", done.date.toString(Qt::ISODate));
         }
@@ -385,19 +437,19 @@ QByteArray dateValue(const QDate& date) {
     return date.toString("yyyyMMdd").toLatin1();
 }
 
-QByteArray timeLine(const QByteArray& name, const QDate& date, const QTime& time, const QString& tz) {
+QByteArray timeLine(const QByteArray& name, const QDate& date, const QTime& time, const QString& tzid) {
     if (!date.isValid()) return {};
     if (!time.isValid()) return name + ";VALUE=DATE:" + dateValue(date);
     const QByteArray local = dateValue(date) + 'T' + time.toString("HHmmss").toLatin1();
-    if (tz.isEmpty()) return name + ':' + local;
+    if (tzid.isEmpty()) return name + ':' + local;
     QDateTime original(date, time, QTimeZone::systemTimeZone());
-    const QTimeZone zone(tz.toUtf8());
+    const QTimeZone zone(zoneName(tzid).toUtf8());
     if (!zone.isValid() || !original.isValid() || original.time() != time) return {};
     original = original.toTimeZone(zone);
     const auto formatted = original.toString("yyyyMMdd'T'HHmmss").toLatin1();
-    if (tz == "UTC") return name + ':' + formatted + 'Z';
-    // TZIDs are chosen from Qt and never interpolated from an unvalidated property.
-    return name + ";TZID=" + tz.toUtf8() + ':' + formatted;
+    if (tzid == "UTC") return name + ':' + formatted + 'Z';
+    // The name was found by Qt, with or without one of the known prefixes.
+    return name + ";TZID=" + tzid.toUtf8() + ':' + formatted;
 }
 
 bool different(const PimRecord& before, const PimRecord& after, std::initializer_list<const char*> fields) {
@@ -415,9 +467,9 @@ bool writeEventTimes(icalcomponent* item, const PimRecord& desired, QString& err
     if (!date.isValid() || (!rawStart.isEmpty() && !start.isValid())
         || (!rawEnd.isEmpty() && !end.isValid()) || (start.isValid() && end < start))
         return fail(error, "Enter a valid calendar date and time.");
-    const QString startZone = dateTime(property(item, ICAL_DTSTART_PROPERTY)).zone;
+    const QString startZone = dateTime(property(item, ICAL_DTSTART_PROPERTY)).tzid;
     auto* previousEnd = property(item, ICAL_DTEND_PROPERTY);
-    const QString endZone = previousEnd ? dateTime(previousEnd).zone : startZone;
+    const QString endZone = previousEnd ? dateTime(previousEnd).tzid : startZone;
     const QByteArray startLine = timeLine("DTSTART", date, start, startZone);
     const QByteArray endLine = timeLine("DTEND", start.isValid() ? date : date.addDays(1), end, endZone);
     if (startLine.isEmpty() || endLine.isEmpty() || !replaceProperty(item, startLine, ICAL_DTSTART_PROPERTY)
@@ -427,14 +479,55 @@ bool writeEventTimes(icalcomponent* item, const PimRecord& desired, QString& err
     return true;
 }
 
-bool writeRepeat(icalcomponent* item, const PimRecord& desired, QString& error) {
-    removeProperty(item, ICAL_RRULE_PROPERTY);
+bool writeExceptions(icalcomponent* item, const PimRecord& desired, QString& error) {
     removeProperty(item, ICAL_EXDATE_PROPERTY);
+    const QString exclusions = field(desired, "exceptions");
+    if (exclusions.isEmpty()) return true;
+    if (!property(item, ICAL_RRULE_PROPERTY)) return fail(error, "A recurrence is needed before adding exclusions.");
+    const DateTime start = dateTime(property(item, ICAL_DTSTART_PROPERTY));
+    QSet<QDate> seen;
+    for (const auto& value : exclusions.split(',')) {
+        const QDate date = QDate::fromString(value, Qt::ISODate);
+        const QByteArray line = timeLine("EXDATE", date, start.time, start.tzid);
+        if (line.isEmpty()) return fail(error, "A recurrence exclusion date is invalid.");
+        if (seen.contains(date)) continue;
+        auto* exclusion = icalproperty_new_from_string(line.constData());
+        if (!exclusion || icalproperty_isa(exclusion) != ICAL_EXDATE_PROPERTY) {
+            if (exclusion) icalproperty_free(exclusion);
+            return fail(error, "A recurrence exclusion could not be written.");
+        }
+        icalcomponent_add_property(item, exclusion);
+        seen.insert(date);
+    }
+    return true;
+}
+
+// True if the item's rule already gives the occurrences that the handheld shows. The handheld's end date
+// doesn't have to be an occurrence, and Palm leaves an old count beside a new end date.
+bool sameRepeat(icalcomponent* item, const PimRecord& before, const PimRecord& desired) {
+    if (different(before, desired, {"repeatType", "repeatInterval", "repeatOn"})) return false;
+    // The first weekday only matters when a weekly event skips weeks.
+    if (field(before, "repeatType") == "2" && field(before, "repeatInterval") != "1" &&
+        different(before, desired, {"repeatWeekStart"})) return false;
+    if (!different(before, desired, {"repeatUntil"})) return true;
+    const QDate until = QDate::fromString(field(desired, "repeatUntil"), Qt::ISODate);
+    if (!until.isValid() || field(before, "repeatUntil").isEmpty()) return false;
+    const auto last = lastOccurrence(value(item, ICAL_RRULE_PROPERTY), dateTime(property(item, ICAL_DTSTART_PROPERTY)).date,
+                                     [&](const QDate& date, int) { return date <= until; });
+    return last.isValid() && last.toString(Qt::ISODate) == field(before, "repeatUntil");
+}
+
+bool writeRepeat(icalcomponent* item, const PimRecord& before, const PimRecord& desired, QString& error) {
+    QString oldEnd;
+    for (const auto& part : value(item, ICAL_RRULE_PROPERTY).split(';'))
+        if (isRuleEnd(part)) oldEnd = part;
+    // An end date can't stay beside a start with a time.
+    if (oldEnd.startsWith("UNTIL=") && field(before, "startTime").isEmpty() != field(desired, "startTime").isEmpty()) oldEnd.clear();
+    removeProperty(item, ICAL_RRULE_PROPERTY);
     const int type = field(desired, "repeatType").toInt();
     const int on = field(desired, "repeatOn").toInt();
     const int interval = field(desired, "repeatInterval").isEmpty() ? 1 : field(desired, "repeatInterval").toInt();
-    const QString exclusions = field(desired, "exceptions");
-    if (!type) return exclusions.isEmpty() || fail(error, "A recurrence is needed before adding exclusions.");
+    if (!type) return writeExceptions(item, desired, error);
     if (type < 1 || type > 5 || interval < 1 || interval > 255)
         return fail(error, "The recurrence settings are outside the supported range.");
 
@@ -467,39 +560,28 @@ bool writeRepeat(icalcomponent* item, const PimRecord& desired, QString& error) 
     const int count = field(desired, "repeatOccurrences").toInt();
     if ((!rawLast.isEmpty() && !last.isValid()) || count < 0 || count > 999)
         return fail(error, "The recurrence has an invalid end.");
-    if (count) {
-        rule += ";COUNT=" + QByteArray::number(count);
-    } else if (last.isValid()) {
-        // The RFC requires a UTC UNTIL for zoned date-times.
-        const QString zone = start.zone.isEmpty() ? QString{} : QStringLiteral("UTC");
-        const QByteArray end = timeLine("UNTIL", last, start.time, zone);
-        if (end.isEmpty()) return fail(error, "The recurrence end cannot be written in its desktop time zone.");
-        rule += ";UNTIL=" + end.mid(end.indexOf(':') + 1);
+    if (last.isValid()) {
+        // The end date counts. The old end stays when it still gives the same last occurrence.
+        const auto text = QString::fromLatin1(rule).section(':', 1);
+        const auto wanted = lastOccurrence(text, start.date, [&](const QDate& date, int) { return date <= last; });
+        QByteArray end;
+        for (const auto& candidate : {oldEnd, count ? "COUNT=" + QString::number(count) : QString{}})
+            if (end.isEmpty() && !candidate.isEmpty() && wanted.isValid() && lastOccurrence(text, start, candidate) == wanted)
+                end = candidate.toLatin1();
+        if (end.isEmpty()) {
+            // The RFC requires a UTC UNTIL for zoned date-times.
+            const auto line = timeLine("UNTIL", last, start.time, start.zone.isEmpty() ? QString{} : QStringLiteral("UTC"));
+            if (line.isEmpty()) return fail(error, "The recurrence end cannot be written in its desktop time zone.");
+            end = "UNTIL=" + line.mid(line.indexOf(':') + 1);
+        }
+        rule += ';' + end;
     }
     if (!replaceProperty(item, rule, ICAL_RRULE_PROPERTY))
         return fail(error, "The recurrence could not be written.");
-    if (!exclusions.isEmpty()) {
-        QSet<QDate> seen;
-        for (const auto& value : exclusions.split(',')) {
-            const QDate date = QDate::fromString(value, Qt::ISODate);
-            const QByteArray line = timeLine("EXDATE", date, start.time, start.zone);
-            if (line.isEmpty()) return fail(error, "A recurrence exclusion date is invalid.");
-            if (seen.contains(date)) continue;
-            auto* exclusion = icalproperty_new_from_string(line.constData());
-            if (!exclusion || icalproperty_isa(exclusion) != ICAL_EXDATE_PROPERTY) {
-                if (exclusion) icalproperty_free(exclusion);
-                return fail(error, "A recurrence exclusion could not be written.");
-            }
-            icalcomponent_add_property(item, exclusion);
-            seen.insert(date);
-        }
-    }
+    if (!writeExceptions(item, desired, error)) return false;
     PimRecord check{};
     check.kind = PimKind::calendar;
-    if (!readRepeat(item, start, check, error)) return false;
-    if (count && last.isValid() && field(check, "repeatUntil") != rawLast)
-        return fail(error, "The recurrence count and end date disagree.");
-    return true;
+    return readRepeat(item, start, check, error);
 }
 
 bool writeAlarm(icalcomponent* item, const PimRecord& desired, QString& error) {
@@ -639,9 +721,11 @@ QByteArray encodeICalendar(const PimRecord& record, const QString& stableUid,
             setText(item, ICAL_LOCATION_PROPERTY, field(record, "location"));
         const bool temporalChange = creating || different(before, record, {"date", "startTime", "endTime"});
         if (temporalChange && !writeEventTimes(item, record, error)) return {};
-        if ((temporalChange || different(before, record, {"repeatType", "repeatInterval", "repeatOn",
-                                                         "repeatWeekStart", "repeatUntil", "repeatOccurrences", "exceptions"}))
-            && !writeRepeat(item, record, error)) return {};
+        if (temporalChange || !sameRepeat(item, before, record)) {
+            if (!writeRepeat(item, before, record, error)) return {};
+        } else if (different(before, record, {"exceptions"}) && !writeExceptions(item, record, error)) {
+            return {};
+        }
         if (different(before, record, {"alarmAdvance", "alarmUnit"}) && !writeAlarm(item, record, error)) return {};
     }
     PimRecord confirmed;

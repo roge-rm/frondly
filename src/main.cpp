@@ -6,6 +6,9 @@
 #include <QStandardPaths>
 
 #include "AppWindow.h"
+#ifdef FRONDLY_HELPER_DIR
+#include "HelperPaths.h"
+#endif
 #include "Theme.h"
 #include "sync/SyncManager.h"
 
@@ -35,6 +38,9 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+#ifdef FRONDLY_HELPER_DIR
+    findPalmConduitHost();
+#endif
     frondSync::SyncOptions options;
     options.root = QDir(parser.value(syncRoot)).absolutePath().toStdString();
     frondSync::SyncManager::Get().Configure(options);

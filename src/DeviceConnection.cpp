@@ -59,11 +59,16 @@ QString DeviceConnection::start(Mode next, const SyncTarget& target, const QStri
         std::lock_guard lock(handheldMutex);
         expected = target.expected;
         current = {};
+        problem.clear();
         questionOpen = stopping = accepted = replaced = false;
     }
     SetHandheldCheck({target.profileId, target.profilePcId,
         [this](const ConnectedHandheld& handheld, const std::function<bool()>& keepAlive) { return admit(handheld, keepAlive); },
-        [this](const ConnectedHandheld& handheld) { assigned(handheld); }});
+        [this](const ConnectedHandheld& handheld) { assigned(handheld); },
+        [this](const std::string& text) {
+            std::lock_guard lock(handheldMutex);
+            problem = QString::fromStdString(text);
+        }});
 
     if (mode == Mode::palmSerial) {
 #ifdef FRONDLY_SERIAL
@@ -169,6 +174,7 @@ void DeviceConnection::assigned(const ConnectedHandheld& found) {
     std::lock_guard lock(handheldMutex);
     // One serial session can take several HotSyncs, so the next one is checked against this handheld.
     expected = current = toHandheld(found);
+    problem.clear();
     replaced |= accepted;
 }
 
@@ -184,6 +190,11 @@ void DeviceConnection::answerHandheld(bool use) {
 Handheld DeviceConnection::handheld() const {
     std::lock_guard lock(handheldMutex);
     return current;
+}
+
+QString DeviceConnection::leftOut() const {
+    std::lock_guard lock(handheldMutex);
+    return problem;
 }
 
 // Passes the engine thread's question and result on to the UI.
@@ -279,6 +290,8 @@ void DeviceConnection::poll() {
     auto* manager = &SyncManager::Get();
     const auto status = manager->Status();
     if (lost) {
+        // A sync can have finished since the last look. Stopping a serial port clears its state.
+        if (active || palm.Running()) emit statusChanged(QString::fromStdString(status.Describe()));
         stop();
         emit statusChanged(tr("The handheld disconnected."));
         return;

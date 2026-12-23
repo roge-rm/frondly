@@ -23,6 +23,7 @@
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 
@@ -90,6 +91,9 @@ QString summary(const Preview& changes) {
     QString text = tr("To Frondly %1  ·  To desktop %2  ·  Link %3  ·  Delete %4  ·  Conflicts %5  ·  Skipped %6")
         .arg(changes.toFrondly).arg(changes.toDesktop).arg(changes.links).arg(changes.deletions)
         .arg(changes.conflicts.size()).arg(changes.skipped);
+    if (changes.otherSource)
+        text += '\n' + tr("Records linked to another source %1  ·  Matching ones to link again %2")
+            .arg(changes.otherSource).arg(changes.relinked);
     if (changes.palmSkipped)
         text += '\n' + tr("Skipped %1 that exceed Palm limits.").arg(changes.palmSkipped);
     return text;
@@ -513,13 +517,27 @@ void SourcesPage::showPreview(const Preview& changes, const Source& source, cons
     records->setMinimumWidth(755);
     layout->addWidget(records, 3);
 
+    const auto fromOther = addOtherSource(changes);
+    auto* addAll = new QPushButton(&dialog);
+    addAll->setObjectName("pimAddAll");
+    addAll->setAutoDefault(false);
+    addAll->setVisible(fromOther.size() > 1);
+    layout->addWidget(addAll, 0, Qt::AlignLeft);
+
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     auto* sync = buttons->addButton(tr("Sync desktop changes"), QDialogButtonBox::AcceptRole);
     connect(sync, &QPushButton::clicked, &dialog, &QDialog::accept);
 
     Choices choices;
+    QHash<QString, QComboBox*> otherBoxes;
+    bool settingAll = false;
+    const auto allAdded = [&] {
+        return std::all_of(fromOther.keyBegin(), fromOther.keyEnd(), [&](const QString& key) { return choices.contains(key); });
+    };
     const auto update = [&] {
+        if (settingAll) return;
+        addAll->setText((allAdded() ? tr("Leave all %1 for now") : tr("Add all %1 to this source")).arg(fromOther.size()));
         bool deletes = changes.deletions > 0;
         for (const auto& item : items) {
             const auto chosen = choices.constFind(item.key);
@@ -554,8 +572,17 @@ void SourcesPage::showPreview(const Preview& changes, const Source& source, cons
         });
         row->setSizeHint(2, box->sizeHint());
         records->setItemWidget(row, 2, box);
+        if (fromOther.contains(item.key)) otherBoxes.insert(item.key, box);
     }
     update();
+    connect(addAll, &QPushButton::clicked, &dialog, [&] {
+        const bool add = !allAdded();
+        settingAll = true;
+        for (const auto& [key, box] : otherBoxes.asKeyValueRange())
+            box->setCurrentIndex(add ? box->findData(static_cast<int>(fromOther.value(key))) : 0);
+        settingAll = false;
+        update();
+    });
 
     auto* columns = new QHBoxLayout;
     auto* local = new QPlainTextEdit(&dialog);
