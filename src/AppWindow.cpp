@@ -2,6 +2,7 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QCloseEvent>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDialogButtonBox>
@@ -36,6 +37,14 @@ namespace {
 using Mode = DeviceConnection::Mode;
 
 constexpr QMargins cardMargins(20, 20, 20, 20);
+constexpr int slowConnectionMs = 10000;
+
+// A sync that left something out still counts as done in the engine.
+QString syncResult(const frondSync::SyncStatus& status, const QString& leftOut) {
+    const auto message = QString::fromStdString(status.message);
+    return leftOut.isEmpty() || status.state != frondSync::SyncStatus::State::done ? message
+        : QObject::tr("Partly synced. %1").arg(leftOut);
+}
 
 class ProfileWindow : public SyncWindow {
  public:
@@ -260,6 +269,8 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     std::string error;
     if (!library.Open(root.toStdString(), error))
         QMessageBox::warning(this, tr("Profiles"), QString::fromStdString(error));
+    if (const auto problem = setAsideDamagedDevices(root); !problem.isEmpty())
+        QMessageBox::warning(this, tr("Devices"), problem);
 
     auto* sourceCard = card();
     auto* sourceLayout = new QVBoxLayout(sourceCard);
@@ -280,7 +291,10 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
         sourceTabs->addTab(name);
     };
     addSource(sources, tr("Desktop PIM"));
-    if (oneNote::available()) addSource(new OneNotePage, tr("OneNote"));
+    if (oneNote::available()) {
+        oneNotePage = new OneNotePage;
+        addSource(oneNotePage, tr("OneNote"));
+    }
     connect(sourceTabs, &QTabBar::currentChanged, sourcePages, &QStackedWidget::setCurrentIndex);
     pages->addWidget(sourceCard);
 
@@ -290,7 +304,10 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     connect(partnership, &QMessageBox::finished, this, [](int result) {
         frondSync::SyncManager::Get().AnswerPartnership(result == QMessageBox::Yes);
     });
-    connect(&connection, &DeviceConnection::partnershipRequested, partnership, [this] { partnership->open(); });
+    connect(&connection, &DeviceConnection::partnershipRequested, partnership, [this] {
+        closeQuestion->hide();
+        partnership->open();
+    });
 
     // Not modal, so Disconnect and closing the window still work.
     handheldQuestion = new QMessageBox(QMessageBox::Warning, tr("Different handheld"), {}, QMessageBox::Cancel, this);
@@ -306,6 +323,19 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     connect(&connection, &DeviceConnection::handheldQuestion, this, &AppWindow::askHandheld);
     connect(&connection, &DeviceConnection::handheldQuestionClosed, handheldQuestion, &QWidget::hide);
     connect(&connection, &DeviceConnection::handheldReplaced, this, &AppWindow::rememberHandheld);
+
+    closeQuestion = new QMessageBox(QMessageBox::Question, tr("Close Frondly"),
+        tr("A sync is still running. Stop it and close Frondly?"), QMessageBox::NoButton, this);
+    closeQuestion->setObjectName("closeQuestion");
+    auto* stay = closeQuestion->addButton(tr("Keep open"), QMessageBox::RejectRole);
+    auto* stopAll = closeQuestion->addButton(tr("Stop and close"), QMessageBox::DestructiveRole);
+    closeQuestion->setDefaultButton(stay);
+    closeQuestion->setEscapeButton(stay);
+    connect(stopAll, &QPushButton::clicked, this, &AppWindow::stopAndClose);
+    // A question from the sync goes first.
+    sources->previewReady = [this] { closeQuestion->hide(); };
+    closeTimer.setInterval(50);
+    connect(&closeTimer, &QTimer::timeout, this, &AppWindow::finishClosing);
     connect(&connection, &DeviceConnection::statusChanged, this, &AppWindow::updateStatus);
     connect(&connection, &DeviceConnection::stopped, this, [this] {
         rememberSync();
@@ -318,11 +348,13 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
         if (!synced || status.syncs != shownSyncCount) {
             const bool done = synced && status.state == frondSync::SyncStatus::State::done;
             if (done) shownSyncCount = status.syncs;
-            const auto text = synced ? QString::fromStdString(status.message)
+            const auto text = synced ? syncResult(status, connection.leftOut())
                 : disconnecting ? tr("Disconnected") : tr("The handheld disconnected.");
             showResult(text, done ? connection.leftOut() : disconnecting ? QString{} : text);
         }
         showDevice();
+        // The sources can't be read while the profile is syncing.
+        updateSources();
     });
 
     connect(navigation, &QListWidget::currentRowChanged, this, &AppWindow::showPage);
@@ -399,7 +431,12 @@ void AppWindow::updateNotice() {
     const auto* device = selectedDevice();
     const bool overview = navigation->currentRow() == devicesPage && deviceTabs->currentIndex() == 0;
     if (!device || device->id != resultDevice || overview) unseenProblem.clear();
-    notice->setText(unseenProblem.isEmpty() ? QString{} : tr("%1: %2").arg(device->name, unseenProblem));
+    QString text;
+    if (stopping) text = tr("Stopping the sync…");
+    else if (!unseenProblem.isEmpty()) text = tr("%1: %2").arg(device->name, unseenProblem);
+    else if (connected && navigation->currentRow() == personalPage)
+        text = device->mode == Mode::activeSync ? tr("Unavailable while ActiveSync is open.") : tr("Unavailable while HotSync is open.");
+    notice->setText(text);
 }
 
 void AppWindow::showDeviceTab(int index) {
@@ -525,7 +562,7 @@ void AppWindow::showDevice() {
     deviceDetail->setCurrentIndex(device ? 1 : 0);
     deviceList->setVisible(device);
     add->setVisible(navigation->currentRow() == devicesPage && device);
-    add->setEnabled(!connected);
+    add->setEnabled(!connected && !stopping);
     deviceList->setEnabled(!connected);
     profiles->setEnabled(!connected);
     profileTools->setEnabled(!connected);
@@ -567,6 +604,7 @@ void AppWindow::showDevice() {
     if (!connected)
         deviceStatus->setText(profile.isEmpty() ? tr("Choose a profile in Edit device.") : result.isEmpty() ? tr("Disconnected") : result);
     if (navigation->currentRow() == devicesPage) showDeviceTab(deviceTabs->currentIndex());
+    else updateNotice();
 }
 
 void AppWindow::editDevice(bool existing) {
@@ -610,6 +648,7 @@ void AppWindow::startConnection() {
     }
     showResult({});
     connected = true;
+    connectingFor.start();
     showDevice();
     updateStatus({});
 }
@@ -628,7 +667,7 @@ void AppWindow::updateStatus(const QString& text) {
     QString message;
     if (status.syncs > lastSyncCount && (status.state == State::done || status.state == State::failed)) {
         rememberSync();
-        message = QString::fromStdString(status.message);
+        message = syncResult(status, connection.leftOut());
         if (shownSyncCount != status.syncs) {
             shownSyncCount = status.syncs;
             showResult(message, status.state == State::failed ? message : connection.leftOut());
@@ -641,6 +680,8 @@ void AppWindow::updateStatus(const QString& text) {
         if (status.total > 0) message += tr(" (%1 of %2)").arg(status.done).arg(status.total);
     } else if (device->mode == Mode::activeSync) {
         message = tr("Connecting to %1…").arg(device->name);
+        if (!connection.answered() && connectingFor.hasExpired(slowConnectionMs))
+            message = tr("%1 hasn't answered yet. Check that it's connected and its address is %2.").arg(device->name, device->peer);
     } else {
         message = tr("Press HotSync on the handheld");
     }
@@ -653,9 +694,11 @@ void AppWindow::rememberSync() {
         deviceList->currentRow() < 0 || status.time <= 0) return;
     savedSyncCount = status.syncs;
     auto& device = devices[deviceList->currentRow()];
-    device.lastSync = QDateTime::fromSecsSinceEpoch(status.time).toUTC();
     if (const auto handheld = connection.handheld(); !handheld.key.isEmpty()) device.handheld = handheld;
+    const bool whole = connection.upToDate();
+    if (whole) device.lastSync = QDateTime::fromSecsSinceEpoch(status.time).toUTC();
     changeDevices(root, device, DeviceChange::rememberSync);
+    if (!whole) return;
     refreshDeviceLabels();
     lastSync->setText(tr("Last sync %1").arg(QLocale().toString(device.lastSync.toLocalTime(), QLocale::ShortFormat)));
 }
@@ -670,6 +713,7 @@ void AppWindow::rememberHandheld(const Handheld& handheld) {
 void AppWindow::askHandheld(const Handheld& expected, const Handheld& connected) {
     const auto* device = selectedDevice();
     if (!device) return connection.answerHandheld(false);
+    closeQuestion->hide();
     handheldQuestion->setWindowTitle(connected.key.isEmpty() ? tr("New or reset Palm") : tr("Different handheld"));
     handheldQuestion->setText(handheldQuestionText(device->name, deviceProfileName(library, *device), expected, connected));
     showHandheldQuestion();
@@ -701,4 +745,41 @@ bool AppWindow::eventFilter(QObject* object, QEvent* event) {
             if (handheldQuestion->isVisible()) showHandheldQuestion();
         }, Qt::QueuedConnection);
     return QWidget::eventFilter(object, event);
+}
+
+bool AppWindow::busy() const {
+    return connection.syncing() || sources->busy() || (oneNotePage && oneNotePage->busy());
+}
+
+void AppWindow::closeEvent(QCloseEvent* event) {
+    if (!stopping && !busy()) return QWidget::closeEvent(event);
+    event->ignore();
+    if (stopping) return;
+    // One question at a time.
+    auto* open = QApplication::activeModalWidget();
+    if (!open && handheldQuestion->isVisible()) open = handheldQuestion;
+    if (!open) return closeQuestion->open();
+    open->raise();
+    open->activateWindow();
+}
+
+// The window stays up while the work stops, so a write in progress can finish.
+void AppWindow::stopAndClose() {
+    stopping = disconnecting = true;
+    navigation->setEnabled(false);
+    pages->setEnabled(false);
+    add->setEnabled(false);
+    connection.requestStop();
+    updateNotice();
+    closeTimer.start();
+}
+
+void AppWindow::finishClosing() {
+    // Repeated, as a worker that is still starting misses a stop.
+    sources->stop();
+    if (oneNotePage) oneNotePage->stop();
+    if (busy() || connection.isOpen()) return;
+    closeTimer.stop();
+    stopping = false;
+    close();
 }

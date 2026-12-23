@@ -1,14 +1,20 @@
 #include "onenote/OneNoteLink.h"
 
+#include <QCoreApplication>
 #include <QDebug>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QRegularExpression>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QXmlStreamReader>
 #include <QtEndian>
 
+#include <atomic>
 #include <initializer_list>
 
 namespace {
@@ -64,8 +70,14 @@ struct FakeDesktop : DesktopLink {
     QMap<QString, Page> pages;
     Fault onCreate{none}, onWrite{none};
     int created{0}, writes{0};
+    // A page's exact XML, to use in place of the one made from pages. {id} and {marker} are filled in.
+    QString raw;
+    QByteArray hierarchy;
 
     QByteArray call(const QByteArray& op, const QString& id) override {
+        if (op == "hierarchy") return hierarchy;
+        if (op == "read" && !raw.isEmpty())
+            return QString(raw).replace("{id}", id).replace("{marker}", pages[id].marker).toUtf8();
         const QString space = "xmlns:one=\"http://schemas.microsoft.com/office/onenote/2010/onenote\"";
         QString xml;
         if (op == "pages") {
@@ -129,7 +141,8 @@ struct FakeMobile : MobileLink {
     quint32 gone{0};
     int writes{0};
 
-    QString identity() override { return "device"; }
+    QString device{"device"};
+    QString identity() override { return device; }
     MobileList list() override {
         return lists.isEmpty() ? MobileList{notes.keys(), true} : lists.takeFirst();
     }
@@ -457,9 +470,335 @@ void checkLists() {
     check(removed.error.isEmpty() && removed.skipped == 1 && removed.unchanged == 300 && bench.desktop.pages.size() == 301,
           "A note removed during a sync doesn't stop the others");
 }
+
+const QString pageStart = "<one:Page xmlns:one=\"http://schemas.microsoft.com/office/onenote/2010/onenote\" ID=\"{id}\">"
+    "<one:Meta name=\"Frondly.MobileNote\" content=\"{marker}\"/>";
+const QString pageTitle = "<one:Title><one:OE><one:T><![CDATA[First]]></one:T></one:OE></one:Title>";
+
+QString outline(const QString& paragraphs, const QString& before = {}) {
+    return "<one:Outline objectID=\"o\">" + before + "<one:OEChildren>" + paragraphs + "</one:OEChildren></one:Outline>";
 }
 
-int main() {
+QString paragraph(const QString& html, const QString& attributes = "objectID=\"p0\"") {
+    return "<one:OE " + attributes + "><one:T><![CDATA[" + html + "]]></one:T></one:OE>";
+}
+
+// Syncs a note, then gives OneNote's page these contents and syncs again.
+Result syncPage(Bench& bench, const QString& contents) {
+    bench.mobile.notes[1] = note({"First", "One."});
+    bench.run();
+    bench.desktop.raw = contents;
+    return bench.run();
+}
+
+void checkPages() {
+    const auto style = [](const QString& attributes) { return "<one:QuickStyleDef index=\"1\" " + attributes + "/>"; };
+    const QString plainStyle = style("name=\"p\" fontColor=\"automatic\" highlightColor=\"automatic\" font=\"Calibri\" "
+        "fontSize=\"11.0\" spaceBefore=\"0.0\" spaceAfter=\"0.0\"");
+    const QString one = outline(paragraph("One."));
+    const struct { const char* name; QString contents; } plain[] = {
+        {"A bare page", pageTitle + one},
+        {"Page settings and other metadata", "<one:Meta name=\"Other\" content=\"x\"/><one:PageSettings/>" + pageTitle + one},
+        {"The default styles", plainStyle + pageTitle + outline(paragraph("One.", "objectID=\"p0\" quickStyleIndex=\"1\" alignment=\"left\""))},
+        {"A placed outline", pageTitle + outline(paragraph("One."), "<one:Position x=\"1\" y=\"2\"/><one:Size width=\"3\" height=\"4\"/>")},
+        {"Author details", pageTitle + outline(paragraph("One.", "objectID=\"p0\" author=\"A\" lastModifiedBy=\"B\" creationTime=\"x\""))},
+        {"Empty spans", pageTitle + outline(paragraph("<span>One.</span>"))},
+        {"Text in pieces", pageTitle + outline("<one:OE objectID=\"p0\"><one:T><![CDATA[On]]></one:T><one:T><![CDATA[e.]]></one:T></one:OE>")},
+    };
+    for (const auto& page : plain) {
+        Bench bench;
+        const auto result = syncPage(bench, pageStart + page.contents + "</one:Page>");
+        check(result.error.isEmpty() && result.unchanged == 1 && result.notices.isEmpty(), page.name);
+    }
+    {
+        Bench bench;
+        const auto result = syncPage(bench, pageStart + pageTitle + outline(paragraph("One &amp; &lt;two&gt;<br>more<br/>text") +
+            paragraph("", "objectID=\"p1\"") + paragraph("End", "objectID=\"p2\"")) + "</one:Page>");
+        check(result.mobile == 1 && decodeMobile(bench.mobile.notes[1])->text.body == "One & <two>\nmore\ntext\n\nEnd",
+              "Entities, line breaks and empty paragraphs reach the mobile");
+    }
+
+    const struct { const char* name; QString contents; } unsupported[] = {
+        {"A picture", pageTitle + one + "<one:Image/>"},
+        {"A file", pageTitle + one + "<one:InsertedFile/>"},
+        {"Ink", pageTitle + one + "<one:InkDrawing/>"},
+        {"A tag definition", "<one:TagDef index=\"0\"/>" + pageTitle + one},
+        {"Two outlines", pageTitle + one + one},
+        {"A heading style", style("name=\"h1\"") + pageTitle + one},
+        {"A changed font", style("name=\"p\" font=\"Arial\"") + pageTitle + one},
+        {"A changed size", style("name=\"p\" fontSize=\"12.0\"") + pageTitle + one},
+        {"A coloured style", style("name=\"p\" fontColor=\"#FF0000\"") + pageTitle + one},
+        {"A bold style", style("name=\"p\" bold=\"true\"") + pageTitle + one},
+        {"A repeated style", plainStyle + plainStyle + pageTitle + one},
+        {"An outline with an indent list", pageTitle + outline(paragraph("One."), "<one:Indents/>")},
+        {"A bullet", pageTitle + outline("<one:OE objectID=\"p0\"><one:List><one:Bullet/></one:List><one:T><![CDATA[One.]]></one:T></one:OE>")},
+        {"An indented paragraph", pageTitle + outline("<one:OE objectID=\"p0\"><one:T><![CDATA[One.]]></one:T><one:OEChildren>" +
+            paragraph("In", "objectID=\"p1\"") + "</one:OEChildren></one:OE>")},
+        {"A table", pageTitle + outline("<one:OE objectID=\"p0\"><one:Table/></one:OE>")},
+        {"A tagged paragraph", pageTitle + outline(paragraph("One.", "objectID=\"p0\" selected=\"all\""))},
+        {"A styled paragraph", pageTitle + outline(paragraph("One.", "objectID=\"p0\" style=\"color:red\""))},
+        {"A centred paragraph", pageTitle + outline(paragraph("One.", "objectID=\"p0\" alignment=\"center\""))},
+        {"A paragraph with no identifier", pageTitle + outline(paragraph("One.", ""))},
+        {"A repeated paragraph identifier", pageTitle + outline(paragraph("One.") + paragraph("Two."))},
+        {"Text in another language", pageTitle + outline("<one:OE objectID=\"p0\"><one:T lang=\"ja\"><![CDATA[One.]]></one:T></one:OE>")},
+        {"A link", pageTitle + outline(paragraph("<a href=\"http://example.com\">One.</a>"))},
+        {"Broken HTML", pageTitle + outline(paragraph("One. <b"))},
+        {"An unknown entity", pageTitle + outline(paragraph("One. &copy;"))},
+        {"A title over two paragraphs", "<one:Title><one:OE><one:T>First</one:T></one:OE><one:OE><one:T>More</one:T></one:OE></one:Title>" + one},
+        {"A title over two lines", "<one:Title><one:OE><one:T><![CDATA[First<br/>More]]></one:T></one:OE></one:Title>" + one},
+        {"A very large page", pageTitle + one + "<one:Meta name=\"Other\" content=\"" + QString(256 * 1024, u'x') + "\"/>"},
+    };
+    for (const auto& page : unsupported) {
+        Bench bench;
+        const auto before = note({"First", "One."});
+        const auto result = syncPage(bench, pageStart + page.contents + "</one:Page>");
+        check(result.error.isEmpty() && result.skipped == 1 && result.notices.size() == 1 && bench.desktop.writes == 1 &&
+              bench.mobile.notes[1] == before, page.name);
+    }
+    for (const QString& broken : {pageStart, QString("not xml"), "<!DOCTYPE x [<!ENTITY e \"One.\">]>" + pageStart + "</one:Page>"}) {
+        Bench bench;
+        const auto result = syncPage(bench, broken);
+        check(!result.error.isEmpty() && bench.desktop.writes == 1 && bench.mobile.writes == 0, "A damaged page stops the sync");
+    }
+    for (const QString& marker : {QString("other"), QString()}) {
+        Bench bench;
+        const auto result = syncPage(bench, QString(pageStart).replace("{marker}", marker) + pageTitle +
+            outline(paragraph("Changed.")) + "</one:Page>");
+        check(result.conflicts == 1 && bench.mobile.writes == 0, "A page with another marker is left alone");
+    }
+
+    FakeDesktop desktop;
+    desktop.hierarchy = R"(<one:Notebooks xmlns:one="http://schemas.microsoft.com/office/onenote/2010/onenote">
+        <one:Notebook name="Home" path="C:\Notes\Home">
+            <one:Section name="Inbox" ID="s1" path="C:\Notes\Home\Inbox.one"/>
+            <one:Section name="Secret" ID="s2" locked="true"/>
+            <one:Section name="No identifier"/>
+            <one:SectionGroup name="Work"><one:Section name="Plans" ID="s3"/></one:SectionGroup>
+            <one:SectionGroup name="Bin" isInRecycleBin="true"><one:Section name="Old" ID="s4"/></one:SectionGroup>
+        </one:Notebook>
+        <one:Notebook name="Shared" path="https://example.com/Shared"><one:Section name="Inbox" ID="s5"/></one:Notebook>
+        <one:Notebook name="Server" path="\\server\Notes"><one:Section name="Inbox" ID="s6"/></one:Notebook>
+        </one:Notebooks>)";
+    const auto sections = localSections(desktop);
+    check(sections.size() == 2 && sections[0].id == "s1" && sections[0].name == "Home / Inbox" &&
+          sections[1].id == "s3" && sections[1].name == "Home / Work / Plans", "Only unlocked local sections are listed");
+}
+
+void checkLedger() {
+    const Text first{"First", "One."};
+    const auto writeLedger = [](const Bench& bench, const QByteArray& data) {
+        QFile file(bench.ledger());
+        check(file.open(QIODevice::WriteOnly) && file.write(data) == data.size(), "The ledger can be written");
+    };
+    const auto readLedger = [](const Bench& bench) {
+        QFile file(bench.ledger());
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray{};
+    };
+    for (const QByteArray& damaged : {QByteArray("{\"version\":1,\"dev"), QByteArray(), QByteArray("[]"),
+            QByteArray(R"({"version":2,"device":"device","notes":{}})"), QByteArray(R"({"version":1,"device":"device"})")}) {
+        Bench bench;
+        bench.mobile.notes[1] = note(first);
+        writeLedger(bench, damaged);
+        const auto result = bench.run();
+        check(!result.error.isEmpty() && bench.desktop.pages.isEmpty() && readLedger(bench) == damaged,
+              "A damaged ledger stops the sync and is kept");
+    }
+    {
+        Bench bench;
+        bench.mobile.notes[1] = note(first);
+        bench.run();
+        check(QFile::permissions(bench.ledger()) == (QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+              QFileDevice::ReadUser | QFileDevice::WriteUser), "Only the user can read the ledger");
+        const auto entry = bench.entry(1);
+        check(entry["baseline"]["body"] == "One." && entry["page"] == "page-1" && !entry.contains("pending"),
+              "A finished note keeps its page and text");
+        const auto saved = readLedger(bench);
+        bench.run();
+        check(readLedger(bench) == saved, "An unchanged sync leaves the ledger alone");
+        bench.mobile.device = "another";
+        bench.mobile.notes[1] = note({"First", "Other handheld."});
+        check(!bench.run().error.isEmpty() && readLedger(bench) == saved && bench.desktop.pages["page-1"].lines == QStringList{"One."},
+              "Another handheld can't use the section's ledger");
+    }
+    {
+        Bench bench;
+        bench.mobile.notes[1] = note(first);
+        bench.run();
+        auto data = readLedger(bench);
+        data.replace("\"key\"", "\"pending\":{\"direction\":\"sideways\",\"before\":{\"title\":\"\",\"body\":\"\"},"
+            "\"wanted\":{\"title\":\"\",\"body\":\"\"}},\"key\"");
+        writeLedger(bench, data);
+        check(!bench.run().error.isEmpty() && readLedger(bench) == data, "An unknown checkpoint stops the sync");
+    }
+    {
+        // The pending write is on disk by the time either side is changed.
+        Bench bench;
+        bench.mobile.notes[1] = note(first);
+        bench.run();
+        bench.mobile.notes[1] = note({"First", "Two."});
+        bench.desktop.onWrite = FakeDesktop::lostAfter;
+        bench.run();
+        const QJsonObject desktopWrite = bench.entry(1)["pending"].toObject();
+        check(desktopWrite["direction"] == "desktop" && desktopWrite["before"]["body"] == "One." && desktopWrite["wanted"]["body"] == "Two.",
+              "A desktop write is saved before it's sent");
+        bench.run();
+        bench.desktop.pages["page-1"].lines = {"Three."};
+        bench.mobile.onWrite = FakeDesktop::lostAfter;
+        bench.run();
+        const QJsonObject mobileWrite = bench.entry(1)["pending"].toObject();
+        check(mobileWrite["direction"] == "mobile" && mobileWrite["before"]["body"] == "Two." && mobileWrite["wanted"]["body"] == "Three.",
+              "A mobile write is saved before it's sent");
+        const auto result = bench.run();
+        check(result.unchanged == 1 && !bench.entry(1).contains("pending"), "A write that arrived is only checked off");
+    }
+}
+
+// Frond's RAPI socket with a handheld behind it. The helper leaves its reply in \Temp some time after it starts.
+class Handheld : public QThread {
+public:
+    enum Helper { replies, refuses, silent, disconnects };
+
+    explicit Handheld(Helper helper, int delay = 0) : helper(helper), delay(delay) {
+        start();
+        while (!listening) msleep(1);
+    }
+    ~Handheld() override { finish(); }
+
+    QString path() const { return folder.filePath("rapi.sock"); }
+    QMap<QString, QByteArray> finish() {
+        done = true;
+        wait();
+        return files;
+    }
+
+    std::atomic<bool> launched{false};
+    QMap<QString, QByteArray> files{{"\\Temp\\frondly-note-list.txt", "Someone else's"}};
+
+private:
+    void run() override {
+        QLocalServer server;
+        server.setSocketOptions(QLocalServer::UserAccessOption);
+        check(server.listen(path()), "The test socket opens");
+        listening = true;
+        std::unique_ptr<QLocalSocket> client;
+        while (!done) {
+            if (!client) {
+                if (server.waitForNewConnection(20)) client.reset(server.nextPendingConnection());
+                continue;
+            }
+            if (!client->canReadLine()) client->waitForReadyRead(20);
+            while (client->canReadLine()) {
+                const auto reply = answer(QJsonDocument::fromJson(client->readLine()).object());
+                if (reply.isEmpty()) return;
+                client->write(QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n');
+                client->waitForBytesWritten(1000);
+            }
+        }
+    }
+
+    QJsonObject answer(const QJsonObject& request) {
+        const auto op = request["op"].toString(), path = request["path"].toString();
+        QJsonObject reply{{"id", request["id"]}, {"ok", true}};
+        const auto guestError = [&reply](int code) {
+            reply["ok"] = false;
+            reply["kind"] = "guest";
+            reply["code"] = code;
+        };
+        const bool running = launched && helper == replies && clock.elapsed() < delay;
+        if (launched && helper == replies && !running && !answered) {
+            answered = true;
+            // One note, as the helper returns it for a read.
+            QByteArray report(MobileReply::words * 4, '\0');
+            const auto put = [&report](int index, quint32 value) { qToLittleEndian(value, report.data() + index * 4); };
+            put(MobileReply::magic, 0x4f4e4652);
+            put(MobileReply::version, 2);
+            put(MobileReply::stage, 10);
+            put(MobileReply::count, 1);
+            put(MobileReply::packetResult, 0x00140001);
+            files[program.chopped(4) + ".out"] = note({"First", "Private text."}) + report;
+        }
+        if (op == "put") files[path] = QByteArray::fromBase64(request["data"].toString().toLatin1());
+        else if (op == "get") {
+            if (files.contains(path)) reply["data"] = QString::fromLatin1(files[path].toBase64());
+            else guestError(2);
+        } else if (op == "remove") {
+            // The program stays locked while it runs and for a moment after its reply.
+            if (!files.contains(path)) guestError(2);
+            else if (running || (path == program && ++attempts < 3)) guestError(32);
+            else files.remove(path);
+        } else if (op == "exec") {
+            check(files.contains(path) && files.contains(path.chopped(4) + ".in"), "The helper starts with its files in place");
+            if (helper == refuses) {
+                reply["launched"] = false;
+                return reply;
+            }
+            program = path;
+            clock.start();
+            launched = true;
+            if (helper == disconnects) return {};
+            reply["launched"] = true;
+        }
+        return reply;
+    }
+
+    QTemporaryDir folder;
+    const Helper helper;
+    const int delay;
+    std::atomic<bool> listening{false}, done{false};
+    bool answered{false};
+    int attempts{0};
+    QString program;
+    QElapsedTimer clock;
+};
+
+void checkHelperFiles() {
+    const auto read = [](Handheld& handheld, QByteArray& packet, bool stop = false) {
+        QString error;
+        const std::unique_ptr<QThread> worker(QThread::create([&] {
+            try {
+                packet = openMobile(handheld.path(), "program", 1000)->read(1);
+            } catch (const Failure& failure) {
+                error = failure.text;
+            }
+        }));
+        worker->start();
+        if (stop) {
+            while (!handheld.launched) QThread::msleep(1);
+            worker->requestInterruption();
+        }
+        worker->wait();
+        return error;
+    };
+    const auto clean = [](Handheld& handheld) { return handheld.finish().keys() == QStringList{"\\Temp\\frondly-note-list.txt"}; };
+    QByteArray packet;
+    {
+        Handheld handheld(Handheld::replies, 300);
+        check(read(handheld, packet).isEmpty() && packet == note({"First", "Private text."}), "A note is read through the helper");
+        check(clean(handheld), "A finished read leaves no files on the handheld");
+    }
+    {
+        Handheld handheld(Handheld::refuses);
+        check(!read(handheld, packet).isEmpty() && clean(handheld), "A helper that can't start leaves no files on the handheld");
+    }
+    {
+        Handheld handheld(Handheld::silent);
+        check(!read(handheld, packet).isEmpty() && clean(handheld), "A helper that never replies leaves no files on the handheld");
+    }
+    {
+        Handheld handheld(Handheld::replies, 700);
+        check(read(handheld, packet, true).contains("stopped") && clean(handheld), "A stop waits for the helper and removes its files");
+    }
+    {
+        Handheld handheld(Handheld::disconnects);
+        QElapsedTimer time;
+        time.start();
+        check(!read(handheld, packet).isEmpty() && time.elapsed() < 5000, "A lost connection ends the cleanup");
+    }
+}
+}
+
+int main(int argc, char** argv) {
+    QCoreApplication app(argc, argv);
     const Text original{"A mobile note", "First line."};
     const Text mobileEdit{"A mobile note", "Edited on mobile."};
     const Text desktopEdit{"A mobile note", "First line.\nEdited on desktop."};
@@ -505,5 +844,8 @@ int main() {
     checkInterruptedUpdates();
     checkSpacing();
     checkLists();
+    checkPages();
+    checkLedger();
+    checkHelperFiles();
     return failed != 0;
 }

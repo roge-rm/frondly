@@ -33,6 +33,10 @@ BuildRequires:  pkgconfig(libedataserver-1.2)
 BuildRequires:  pkgconfig(libical)
 BuildRequires:  /usr/bin/dbus-run-session
 
+Suggests:       7zip
+Suggests:       innoextract
+Suggests:       msitools
+Suggests:       unshield
 Suggests:       wine
 Provides:       bundled(miniz) = 1.15
 Provides:       bundled(sqlite) = 3.50.4

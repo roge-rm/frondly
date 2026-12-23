@@ -13,6 +13,7 @@
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
@@ -85,6 +86,30 @@ std::unique_ptr<Provider> makeProvider(const QString& id, const QJsonObject& set
 
 Error unavailable() {
     return {Status::unsupported, tr("This desktop source is unavailable in this build.")};
+}
+
+QString passwordKey(const QJsonObject& settings) {
+    return QUrl(settings.value("endpoint").toString()).toString(QUrl::FullyEncoded) + '\n' + settings.value("username").toString();
+}
+
+enum class DeletionAnswer { cancel, keep, remove };
+
+DeletionAnswer askLargeDeletion(QWidget* parent, const LargeDeletion& large, const Preview& changes) {
+    QString text;
+    if (changes.sourceEmpty) text = tr("The desktop list is empty.") + ' ';
+    text += !large.desktop ? tr("Delete %1 of %2 linked records in Frondly?").arg(large.local).arg(changes.linked)
+        : !large.local ? tr("Delete %1 of %2 linked records on the desktop?").arg(large.desktop).arg(changes.linked)
+        : tr("Delete %1 records in Frondly and %2 on the desktop?").arg(large.local).arg(large.desktop);
+    QMessageBox question(QMessageBox::Warning, tr("Delete records"), text, QMessageBox::Cancel, parent);
+    question.setObjectName("pimLargeDeletion");
+    question.setTextFormat(Qt::PlainText);
+    auto* remove = question.addButton(tr("Delete records"), QMessageBox::DestructiveRole);
+    auto* keep = question.addButton(tr("Sync without deleting"), QMessageBox::AcceptRole);
+    question.setDefaultButton(keep);
+    question.setEscapeButton(QMessageBox::Cancel);
+    question.exec();
+    return question.clickedButton() == remove ? DeletionAnswer::remove
+        : question.clickedButton() == keep ? DeletionAnswer::keep : DeletionAnswer::cancel;
 }
 
 QString summary(const Preview& changes) {
@@ -243,13 +268,18 @@ SourcesPage::~SourcesPage() {
     }
 }
 
+void SourcesPage::stop() {
+    closing = true;
+    if (worker) worker->requestInterruption();
+}
+
 PimKind SourcesPage::currentKind() const {
     return static_cast<PimKind>(kindBox->currentData().toInt());
 }
 
 void SourcesPage::setProfile(const Profile& selected, const QString& name) {
-    profileLabel->setText(selected.id ? tr("Sync profile: %1").arg(name) : tr("Choose a sync profile in Contacts."));
-    if (profile.root == selected.root && profile.id == selected.id) return;
+    profileLabel->setText(selected.id ? tr("Sync profile: %1").arg(name) : tr("Choose a sync profile in Personal data."));
+    if (profile.root == selected.root && profile.id == selected.id && (sourceRead || worker)) return;
     profile = selected;
     refresh();
 }
@@ -274,18 +304,22 @@ void SourcesPage::refresh() {
     else if (kind != PimKind::contacts && kind != PimKind::calendar && googleIndex >= 0)
         providerBox->removeItem(googleIndex);
 #endif
-    selectedLabel->setText(providerName("local"));
+    sourceRead = !profile.id;
+    selectedLabel->setText(profile.id ? tr("Unavailable") : providerName("local"));
     if (profile.id && !worker) {
         const auto error = readSource(profile, currentKind(), activeSource);
-        if (error.status == Status::ok && activeSource) {
+        sourceRead = error.status != Status::unavailable;
+        if (error.status != Status::ok) {
+            report(error);
+        } else if (!activeSource) {
+            selectedLabel->setText(providerName("local"));
+        } else {
             const auto& selected = *activeSource;
             selectedLabel->setText(tr("%1 / %2").arg(providerName(selected.provider), selected.collection.label));
             const int index = providerBox->findData(selected.provider);
             if (index >= 0) providerBox->setCurrentIndex(index);
             endpointBox->setText(selected.settings.value("endpoint").toString());
             usernameBox->setText(selected.settings.value("username").toString());
-        } else if (error.status != Status::ok) {
-            report(error);
         }
     }
     refreshControls();
@@ -293,14 +327,15 @@ void SourcesPage::refresh() {
 
 void SourcesPage::refreshControls() {
     const auto id = providerBox->currentData().toString();
-    const bool ready = profile.id > 0 && !worker;
+    const bool idle = profile.id > 0 && !worker;
+    const bool ready = idle && sourceRead;
     const bool local = id == "local";
     const bool dav = id == "dav";
     endpointLabel->setVisible(dav);
     endpointBox->setVisible(dav);
     usernameLabel->setVisible(dav);
     usernameBox->setVisible(dav);
-    kindBox->setEnabled(ready);
+    kindBox->setEnabled(idle);
     providerBox->setEnabled(ready);
     endpointBox->setEnabled(ready);
     usernameBox->setEnabled(ready);
@@ -337,7 +372,7 @@ std::optional<SourcesPage::Credentials> SourcesPage::credentials(const QString& 
         return std::nullopt;
     }
     if (username.isEmpty()) return result;
-    const auto key = endpoint.toString(QUrl::FullyEncoded) + '\n' + username;
+    const auto key = passwordKey(settings);
     if (!passwords.contains(key)) {
         bool accepted = false;
         const auto password = QInputDialog::getText(this, tr("DAV password"), tr("Password for %1 on %2").arg(username, host),
@@ -424,20 +459,13 @@ void SourcesPage::discover() {
         result->error = client ? client->collections(result->account, result->collections) : unavailable();
     });
     connect(thread, &QThread::finished, this, [this, result, auth, profileId, requestedKind] {
+        if (result->error.status == Status::unauthorized) forget(*auth);
         if (profile.id != profileId || currentKind() != requestedKind) return;
         discovered = *result;
         discoveredWith = *auth;
         discoveredWith.secret.clear();
         collectionBox->clear();
         if (result->error.status != Status::ok) {
-#ifdef FRONDLY_PIM_GOOGLE
-            if (result->error.status == Status::unauthorized && auth->provider == "google")
-                googleSessions.remove(static_cast<int>(auth->kind));
-#endif
-            if (result->error.status == Status::unauthorized && auth->provider == "dav") {
-                const auto endpoint = QUrl(auth->settings.value("endpoint").toString());
-                passwords.remove(endpoint.toString(QUrl::FullyEncoded) + '\n' + auth->settings.value("username").toString());
-            }
             report(result->error);
             return;
         }
@@ -449,7 +477,7 @@ void SourcesPage::discover() {
         }
         showStatus(collectionBox->count() ? QString{} : tr("No collections of this type were found."));
     });
-    setBusy(thread);
+    setBusy(thread, tr("Loading collections…"));
 }
 
 void SourcesPage::selectSource() {
@@ -477,16 +505,12 @@ void SourcesPage::preview() {
         auto client = makeProvider(auth->provider, auth->settings, auth->secret, auth->kind);
         *error = client ? previewSync(selected, source, *client, deletions, *result) : unavailable();
     });
-    setBusy(thread);
+    setBusy(thread, tr("Reading desktop records…"));
     connect(thread, &QThread::finished, this, [this, selected, result, error, source, auth, deletions] {
-        if (profile.id != selected.id || profile.root != selected.root) return;
-        if (error->status != Status::ok) {
-#ifdef FRONDLY_PIM_GOOGLE
-            if (error->status == Status::unauthorized && auth->provider == "google")
-                googleSessions.remove(static_cast<int>(auth->kind));
-#endif
-            report(*error);
-        } else showPreview(*result, source, *auth, deletions);
+        if (error->status == Status::unauthorized) forget(*auth);
+        if (closing || profile.id != selected.id || profile.root != selected.root) return;
+        if (error->status != Status::ok) report(*error);
+        else showPreview(*result, source, *auth, deletions);
     });
 }
 
@@ -527,9 +551,17 @@ void SourcesPage::showPreview(const Preview& changes, const Source& source, cons
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     auto* sync = buttons->addButton(tr("Sync desktop changes"), QDialogButtonBox::AcceptRole);
-    connect(sync, &QPushButton::clicked, &dialog, &QDialog::accept);
 
     Choices choices;
+    bool allowLargeDeletion = false;
+    connect(sync, &QPushButton::clicked, &dialog, [&] {
+        if (const auto large = largeDeletion(changes, choices)) {
+            const auto answer = askLargeDeletion(&dialog, large, changes);
+            if (answer == DeletionAnswer::cancel) return;
+            allowLargeDeletion = answer == DeletionAnswer::remove;
+        }
+        dialog.accept();
+    });
     QHash<QString, QComboBox*> otherBoxes;
     bool settingAll = false;
     const auto allAdded = [&] {
@@ -605,52 +637,60 @@ void SourcesPage::showPreview(const Preview& changes, const Source& source, cons
     layout->addLayout(columns, 2);
     layout->addWidget(buttons);
     dialog.resize(780, 520);
-    if (dialog.exec() == QDialog::Accepted) apply(changes, source, auth, deletions, choices);
+    if (previewReady) previewReady();
+    if (dialog.exec() == QDialog::Accepted) apply(changes, source, auth, deletions, choices, allowLargeDeletion);
 }
 
 void SourcesPage::apply(const Preview& changes, const Source& source, const Credentials& auth, bool deletions,
-                        const Choices& choices) {
+                        const Choices& choices, bool allowLargeDeletion) {
     const auto selected = profile;
     const auto ticket = changes.ticket;
     const int palmSkipped = changes.palmSkipped;
     const auto result = std::make_shared<Outcome>();
     const auto error = std::make_shared<Error>();
-    auto* thread = QThread::create([auth, selected, source, deletions, ticket, choices, result, error] {
+    auto* thread = QThread::create([auth, selected, source, deletions, ticket, choices, allowLargeDeletion, result, error] {
         auto client = makeProvider(auth.provider, auth.settings, auth.secret, auth.kind);
-        *error = client ? applySync(selected, source, *client, deletions, ticket, *result, choices) : unavailable();
+        *error = client ? applySync(selected, source, *client, deletions, ticket, *result, choices, allowLargeDeletion)
+                        : unavailable();
     });
     connect(thread, &QThread::finished, this, [this, selected, result, error, palmSkipped, auth] {
+        if (error->status == Status::unauthorized) forget(auth);
         if (result->completed && recordsChanged) recordsChanged();
         if (profile.id != selected.id || profile.root != selected.root) return;
-#ifdef FRONDLY_PIM_GOOGLE
-        if (error->status == Status::unauthorized && auth.provider == "google")
-            googleSessions.remove(static_cast<int>(auth.kind));
-#endif
         QString message = tr("Completed %1 changes.").arg(result->completed);
         if (!result->skipped.isEmpty()) {
             constexpr qsizetype shown = 6;
             message += '\n' + result->skipped.mid(0, shown).join('\n');
             if (result->skipped.size() > shown) message += '\n' + tr("%1 more weren't synced.").arg(result->skipped.size() - shown);
         }
+        if (result->kept)
+            message += '\n' + tr("Records kept instead of deleted: %1.").arg(result->kept);
         if (palmSkipped)
             message += '\n' + tr("Skipped %1 that exceed Palm limits.").arg(palmSkipped);
         if (error->status != Status::ok) message += '\n' + error->message;
         showStatus(message);
     });
-    setBusy(thread);
+    setBusy(thread, tr("Syncing desktop changes…"));
 }
 
-void SourcesPage::setBusy(QThread* thread) {
+void SourcesPage::forget(const Credentials& refused) {
+#ifdef FRONDLY_PIM_GOOGLE
+    if (refused.provider == "google") googleSessions.remove(static_cast<int>(refused.kind));
+#endif
+    if (refused.provider == "dav") passwords.remove(passwordKey(refused.settings));
+}
+
+void SourcesPage::setBusy(QThread* thread, const QString& text) {
     Q_ASSERT(!worker);
     worker = thread;
     const auto selected = profile;
     connect(worker, &QThread::finished, this, [this, thread, selected] {
         worker = nullptr;
-        if (profile.id != selected.id || profile.root != selected.root) refresh();
+        if (!sourceRead || profile.id != selected.id || profile.root != selected.root) refresh();
         else refreshControls();
         thread->deleteLater();
     });
-    showStatus(tr("Reading desktop records…"));
+    showStatus(text);
     refreshControls();
     QMetaObject::invokeMethod(thread, [thread] { thread->start(); }, Qt::QueuedConnection);
 }

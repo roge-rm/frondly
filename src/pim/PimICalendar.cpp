@@ -705,9 +705,13 @@ QByteArray encodeICalendar(const PimRecord& record, const QString& stableUid,
     if (record.kind == PimKind::memos) {
         if (different(before, record, {"text"})) {
             const QString text = field(record, "text");
+            const auto firstLine = [](const QString& memo) { return memo.section('\n', 0, 0).trimmed(); };
+            const auto title = QString::fromUtf8(icalcomponent_get_summary(item)).trimmed();
+            const auto old = firstLine(field(before, "text"));
             setText(item, ICAL_DESCRIPTION_PROPERTY, text);
-            if (creating || !property(item, ICAL_SUMMARY_PROPERTY))
-                setText(item, ICAL_SUMMARY_PROPERTY, text.section('\n', 0, 0).left(80));
+            // A title of its own stays.
+            if (creating || title.isEmpty() || title == old || title == old.left(80).trimmed())
+                setText(item, ICAL_SUMMARY_PROPERTY, firstLine(text).left(80));
         }
     } else {
         if (different(before, record, {"summary"})) setText(item, ICAL_SUMMARY_PROPERTY, field(record, "summary"));

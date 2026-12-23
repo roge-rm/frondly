@@ -12,7 +12,9 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QScopedValueRollback>
 #include <QSet>
+#include <QThread>
 #include <QTimer>
 #include <QUuid>
 
@@ -245,6 +247,7 @@ private:
     QString username_, password_;
     QNetworkAccessManager network_;
     QMap<QString, QMap<QString, RemoteRecord>> members_;
+    bool writing_{};  // A write and the reads around it finish after a stop, so its result is known.
 };
 
 HttpResponse DavProvider::request(const QByteArray& method, QUrl url, const QByteArray& data,
@@ -252,9 +255,15 @@ HttpResponse DavProvider::request(const QByteArray& method, QUrl url, const QByt
                                   const QByteArray& condition, bool create)
 {
     HttpResponse outcome;
+    const auto cancelled = [this] { return !writing_ && QThread::currentThread()->isInterruptionRequested(); };
+    const Error stop{Status::unavailable, translate("Desktop sync stopped.")};
     // Servers change or weaken the ETag of a compressed reply, and it has to match the stored one.
     bool plain = true;
     for (int redirect = 0; redirect < 5; ++redirect) {
+        if (cancelled()) {
+            outcome.error = stop;
+            return outcome;
+        }
         if (!trusted(url)) {
             outcome.error = {Status::failed, translate("The DAV URL must use HTTPS or an HTTP loopback address and stay on the configured server.")};
             return outcome;
@@ -284,6 +293,11 @@ HttpResponse DavProvider::request(const QByteArray& method, QUrl url, const QByt
         QObject::connect(reply, &QNetworkReply::readyRead, &wait, receive);
         QObject::connect(reply, &QNetworkReply::finished, &wait, &QEventLoop::quit);
         timeout.start(25000);
+        QTimer interruption;
+        QObject::connect(&interruption, &QTimer::timeout, reply, [reply, cancelled] {
+            if (cancelled()) reply->abort();
+        });
+        interruption.start(200);
         if (!reply->isFinished()) wait.exec(QEventLoop::ExcludeUserInputEvents);
         receive();
         outcome.url = url;
@@ -297,6 +311,11 @@ HttpResponse DavProvider::request(const QByteArray& method, QUrl url, const QByt
         reply->deleteLater();
         if (exceededLimit) {
             outcome.error = {Status::failed, translate("The DAV response exceeds the size limit.")};
+            return outcome;
+        }
+        if (cancelled()) {
+            outcome.status = 0;
+            outcome.error = stop;
             return outcome;
         }
         if (!timeout.isActive()) {
@@ -551,6 +570,7 @@ QStringList DavProvider::createdIds(const Collection& collection, const QString&
 
 Error DavProvider::write(const Collection& collection, const WriteRequest& operation, RemoteRecord& result)
 {
+    const QScopedValueRollback writing(writing_, true);
     const auto url = collectionUrl(collection);
     if (!trusted(url)) return {Status::rejected, translate("The DAV collection address is invalid.")};
     const bool create = operation.operation == WriteRequest::Operation::create;

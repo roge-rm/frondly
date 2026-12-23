@@ -16,6 +16,7 @@
 #include "sync/ActiveSync.h"
 
 class QIODevice;
+class QThread;
 namespace frondSync { struct ConnectedHandheld; }
 
 // The library's device key, "palm:ID:NAME" or "winmo:GUID", and the name to show.
@@ -45,12 +46,21 @@ class DeviceConnection : public QObject {
     QString start(Mode mode, const SyncTarget& target, const QString& serialPort,
                   const QHostAddress& host, const QHostAddress& device);
     void stop();
+    // The same without waiting for the engine. stopped() follows once it has ended.
+    void requestStop();
+    bool isOpen() const;
+    // Whether a handheld is syncing. Not while it connects or waits for the answer to handheldQuestion.
+    bool syncing() const;
+    // Whether the handheld has connected since start.
+    bool answered() const { return !channels.empty(); }
     // Answers the open handheldQuestion.
     void answerHandheld(bool use);
     // The last handheld assigned to the profile since start.
     Handheld handheld() const;
-    // What the last sync left out while the rest of it went on.
+    // What the last sync left out while the rest of it went on, or nothing if all of it worked.
     QString leftOut() const;
+    // False if the last sync left out more than backups.
+    bool upToDate() const;
 
  signals:
     void statusChanged(const QString& status);
@@ -70,6 +80,8 @@ class DeviceConnection : public QObject {
     };
 
     void poll();
+    void closeLink();
+    void finishStop();
     void accept(QTcpServer& server, bool airSync);
     bool pump(Channel& channel);
     bool admit(const frondSync::ConnectedHandheld& connected, const std::function<bool()>& keepAlive);
@@ -86,6 +98,7 @@ class DeviceConnection : public QObject {
     std::unique_ptr<frondSync::ActiveSyncSession> active;
     std::vector<Channel> channels;
     size_t activeChannels{0};
+    std::unique_ptr<QThread> stopper;  // ends the engine for requestStop, which owns palm and active until then
     bool asked{false};
 
     // Shared with the engine's thread.
@@ -93,6 +106,7 @@ class DeviceConnection : public QObject {
     std::condition_variable handheldAnswered;
     Handheld expected, connected, current;
     QString problem;
+    bool behind{false};
     std::optional<bool> answer;
     quint64 question{0};  // counts questions, so an answer can't reach a later one
     bool questionOpen{false}, stopping{false}, accepted{false}, replaced{false};

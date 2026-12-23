@@ -13,7 +13,9 @@ override_dh_auto_configure:
 		-DFRONDLY_TEST_ONENOTE=ON \
 		-DFRONDLY_TEST_PIM=ON
 
+# The full GPL is in /usr/share/common-licenses.
 execute_after_dh_auto_install:
+	rm debian/frondly/usr/share/doc/frondly/LICENSE
 	desktop-file-validate debian/frondly/usr/share/applications/com.rm.frondly.desktop
 	appstreamcli validate --no-net debian/frondly/usr/share/metainfo/com.rm.frondly.metainfo.xml
 	test -f debian/frondly/usr/share/icons/hicolor/256x256/apps/com.rm.frondly.png

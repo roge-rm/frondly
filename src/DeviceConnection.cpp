@@ -9,6 +9,7 @@
 
 #include <QNetworkDatagram>
 #include <QTcpSocket>
+#include <QThread>
 #ifdef FRONDLY_SERIAL
 #include <QSerialPort>
 #endif
@@ -46,7 +47,7 @@ DeviceConnection::~DeviceConnection() {
 
 QString DeviceConnection::start(Mode next, const SyncTarget& target, const QString& serialPort,
                                 const QHostAddress& host, const QHostAddress& peer) {
-    if (timer.isActive()) return tr("A connection is already open.");
+    if (isOpen()) return tr("A connection is already open.");
     if (target.profile.isEmpty()) return tr("Select a sync profile.");
     mode = next;
     device = peer;
@@ -60,14 +61,17 @@ QString DeviceConnection::start(Mode next, const SyncTarget& target, const QStri
         expected = target.expected;
         current = {};
         problem.clear();
+        behind = false;
         questionOpen = stopping = accepted = replaced = false;
     }
     SetHandheldCheck({target.profileId, target.profilePcId,
         [this](const ConnectedHandheld& handheld, const std::function<bool()>& keepAlive) { return admit(handheld, keepAlive); },
         [this](const ConnectedHandheld& handheld) { assigned(handheld); },
-        [this](const std::string& text) {
+        [this](const std::string& text, bool backupOnly) {
             std::lock_guard lock(handheldMutex);
-            problem = QString::fromStdString(text);
+            behind |= !backupOnly;
+            if (!problem.isEmpty()) problem += ' ';
+            problem += QString::fromStdString(text);
         }});
 
     if (mode == Mode::palmSerial) {
@@ -120,7 +124,58 @@ QString DeviceConnection::start(Mode next, const SyncTarget& target, const QStri
 }
 
 void DeviceConnection::stop() {
+    if (stopper) {
+        finishStop();
+        return;
+    }
     const bool running = timer.isActive();
+    closeLink();
+    palm.Stop();
+    active.reset();
+    SetHandheldCheck({});
+    if (!running) return;
+    reportHandheld();
+    emit stopped();
+}
+
+void DeviceConnection::requestStop() {
+    if (!timer.isActive()) return;
+    closeLink();
+    stopper.reset(QThread::create([this] {
+        palm.Stop();
+        if (active) active->Stop();
+    }));
+    connect(stopper.get(), &QThread::finished, this, [this] {
+        if (stopper) finishStop();
+    });
+    stopper->start();
+}
+
+void DeviceConnection::finishStop() {
+    stopper->wait();
+    stopper.reset();
+    active.reset();
+    SetHandheldCheck({});
+    reportHandheld();
+    emit stopped();
+}
+
+bool DeviceConnection::isOpen() const {
+    return timer.isActive() || stopper;
+}
+
+bool DeviceConnection::syncing() const {
+    if (stopper) return true;
+    if (!timer.isActive()) return false;
+    {
+        std::lock_guard lock(handheldMutex);
+        if (questionOpen) return false;
+    }
+    const auto status = SyncManager::Get().Status();
+    return status.state == SyncStatus::State::syncing && status.stage != "connecting";
+}
+
+void DeviceConnection::closeLink() {
     timer.stop();
     {
         std::lock_guard lock(handheldMutex);
@@ -137,13 +192,8 @@ void DeviceConnection::stop() {
         delete channel.io;
     }
     channels.clear();
-    palm.Stop();
-    active.reset();
-    SetHandheldCheck({});
-    if (running) reportHandheld();
     activeChannels = 0;
     asked = false;
-    if (running) emit stopped();
 }
 
 bool DeviceConnection::admit(const ConnectedHandheld& found, const std::function<bool()>& keepAlive) {
@@ -175,6 +225,7 @@ void DeviceConnection::assigned(const ConnectedHandheld& found) {
     // One serial session can take several HotSyncs, so the next one is checked against this handheld.
     expected = current = toHandheld(found);
     problem.clear();
+    behind = false;
     replaced |= accepted;
 }
 
@@ -195,6 +246,11 @@ Handheld DeviceConnection::handheld() const {
 QString DeviceConnection::leftOut() const {
     std::lock_guard lock(handheldMutex);
     return problem;
+}
+
+bool DeviceConnection::upToDate() const {
+    std::lock_guard lock(handheldMutex);
+    return !behind;
 }
 
 // Passes the engine thread's question and result on to the UI.
@@ -297,7 +353,8 @@ void DeviceConnection::poll() {
         return;
     }
     reportHandheld();
-    if (status.stage == "partnership-question" && !asked) {
+    // The stage stays in the status when a session ends at the question.
+    if (active && status.state == SyncStatus::State::syncing && status.stage == "partnership-question" && !asked) {
         asked = true;
         emit partnershipRequested();
     }

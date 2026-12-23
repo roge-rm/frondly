@@ -475,6 +475,11 @@ public:
         Error error;
         const auto client = open(collection, error);
         if (!client) return beforeWrite(error, request.retry);
+        // The cached setting can still be the default just after the client opens.
+        EdsError failure;
+        if (e_client_is_readonly(client.get())
+            && !e_client_retrieve_properties_sync(client.get(), nullptr, &failure.error))
+            return beforeWrite(adaptError(failure), request.retry);
         if (e_client_is_readonly(client.get()))
             return {Status::unauthorized, message("This Evolution collection is read-only.")};
         if (collection.kind == PimKind::contacts)

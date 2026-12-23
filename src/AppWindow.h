@@ -1,5 +1,7 @@
 #pragma once
 
+#include <QElapsedTimer>
+#include <QTimer>
 #include <QWidget>
 
 #include "DeviceSetup.h"
@@ -13,6 +15,7 @@ class QTabBar;
 class QToolButton;
 class SyncWindow;
 class QMessageBox;
+class OneNotePage;
 namespace frondly::pim { class SourcesPage; }
 
 class AppWindow : public QWidget {
@@ -22,6 +25,7 @@ class AppWindow : public QWidget {
 
  protected:
     bool eventFilter(QObject* object, QEvent* event) override;
+    void closeEvent(QCloseEvent* event) override;
 
  private:
     enum Page { devicesPage, personalPage, sourcesPage };
@@ -45,13 +49,18 @@ class AppWindow : public QWidget {
     void askHandheld(const Handheld& expected, const Handheld& connected);
     void showHandheldQuestion();
     void updateSources();
+    bool busy() const;
+    void stopAndClose();
+    void finishClosing();
     const SavedDevice* selectedDevice() const;
 
     QString root;
     QList<SavedDevice> devices;
     DeviceConnection connection;
     frondSync::SyncLibrary library;
-    bool connected{false}, disconnecting{false};
+    bool connected{false}, disconnecting{false}, stopping{false};
+    QElapsedTimer connectingFor;
+    QTimer closeTimer;
     uint64_t lastSyncCount{0}, savedSyncCount{0}, shownSyncCount{0};
     QString result, resultDevice;  // how the last connection ended, and the device's ID
     QString unseenProblem;         // what went wrong, until Overview has shown the result
@@ -61,8 +70,9 @@ class AppWindow : public QWidget {
     QTabBar* deviceTabs;
     SyncWindow *profiles, *deviceTools;
     frondly::pim::SourcesPage* sources;
+    OneNotePage* oneNotePage{};
     QLabel *title, *notice, *deviceName, *deviceDetails, *deviceStatus, *lastSync, *filesInfo;
     QPushButton *add, *edit, *remove, *connectDevice, *disconnect, *openFolder;
     QToolButton* profileTools;
-    QMessageBox *partnership, *handheldQuestion;
+    QMessageBox *partnership, *handheldQuestion, *closeQuestion;
 };

@@ -273,6 +273,29 @@ QString displayName(const PimRecord& record)
     return display;
 }
 
+// The display name in the same style as the current one, or nothing if that isn't made from the name.
+QString renamed(const QString& current, const QString& before, const QString& after)
+{
+    const auto parts = [](const QString& value) {
+        auto result = splitValue(value, ';');
+        for (auto& part : result) part = decoded(splitValue(part, ',').join(' ')).simplified();
+        while (result.size() < 5) result.append(QString{});
+        return result;
+    };
+    // Family, given and additional names, prefix and suffix.
+    const auto old = parts(before), next = parts(after);
+    const auto styled = [](const QStringList& name, int style) {
+        const auto given = ((style & 1 ? name[3] + ' ' : QString{}) + name[1] + (style & 2 ? ' ' + name[2] : QString{})).simplified();
+        auto text = style & 4 ? name[0] + (given.isEmpty() || name[0].isEmpty() ? QString{} : QStringLiteral(", ")) + given
+                              : (given + ' ' + name[0]).trimmed();
+        if (style & 24 && !name[4].isEmpty()) text += (style & 8 ? QStringLiteral(" ") : QStringLiteral(", ")) + name[4];
+        return text;
+    };
+    for (int style = 0; style < 24; ++style)
+        if (const auto text = styled(old, style); !text.isEmpty() && text == current.simplified()) return styled(next, style);
+    return {};
+}
+
 Property newPhone(int label, const QString& value, bool version4, const QStringList& additionalTypes = {})
 {
     static const char* types[] = {"work", "home", "fax", "", "", "main-number", "pager", "cell"};
@@ -395,6 +418,7 @@ QByteArray encodeVCard(const PimRecord& record, const QString& stableUid,
     }
     const bool nameChanged = field(record, "firstName") != field(previous, "firstName") ||
                              field(record, "lastName") != field(previous, "lastName");
+    const auto previousNames = card.value(QStringLiteral("N"));
     if (nameChanged || current.isEmpty()) {
         auto names = splitValue(card.value(QStringLiteral("N")), ';');
         while (names.size() < 5) names.append(QString{});
@@ -408,6 +432,15 @@ QByteArray encodeVCard(const PimRecord& record, const QString& stableUid,
     const auto newName = displayName(record);
     if (current.isEmpty() || previousName.isEmpty() || (previousName == displayName(previous) && previousName != newName))
         card.set(QStringLiteral("FN"), encoded(newName.isEmpty() ? QStringLiteral("Unnamed contact") : newName));
+    if (nameChanged && !current.isEmpty()) {
+        // Evolution lists contacts by its own copy of the name.
+        for (const auto& property : {QStringLiteral("FN"), QStringLiteral("X-EVOLUTION-FILE-AS")}) {
+            const auto shown = decoded(card.value(property));
+            if (property == QStringLiteral("FN") && shown != previousName) continue;  // Already changed above.
+            const auto next = renamed(shown, previousNames, card.value(QStringLiteral("N")));
+            if (!next.isEmpty()) card.set(property, encoded(next));
+        }
+    }
 
     if (field(record, "company") != field(previous, "company")) {
         auto parts = splitValue(card.value(QStringLiteral("ORG")), ';');

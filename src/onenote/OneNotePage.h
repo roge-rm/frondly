@@ -14,6 +14,8 @@ class OneNotePage : public QWidget {
 public:
     explicit OneNotePage(QWidget* parent = nullptr);
     ~OneNotePage() override;
+    bool busy() const { return worker; }
+    void stop();  // Asks the work to stop without waiting.
 
 private:
     void refreshSections();

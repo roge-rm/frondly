@@ -8,6 +8,7 @@
 
 #include "DeviceConnection.h"
 
+class QComboBox;
 class QWidget;
 namespace frondSync { class SyncLibrary; }
 
@@ -21,9 +22,24 @@ struct SavedDevice {
 };
 
 QList<SavedDevice> loadDevices(const QString& syncRoot);
+// Moves a damaged device list to another name beside it, so a new one can be saved. Returns what to tell the user,
+// or nothing if the list is fine.
+QString setAsideDamagedDevices(const QString& syncRoot);
 enum class DeviceChange { add, edit, remove, rememberSync };
 std::optional<QList<SavedDevice>> changeDevices(const QString& syncRoot, const SavedDevice& device, DeviceChange change);
 std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncRoot, const SavedDevice* existing);
+
+struct SerialPort {
+    QString name, description;
+    bool usb{};
+};
+// USB ports first and built-in ones without a description last.
+void sortSerialPorts(QList<SerialPort>& ports);
+// Fills the list and keeps the current choice, plugged in or not.
+void fillSerialPorts(QComboBox* box, QList<SerialPort> ports, const QString& current);
+// The port's name, also when it was typed in.
+QString chosenSerialPort(const QComboBox* box);
+
 QString deviceConnectionName(DeviceConnection::Mode mode);
 
 QString deviceProfileName(frondSync::SyncLibrary& library, const SavedDevice& device);

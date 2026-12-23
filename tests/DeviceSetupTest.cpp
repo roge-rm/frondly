@@ -1,9 +1,18 @@
-#include <QCoreApplication>
+#include <QApplication>
+#include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QDir>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLabel>
+#include <QLineEdit>
+#include <QLockFile>
+#include <QPushButton>
 #include <QTemporaryDir>
+#include <QTimer>
 
 #include "DeviceSetup.h"
 #include "sync/SyncStore.h"
@@ -69,6 +78,35 @@ bool savedDevices(const QString& root) {
     return QFile::remove(file.fileName());
 }
 
+bool damagedDevices(const QString& root) {
+    CHECK(setAsideDamagedDevices(root).isEmpty());
+    const auto write = [&](const QByteArray& text) {
+        QFile file(root + "/devices.json");
+        return file.open(QIODevice::WriteOnly) && file.write(text) == text.size();
+    };
+    const auto kept = [&] { return QDir(root).entryList({"devices-damaged-*.json"}, QDir::Files); };
+    CHECK(write(oldFile(1, 77)) && setAsideDamagedDevices(root).isEmpty() && loadDevices(root).size() == 1 && kept().isEmpty());
+    const auto device = loadDevices(root)[0];
+
+    const auto cut = oldFile(1, 77).chopped(20);
+    CHECK(write(cut) && loadDevices(root).isEmpty());
+    // Nothing is saved over it.
+    CHECK(!changeDevices(root, device, DeviceChange::add));
+    CHECK(setAsideDamagedDevices(root).contains(kept().value(0)) && kept().size() == 1);
+    QFile file(root + '/' + kept()[0]);
+    CHECK(file.open(QIODevice::ReadOnly) && file.readAll() == cut);
+    CHECK(changeDevices(root, device, DeviceChange::add) && loadDevices(root).size() == 1);
+
+    // Another one in the same second gets its own name.
+    CHECK(write("{}") && !setAsideDamagedDevices(root).isEmpty() && write("") && !setAsideDamagedDevices(root).isEmpty());
+    CHECK(kept().size() == 3 && !QFile::exists(root + "/devices.json"));
+
+    // A list from a newer version stays where it is.
+    CHECK(write(R"({"version":2,"devices":[]})") && !setAsideDamagedDevices(root).isEmpty());
+    CHECK(kept().size() == 3 && QFile::exists(root + "/devices.json"));
+    return QFile::remove(root + "/devices.json");
+}
+
 bool expected(const QString& root) {
     std::string error;
     frondSync::SyncLibrary library;
@@ -107,6 +145,142 @@ bool expected(const QString& root) {
     return true;
 }
 
+bool changes(const QString& root) {
+    SavedDevice first;
+    first.id = "one";
+    first.name = "First";
+    first.mode = Mode::palmSerial;
+    first.serialPort = "ttyUSB0";
+    first.profileId = 1;
+    first.profilePcId = 77;
+    auto second = first;
+    second.id = "two";
+    second.name = "Second";
+    CHECK(!changeDevices(root, first, DeviceChange::edit) && !changeDevices(root, first, DeviceChange::remove));
+    CHECK(changeDevices(root, first, DeviceChange::add) && changeDevices(root, second, DeviceChange::add));
+    CHECK(!changeDevices(root, first, DeviceChange::add) && loadDevices(root).size() == 2);
+
+    // A handheld is remembered without a sync time, and an older time doesn't replace a newer one.
+    first.handheld = dan;
+    CHECK(changeDevices(root, first, DeviceChange::rememberSync));
+    CHECK(loadDevices(root)[0].handheld.key == dan.key && !loadDevices(root)[0].lastSync.isValid());
+    const auto time = QDateTime::fromString("2026-12-02T10:00:00Z", Qt::ISODate);
+    first.lastSync = time;
+    CHECK(changeDevices(root, first, DeviceChange::rememberSync) && loadDevices(root)[0].lastSync == time);
+    first.lastSync = time.addDays(-1);
+    CHECK(changeDevices(root, first, DeviceChange::rememberSync) && loadDevices(root)[0].lastSync == time);
+    first.lastSync = {};
+    CHECK(changeDevices(root, first, DeviceChange::rememberSync) && loadDevices(root)[0].lastSync == time);
+
+    // The connection was changed in another window during the sync.
+    auto moved = first;
+    moved.serialPort = "ttyUSB1";
+    CHECK(changeDevices(root, moved, DeviceChange::edit) && !loadDevices(root)[0].lastSync.isValid());
+    first.lastSync = time;
+    CHECK(!changeDevices(root, first, DeviceChange::rememberSync) && !loadDevices(root)[0].lastSync.isValid());
+
+    {
+        QLockFile lock(root + "/devices.json.lock");
+        CHECK(lock.tryLock(0) && !changeDevices(root, second, DeviceChange::remove) && loadDevices(root).size() == 2);
+    }
+    CHECK(changeDevices(root, first, DeviceChange::remove) && loadDevices(root).size() == 1 && loadDevices(root)[0].id == "two");
+    CHECK(!changeDevices(root, first, DeviceChange::rememberSync));
+
+    // One bad row makes the whole list damaged, so nothing is dropped from it without a word.
+    QFile file(root + "/devices.json");
+    CHECK(file.open(QIODevice::ReadOnly));
+    const auto good = QJsonDocument::fromJson(file.readAll()).object().value("devices")[0].toObject();
+    file.close();
+    const auto rejected = [&](const char* key, const QJsonValue& value) {
+        auto bad = good;
+        bad.insert("id", "three");
+        bad.insert(QLatin1String(key), value);
+        if (!file.open(QIODevice::WriteOnly)) return false;
+        file.write(QJsonDocument(QJsonObject{{"version", 1}, {"devices", QJsonArray{good, bad}}}).toJson());
+        file.close();
+        return loadDevices(root).isEmpty() && !changeDevices(root, first, DeviceChange::add);
+    };
+    CHECK(rejected("id", "two") && rejected("id", "") && rejected("name", "") && rejected("mode", "usb") && rejected("profileId", 0));
+    CHECK(!rejected("name", "Third") && loadDevices(root).size() == 2);
+    return QFile::remove(root + "/devices.json");
+}
+
+bool serialPorts() {
+    const QList<SerialPort> ports{{"ttyS10", {}, false}, {"ttyS4", {}, false}, {"ttyAMA0", {}, false},
+                                  {"ttyS2", "Palm cradle", false}, {"ttyUSB10", "FT232R", true}, {"ttyUSB2", {}, true}};
+    QComboBox box;
+    box.setEditable(true);
+    fillSerialPorts(&box, ports, {});
+    QStringList names, labels;
+    for (int i = 0; i < box.count(); ++i) {
+        names << box.itemData(i).toString();
+        labels << box.itemText(i);
+    }
+    CHECK(names == QStringList({"ttyUSB2", "ttyUSB10", "ttyAMA0", "ttyS2", "ttyS4", "ttyS10"}));
+    CHECK(labels[0] == "ttyUSB2" && labels[1] == "ttyUSB10 (FT232R)" && labels[4] == "ttyS4 (Built-in serial port)");
+    CHECK(chosenSerialPort(&box) == "ttyUSB2");
+    fillSerialPorts(&box, ports, "ttyS4");
+    CHECK(box.currentIndex() == 4 && chosenSerialPort(&box) == "ttyS4");
+    // Unplugged or typed in.
+    fillSerialPorts(&box, ports, "ttyUSB7");
+    CHECK(chosenSerialPort(&box) == "ttyUSB7");
+    box.setCurrentText(" ttyS10 ");
+    CHECK(chosenSerialPort(&box) == "ttyS10");
+    return true;
+}
+
+bool dialogErrors(const QString& root) {
+    bool passed = false;
+    const auto steps = [&] {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        CHECK(dialog);
+        auto* error = dialog->findChild<QLabel*>("deviceSetupError");
+        auto* save = dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save);
+        save->click();
+        CHECK(error->isVisible());
+        dialog->findChild<QLineEdit*>("deviceName")->setText("Palm");
+        CHECK(!error->isVisible());
+        dialog->findChild<QComboBox*>("deviceFamily")->setCurrentIndex(1);
+        save->click();
+        CHECK(error->isVisible());
+        dialog->findChild<QComboBox*>("deviceFamily")->setCurrentIndex(0);
+        CHECK(!error->isVisible());
+        return true;
+    };
+    QTimer::singleShot(0, [&] {
+        passed = steps();
+        if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) dialog->reject();
+    });
+    CHECK(!configureDevice(nullptr, root, nullptr));
+    return passed;
+}
+
+// A saved port that isn't plugged in stays through Refresh and Save.
+bool savedPort(const QString& root) {
+    std::string error;
+    frondSync::SyncLibrary library;
+    CHECK(library.Open(root.toStdString(), error));
+    const auto home = library.FindProfile("Home");
+    frondSync::SyncProfile store;
+    CHECK(home && store.Open(library.ProfilePath(*home), error));
+    SavedDevice device;
+    device.id = "one";
+    device.name = "My Palm";
+    device.mode = Mode::palmSerial;
+    device.serialPort = "ttyUSB77";
+    device.profileId = home->id;
+    device.profilePcId = store.PcId();
+    QTimer::singleShot(0, [] {
+        auto* dialog = QApplication::activeModalWidget();
+        for (auto* button : dialog->findChildren<QPushButton*>())
+            if (button->text() == "Refresh ports") button->click();
+        dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+    });
+    const auto saved = configureDevice(nullptr, root, &device);
+    CHECK(saved && saved->serialPort == "ttyUSB77");
+    return true;
+}
+
 bool question() {
     CHECK(handheldQuestionText("My Palm", "Home", dan, {"palm:00005678:Sam", "Sam"})
               .startsWith("My Palm syncs with “Dan”, but “Sam” connected."));
@@ -120,7 +294,12 @@ bool question() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    QCoreApplication app(argc, argv);
+    QApplication app(argc, argv);
     QTemporaryDir data;
-    return data.isValid() && savedDevices(data.path()) && expected(data.path()) && question() ? 0 : 1;
+    if (!data.isValid() || !savedDevices(data.path()) || !damagedDevices(data.path()) || !changes(data.path()) || !serialPorts()) return 1;
+    if (!expected(data.path()) || !question() || !dialogErrors(data.path())) return 1;
+#ifdef FRONDLY_SERIAL
+    if (!savedPort(data.path())) return 1;
+#endif
+    return 0;
 }

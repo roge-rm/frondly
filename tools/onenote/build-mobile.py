@@ -40,6 +40,7 @@ def build(source: Path, upstream: Path, output: Path) -> None:
         imports = (
             "LoadLibraryW", "GetProcAddressW", "CreateFileW", "ReadFile", "WriteFile",
             "CloseHandle", "GetLastError", "MoveFileW", "GetCommandLineW",
+            "FindFirstFileW", "FindNextFileW", "FindClose", "DeleteFileW",
         )
         (work / "coredll.def").write_text("LIBRARY coredll.dll\nEXPORTS\n" + "\n".join(imports))
         run("llvm-dlltool-19", "-m", "arm", "-d", "coredll.def", "-l", "coredll.lib")

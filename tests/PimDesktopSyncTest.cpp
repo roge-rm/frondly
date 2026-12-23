@@ -1,4 +1,5 @@
 #include <QCoreApplication>
+#include <QDirIterator>
 #include <QHash>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -405,9 +406,9 @@ struct StoreSync : SlotSync {
         std::string error;
         EXPECT(local.DeletePimRecord(record.id, record.revision, error));
     }
-    Outcome apply(const Choices& choices = {}, bool deletions = false, Status expected = Status::ok) {
+    Outcome apply(const Choices& choices = {}, bool deletions = false, Status expected = Status::ok, bool allowLarge = true) {
         Outcome outcome;
-        const auto error = applySync(profile, source, store, deletions, preview(deletions).ticket, outcome, choices);
+        const auto error = applySync(profile, source, store, deletions, preview(deletions).ticket, outcome, choices, allowLarge);
         if (error.status != expected) std::cerr << error.message.toStdString() << '\n';
         EXPECT(error.status == expected);
         return outcome;
@@ -542,6 +543,231 @@ void testFailedDeletes() {
     EXPECT(sync.preview().links == 1 && sync.apply().completed == 1 && sync.settled(true));
 }
 
+void testLargeDeletions() {
+    StoreProvider store(PimKind::contacts);
+    StoreSync sync(store);
+    QStringList names;
+    for (int i = 0; i < 100; ++i) {
+        names << "Contact " + QString::number(i);
+        sync.add({{"firstName", names.last().toStdString()}});
+    }
+    sync.apply();
+    const auto idOf = [&](const QString& name) {
+        for (auto it = store.texts.cbegin(); it != store.texts.cend(); ++it)
+            if (it->contains("FN:" + name.toUtf8() + "\r\n")) return it.key();
+        return QString{};
+    };
+    const auto all = store.texts;
+    for (int i = 0; i < 19; ++i) store.texts.remove(idOf(names[i]));
+    auto shown = sync.preview(true);
+    EXPECT(shown.linked == 100 && shown.deletions == 19 && !largeDeletion(shown, {}));
+    store.texts.remove(idOf(names[19]));
+    shown = sync.preview(true);
+    EXPECT(largeDeletion(shown, {}).local == 20 && !largeDeletion(shown, {}).desktop);
+
+    // An empty list. Everything else in the sync still goes ahead.
+    store.texts.clear();
+    sync.change("Contact 5", "note", "Edited");
+    sync.add({{"firstName", "New"}});
+    shown = sync.preview(true);
+    EXPECT(shown.sourceEmpty && shown.conflicts.size() == 1 && largeDeletion(shown, {}).local == 99);
+    EXPECT(largeDeletion(shown, {{shown.conflicts[0].key, Choice::keepDesktop}}).local == 100);
+    EXPECT(largeDeletion(shown, {{shown.conflicts[0].key, Choice::keepFrondly}}).local == 99);
+    auto outcome = sync.apply({}, true, Status::ok, false);
+    EXPECT(outcome.kept == 99 && outcome.completed == 1 && sync.count() == 101 && store.texts.size() == 1);
+    outcome = sync.apply({{shown.conflicts[0].key, Choice::keepDesktop}}, true, Status::ok, false);
+    EXPECT(outcome.kept == 100 && !outcome.completed && sync.count() == 101);
+    // The list comes back and nothing is lost.
+    for (const auto& [id, text] : all.asKeyValueRange()) store.texts[id] = text;
+    EXPECT(!sync.preview(true).deletions && sync.apply({}, true).completed == 1 && sync.settled(true));
+
+    // The same the other way round.
+    for (int i = 0; i < 30; ++i) sync.remove(qPrintable(names[i]));
+    EXPECT(largeDeletion(sync.preview(true), {}).desktop == 30);
+    outcome = sync.apply({}, true, Status::ok, false);
+    EXPECT(outcome.kept == 30 && !outcome.completed && store.texts.size() == 101);
+    outcome = sync.apply({}, true);
+    EXPECT(!outcome.kept && outcome.completed == 30 && store.texts.size() == 71 && sync.settled(true));
+
+    // A few records. One of four isn't asked about, the only one left in an empty list is.
+    StoreProvider small(PimKind::contacts);
+    StoreSync few(small);
+    for (const char* name : {"A", "B", "C", "D"}) few.add({{"firstName", name}});
+    few.apply();
+    small.texts.remove(small.texts.firstKey());
+    EXPECT(!largeDeletion(few.preview(true), {}) && few.apply({}, true, Status::ok, false).completed == 1);
+    small.texts.clear();
+    EXPECT(largeDeletion(few.preview(true), {}).local == 3 && !largeDeletion(few.preview(), {}));
+    EXPECT(few.apply({}, true, Status::ok, false).kept == 3 && few.count() == 3);
+    EXPECT(few.apply({}, true).completed == 3 && few.count() == 0 && few.settled(true));
+}
+
+// The server gives a record a new revision and the details stay the same.
+void testRevisionOnly() {
+    StoreProvider store(PimKind::contacts);
+    StoreSync sync(store);
+    for (const char* name : {"A", "B", "C", "D", "E", "F"}) sync.add({{"firstName", name}});
+    sync.apply();
+    const auto idOf = [&](const QByteArray& name) {
+        for (auto it = store.texts.cbegin(); it != store.texts.cend(); ++it) if (it->contains("FN:" + name + "\r\n")) return it.key();
+        return QString{};
+    };
+    for (auto& revision : store.revisions) ++revision;
+    EXPECT(sync.settled(true));
+    sync.remove("A");
+    EXPECT(!sync.preview().hasChanges());
+    auto shown = sync.preview(true);
+    EXPECT(shown.deletions == 1 && itemNamed(shown, "A").reason == "The desktop has a newer version with the same details.");
+    EXPECT(sync.apply({}, true).completed == 1 && idOf("A").isEmpty() && sync.settled(true));
+
+    // Changed again just before the delete arrives.
+    sync.remove("B");
+    store.writing = [&](const WriteRequest& request) { ++store.revisions[request.id]; };
+    EXPECT(sync.apply({}, true).skipped.size() == 1 && !idOf("B").isEmpty());
+    store.writing = {};
+    EXPECT(sync.apply({}, true).completed == 1 && idOf("B").isEmpty());
+
+    // A change to the details still needs a choice.
+    sync.remove("C");
+    store.card(idOf("C"), "C", "NOTE:Edited\r\n");
+    shown = sync.preview(true);
+    EXPECT(!shown.hasChanges() && shown.conflicts.size() == 1);
+
+    // A delete that was discarded can be sent after the revision changed.
+    sync.remove("D");
+    store.faults["D"] = {Status::unconfirmed, false};
+    sync.apply({}, true);
+    store.faults.clear();
+    sync.apply({{itemNamed(sync.preview(true), "D").key, Choice::discard}}, true);
+    ++store.revisions[idOf("D")];
+    EXPECT(sync.apply({{itemNamed(sync.preview(true), "D").key, Choice::retry}}, true).completed == 1 && idOf("D").isEmpty());
+}
+
+void copyFolder(const QString& from, const QString& to) {
+    QDirIterator files(from, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
+    while (files.hasNext()) {
+        const auto path = files.next();
+        const auto copy = to + path.mid(from.size());
+        EXPECT(QDir().mkpath(QFileInfo(copy).path()) && QFile::copy(path, copy));
+    }
+}
+
+void testLedgerWrites() {
+    const std::string owner = "frondly:desktop-pim", whole = "state-v1";
+    const auto numbered = [](int index) { return "state-v1-change-" + std::to_string(index); };
+    // Stopped dead at the third create, before it arrived, after it arrived or once it was refused.
+    enum { missing, arrived, refused };
+    for (const int state : {missing, arrived, refused}) {
+        StoreProvider store(PimKind::contacts);
+        StoreSync sync(store);
+        for (const char* name : {"A", "B", "C", "D", "E"}) sync.add({{"firstName", name}});
+        store.card("desktop", "Desktop");
+        QTemporaryDir crash;
+        QMap<QString, QByteArray> texts;
+        QMap<QString, int> revisions;
+        std::string base;
+        int writes = 0;
+        if (state == refused) store.faults["C"] = {Status::rejected, false};
+        store.writing = [&](const WriteRequest& request) {
+            ++writes;
+            // Each request is on disk before it is sent, without writing the whole ledger again.
+            const auto ledger = sync.local.DeviceValue(owner, whole);
+            if (writes == 1) base = ledger;
+            EXPECT(ledger == base);
+            std::string last;
+            for (int i = 0; !sync.local.DeviceValue(owner, numbered(i)).empty(); ++i) last = sync.local.DeviceValue(owner, numbered(i));
+            const auto pending = QJsonDocument::fromJson(QByteArray::fromStdString(last)).object()
+                .value("link").toObject().value("pending").toObject();
+            EXPECT(pending.value("operation").toString() == "create" && pending.value("createKey").toString() == request.createKey);
+            if (writes != (state == refused ? 4 : 3)) return;
+            copyFolder(sync.root.path(), crash.path());
+            texts = store.texts;
+            revisions = store.revisions;
+            if (state != arrived) return;
+            QString error;
+            texts["made-" + request.createKey] = store.encode(request.record, {}, error);
+            revisions["made-" + request.createKey] = 1;
+        };
+        EXPECT(sync.apply().completed == (state == refused ? 5 : 6) && writes == 5);
+        EXPECT(sync.local.DeviceValue(owner, numbered(0)).empty() && sync.local.DeviceValue(owner, whole) != base);
+        store.writing = {};
+        store.faults.clear();
+
+        store.texts = texts;
+        store.revisions = revisions;
+        const Profile copy{crash.path(), sync.profile.id, {}};
+        Preview shown;
+        check(previewSync(copy, sync.source, store, false, shown));
+        EXPECT(shown.conflicts.isEmpty() && !shown.skipped && shown.toFrondly == 1);
+        EXPECT(shown.links == (state == arrived ? 1 : 0) && shown.toDesktop == (state == arrived ? 2 : 3));
+        Outcome outcome;
+        check(applySync(copy, sync.source, store, false, shown.ticket, outcome));
+        EXPECT(store.texts.size() == 6);
+        check(previewSync(copy, sync.source, store, false, shown));
+        EXPECT(!shown.hasChanges() && !shown.skipped && store.texts.size() == 6);
+    }
+
+    // 0.5.0 saves the whole ledger without the name, so changes from before that don't count.
+    StoreProvider store(PimKind::contacts);
+    StoreSync sync(store);
+    sync.add({{"firstName", "A"}});
+    sync.apply();
+    std::string error;
+    auto ledger = QJsonDocument::fromJson(QByteArray::fromStdString(sync.local.DeviceValue(owner, whole))).object();
+    EXPECT(ledger.value("version").toInt() == 1 && ledger.value("links").toObject().size() == 1);
+    const auto change = [&](const QString& name) {
+        return QJsonDocument(QJsonObject{{"journal", name}, {"record", "1"}, {"link", QJsonObject{}}}).toJson().toStdString();
+    };
+    const auto journal = ledger.take("journal").toString();
+    EXPECT(!journal.isEmpty() && sync.local.SetDeviceValue(owner, numbered(0), change(journal), &error));
+    EXPECT(sync.preview().links == 1);
+    EXPECT(sync.local.SetDeviceValue(owner, whole, QJsonDocument(ledger).toJson().toStdString(), &error) && sync.settled());
+    sync.change("A", "note", "Edited");
+    EXPECT(sync.apply().completed == 1 && sync.settled() && sync.local.DeviceValue(owner, numbered(0)).empty());
+    EXPECT(sync.local.SetDeviceValue(owner, numbered(0), "{", &error));
+    Preview shown;
+    EXPECT(previewSync(sync.profile, sync.source, store, false, shown).status == Status::failed);
+}
+
+void testDisplayNames() {
+    const auto edited = [](const QByteArray& names, const QByteArray& shown, const char* first, const char* last,
+                           const QByteArray& property = "FN") {
+        const auto text = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:one\r\nN:" + names + "\r\n" +
+            (property == "FN" ? QByteArray{} : QByteArray("FN:Custom\r\n")) + property + ':' + shown + "\r\nEND:VCARD\r\n";
+        PimRecord record;
+        QString error;
+        EXPECT(decodeVCard(text, record, error));
+        record.fields["firstName"] = first;
+        record.fields["lastName"] = last;
+        const auto next = QString::fromUtf8(encodeVCard(record, {}, text, error));
+        return next.section("\r\n" + property + ':', 1).section("\r\n", 0, 0);
+    };
+    EXPECT(edited("Smith;John;Quinn;;", "John Quinn Smith", "Jon", "Smith") == "Jon Quinn Smith");
+    EXPECT(edited("Smith;John;Quinn;;", "John Smith", "John", "Jones") == "John Jones");
+    EXPECT(edited("Smith;John;Quinn,Lee;Dr.;Jr.", "Dr. John Quinn Lee Smith\\, Jr.", "John", "Jones") == "Dr. John Quinn Lee Jones\\, Jr.");
+    EXPECT(edited("Smith;John;Quinn;;", "Smith\\, John Quinn", "Jon", "Jones") == "Jones\\, Jon Quinn");
+    EXPECT(edited("Smith;John;Quinn;;", "Smith\\, John", "Jon", "Smith", "X-EVOLUTION-FILE-AS") == "Smith\\, Jon");
+    // A name the user made up stays.
+    EXPECT(edited("Smith;John;Quinn;;", "Smitty", "Jon", "Smith") == "Smitty");
+}
+
+void testMemoTitles() {
+    const auto edited = [](const QByteArray& summary, const char* text) {
+        const auto current = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VJOURNAL\r\nUID:memo\r\n" + summary +
+            "DESCRIPTION:Shopping\\nMilk\r\nEND:VJOURNAL\r\nEND:VCALENDAR\r\n";
+        PimRecord record;
+        QString error;
+        EXPECT(decodeICalendar(current, PimKind::memos, record, error) && record.fields.at("text") == "Shopping\nMilk");
+        record.fields["text"] = text;
+        const auto next = QString::fromUtf8(encodeICalendar(record, {}, current, error));
+        return next.contains("SUMMARY:") ? next.section("SUMMARY:", 1).section("\r\n", 0, 0) : QString{};
+    };
+    EXPECT(edited("SUMMARY:Shopping\r\n", "Groceries\nMilk") == "Groceries");
+    EXPECT(edited("SUMMARY:Shopping\r\n", "Shopping\nEggs") == "Shopping");
+    EXPECT(edited("SUMMARY:My title\r\n", "Groceries\nMilk") == "My title");
+    EXPECT(edited({}, "Groceries\nMilk") == "Groceries");
+}
+
 void testDiscard() {
     for (const bool knowsIds : {true, false}) {
         StoreProvider store(PimKind::contacts);
@@ -645,8 +871,13 @@ void testDiscardedCreate() {
         store.writing = [&](const WriteRequest& request) {
             sent << request;
             // A crash during the write can't lose the key.
-            const auto saved = QString::fromStdString(sync.local.DeviceValue("frondly:desktop-pim", "state-v1"));
-            EXPECT(saved.contains(request.createKey));
+            auto saved = sync.local.DeviceValue("frondly:desktop-pim", "state-v1");
+            for (int i = 0;; ++i) {
+                const auto change = sync.local.DeviceValue("frondly:desktop-pim", "state-v1-change-" + std::to_string(i));
+                if (change.empty()) break;
+                saved += change;
+            }
+            EXPECT(QString::fromStdString(saved).contains(request.createKey));
         };
         const auto note = [&](qsizetype index) { return sent.at(index).record.fields.at("note"); };
         store.faults["Maybe"] = {Status::unconfirmed, false};
@@ -1683,6 +1914,11 @@ int main(int argc, char** argv) {
     testGuests();
     testFailedWrites();
     testFailedDeletes();
+    testLargeDeletions();
+    testRevisionOnly();
+    testLedgerWrites();
+    testDisplayNames();
+    testMemoTitles();
     testDiscard();
     testDiscardedCreate();
     testReadErrors();

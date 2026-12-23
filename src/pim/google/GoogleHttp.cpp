@@ -55,9 +55,10 @@ HttpReply exchange(const HttpRequest& request)
     deadline.setSingleShot(true);
     QObject::connect(&deadline, &QTimer::timeout, reply, &QNetworkReply::abort);
     deadline.start(30000);
+    const auto cancelled = [&] { return !request.finish && QThread::currentThread()->isInterruptionRequested(); };
     QTimer interruption;
-    QObject::connect(&interruption, &QTimer::timeout, reply, [reply] {
-        if (QThread::currentThread()->isInterruptionRequested()) reply->abort();
+    QObject::connect(&interruption, &QTimer::timeout, reply, [reply, cancelled] {
+        if (cancelled()) reply->abort();
     });
     interruption.start(200);
     QObject::connect(reply, &QNetworkReply::readyRead, &loop, read);
@@ -65,7 +66,7 @@ HttpReply exchange(const HttpRequest& request)
     if (!reply->isFinished()) loop.exec(QEventLoop::ExcludeUserInputEvents);
     read();
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    const bool interrupted = QThread::currentThread()->isInterruptionRequested();
+    const bool interrupted = cancelled();
     const auto error = reply->error();
     const bool unsent = error == QNetworkReply::ConnectionRefusedError || error == QNetworkReply::HostNotFoundError ||
         error == QNetworkReply::SslHandshakeFailedError || error == QNetworkReply::ProxyConnectionRefusedError ||

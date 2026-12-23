@@ -434,7 +434,20 @@
      info.partner = Get32(data.data() + pos + 12);
      pos += 20;
      for (unsigned i = 0; i < 2; ++i) {
-@@ -284,7 +289,7 @@
+@@ -265,7 +270,11 @@
+     server.Stop();
+     for (auto& pipe : open) pipe->Close();
+     for (auto& thread : threads) thread.join();
+-    if (!server.LastError().empty()) profile.Log(key, "ActiveSync: Pocket Outlook: " + server.LastError());
++    if (!server.LastError().empty()) {
++        profile.Log(key, "ActiveSync: Pocket Outlook: " + server.LastError());
++        if (const auto check = CurrentHandheldCheck(); failure.empty() && check.leftOut)
++            check.leftOut("Pocket Outlook: " + server.LastError(), false);
++    }
+     if (!failure.empty()) throw std::runtime_error(failure);
+     std::string error;
+     if (!server.FinishActions(error)) throw std::runtime_error(error);
+@@ -284,7 +293,7 @@
          status = {};
          status.syncs = count;
          status.state = SyncStatus::State::syncing;
@@ -443,7 +456,7 @@
          status.stage = "connecting";
      });
      running = true;
-@@ -341,8 +346,11 @@
+@@ -341,8 +350,11 @@
          // machine cannot send files into an arbitrary profile.
          const auto machine = options.machineKey.empty() ? std::string() : MachineDeviceKey(options.machineKey);
          const auto assigned = library.FindAssignment(machine);
@@ -457,7 +470,7 @@
          if (!chosen) throw std::runtime_error("Assign a sync profile to this device first.");
          ProfileSyncLock lock;
          if (!lock.Acquire(library.Root(), chosen->id, error)) throw std::runtime_error(error);
-@@ -351,10 +359,26 @@
+@@ -351,10 +363,26 @@
              throw std::runtime_error("The sync profile changed.");
          SyncProfile profile;
          if (!profile.Open(library.ProfilePath(*confirmed), error)) throw std::runtime_error(error);
@@ -484,11 +497,14 @@
  
          const auto current = library.FindAssignment(key);
          if (assigned && (!current || current->profileId != assigned->profileId))
-@@ -373,11 +397,11 @@
+@@ -373,11 +401,14 @@
              connected.generation = made->generation;  // so FinishAssignment after pairing finds the new row
          }
          manager.Update([&](SyncStatus& status) { status.profile = confirmed->name; });
 +        if (check.assigned) check.assigned({key, deviceName});
++        const auto leftOut = [&](const std::string& text) {
++            if (check.leftOut) check.leftOut(text, false);
++        };
  
          // A device that has never chosen gets a partnership on its first sync, as desktop
          // ActiveSync's setup does; without one the guest's ActiveSync shows no sync at all.
@@ -498,7 +514,7 @@
          auto pairing = profile.ActiveSyncPairing(key);
          bool partnershipMissing = false, paired = false, guest = false;
          std::string pairingNote;
-@@ -391,13 +415,16 @@
+@@ -391,13 +422,16 @@
                  pairing = profile.ActiveSyncPairing(key);
              }
          }
@@ -516,7 +532,31 @@
              }
          }
          if (pairing == "requested") {
-@@ -447,7 +474,7 @@
+@@ -413,6 +447,7 @@
+                 if (!automatic || !FrondRapiConnected(client.get())) throw;
+                 pairingNote = "Couldn't set up a desktop partnership: " + std::string(failure.what());
+                 profile.Log(key, "ActiveSync: " + pairingNote);
++                leftOut(pairingNote);
+             }
+         }
+ 
+@@ -425,6 +460,7 @@
+             files = "File exchange failed: " + std::string(failure.what());
+             profile.Log(key, "ActiveSync: " + files);
+             if (!FrondRapiConnected(client.get())) throw std::runtime_error(files);
++            leftOut(files);
+         }
+ 
+         std::string outlook;
+@@ -440,6 +476,7 @@
+                     outlook = "Pocket Outlook sync failed: " + std::string(error.what());
+                     profile.Log(key, "ActiveSync: " + outlook);
+                     if (!FrondRapiConnected(client.get())) throw std::runtime_error(outlook);
++                    leftOut(outlook);
+                 }
+             }
+         }
+@@ -447,7 +484,7 @@
          auto queue = profile.PendingInstalls(key);
          queue.erase(std::remove_if(queue.begin(), queue.end(), [](const auto& item) { return item.target != "cab"; }), queue.end());
          int sent = 0;
@@ -556,7 +596,13 @@
  
      Session(PacketLink& link, const SyncOptions& options, SyncManager& manager, Transport transport)
          : link(link),
-@@ -83,15 +90,19 @@
+@@ -80,18 +87,25 @@
+     void Log(const std::string& text) {
+         if (profile.IsOpen()) profile.Log(result.deviceKey, text);
+     }
++    void LeftOut(const std::string& text, bool backupOnly = false) {
++        if (const auto check = CurrentHandheldCheck(); check.leftOut) check.leftOut(text, backupOnly);
++    }
      bool CloseDbEx() const { return (sys.romVersion >> 24) >= 3; }
  
      // Picks the profile and device key, making the user on a new handheld.
@@ -578,7 +624,7 @@
              chosen = library.FindProfile(options.profile);
              if (!chosen) {
                  ProfileInfo made;
-@@ -115,7 +126,28 @@
+@@ -115,7 +129,28 @@
              throw Failure("The sync profile was changed");
          info = *current;
          if (!profile.Open(library.ProfilePath(info), error)) throw Failure(error);
@@ -607,7 +653,7 @@
          if (newUser) {
              // A new or hard-reset handheld: name it and give it an ID, as Palm Desktop does
              // once the user picks a name.
-@@ -135,6 +167,7 @@
+@@ -135,6 +170,7 @@
              assignment.userId = user.userId;
              if (!library.RememberAssignmentUser(assignment, error)) throw Failure(error);
          }
@@ -615,7 +661,7 @@
          result.fast = user.lastSyncPc == profile.PcId() && !assignment.slowNext && !newUser;
          manager.Update([&](SyncStatus& s) { s.profile = info.name, s.user = user.name; });
          Log(std::string(newUser ? "New user " : "HotSync with ") + user.name + " over " + TransportName(transport) +
-@@ -304,8 +337,13 @@
+@@ -304,8 +340,13 @@
              return SaveRecovery(*existing, original, source, why);
          };
          if (!RunPalmConduits(dlp, library.ProfilePath(info), result.deviceKey, user, stop, wasFast, recovery,
@@ -626,12 +672,12 @@
 +            if (!conduits.empty() || !link.error.empty()) throw Failure(error);
 +            conduitProblem = "Palm conduits didn't run: " + error;
 +            Log(conduitProblem);
-+            if (const auto check = CurrentHandheldCheck(); check.leftOut) check.leftOut(conduitProblem);
++            LeftOut(conduitProblem);
 +        }
      }
  
      void Backup() {
-@@ -431,6 +469,24 @@
+@@ -431,6 +472,24 @@
  
  }  // namespace
  
@@ -656,7 +702,7 @@
  HotSyncResult RunHotSync(PacketLink& link, const SyncOptions& options, const std::string& root, Transport transport,
                           SyncManager& manager, const std::atomic<bool>* stop) {
      Session s(link, options, manager, transport);
-@@ -438,7 +494,7 @@
+@@ -438,18 +497,21 @@
          s.Stage("user");
          Must(s.dlp.ReadSysInfo(s.sys), s.dlp, "Reading the handheld's system info");
          Must(s.dlp.ReadUserInfo(s.user), s.dlp, "Reading the handheld's user");
@@ -665,7 +711,12 @@
          s.Install();
          s.SyncPersonalData();
          s.SyncVendorConduits(stop);
-@@ -449,7 +505,8 @@
+         s.Backup();
+         s.Finish();
+         s.result.ok = true;
++        if (s.result.installFailed) s.LeftOut("Not installed: " + std::to_string(s.result.installFailed) + ".");
++        if (s.result.backupFailed) s.LeftOut("Not backed up: " + std::to_string(s.result.backupFailed) + ".", true);
+         s.result.message = "Profile " + s.info.name + ", user " + s.user.name + ": " + std::to_string(s.result.installed) +
                             " installed" + (s.result.installFailed ? " (" + std::to_string(s.result.installFailed) + " failed)" : "") +
                             ", " + std::to_string(s.result.backedUp) + " backed up" +
                             (s.result.backupFailed ? " (" + std::to_string(s.result.backupFailed) + " failed)" : "") +

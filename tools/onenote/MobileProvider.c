@@ -1,3 +1,5 @@
+#include "Leftovers.h"
+
 typedef unsigned int Dword;
 typedef int Bool;
 typedef int Result;
@@ -245,6 +247,7 @@ done:
 
 int autorun(void) {
     if (!read_token()) return 4;
+    clear_leftovers(input_path + sizeof(L"\\Temp\\frondly-note-") / sizeof(Char) - 1);
     Handle invalid = (Handle)-1;
     Handle input = __imp_CreateFileW(input_path, 0x80000000, 1, 0, 3, 0x80, 0);
     if (input == invalid) return 1;

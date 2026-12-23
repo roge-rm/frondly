@@ -18,6 +18,7 @@
 #endif
 
 #include "DeviceConnection.h"
+#include "MobileSimulator.h"
 #include "PalmSimulator.h"
 #include "sync/SyncStore.h"
 
@@ -331,45 +332,6 @@ bool profileChanged() {
     return true;
 }
 
-// Windows Mobile as far as RAPI's version call. Nothing after the question is answered but the partnership question.
-struct Mobile {
-    QTcpSocket control, rapi;
-    QByteArray fromDesktop, calls;
-    int versions{0}, others{0};
-
-    static QByteArray words(std::initializer_list<uint32_t> values) {
-        QByteArray out;
-        for (const auto value : values)
-            for (int shift = 0; shift < 32; shift += 8) out += char(value >> shift);
-        return out;
-    }
-    Mobile() {
-        QObject::connect(&control, &QTcpSocket::connected, [this] { control.write(words({0})); });
-        QObject::connect(&control, &QTcpSocket::readyRead, [this] {
-            fromDesktop += control.readAll();
-            if (fromDesktop == words({3})) {
-                fromDesktop.clear();
-                QByteArray info = QByteArray(16, '\xab') + words({0, 0, 3}) + QByteArray("S\0a\0m\0\0\0", 8) + QByteArray(20, '\0') +
-                                  words({0, 0}) + '\0' + words({0, 0});
-                info.resize(std::max<qsizetype>(info.size(), 70), '\0');
-                control.write(words({4, uint32_t(info.size())}) + info);
-            } else if (fromDesktop == words({5, 4, 1})) {
-                rapi.connectToHost(local, 19990);
-            }
-        });
-        QObject::connect(&rapi, &QTcpSocket::connected, [this] { rapi.write(words({1})); });
-        QObject::connect(&rapi, &QTcpSocket::readyRead, [this] {
-            calls += rapi.readAll();
-            while (calls.size() >= 8 && calls.size() >= 4 + uint8_t(calls[0])) {
-                ++(calls.mid(4, 4) == words({0x43}) ? versions : others);
-                calls.remove(0, 4 + uint8_t(calls[0]));
-                rapi.write(words({8, 0, 1}));
-            }
-        });
-        control.connectToHost(local, 19990);
-    }
-};
-
 bool windowsMobile() {
     TestProfile profile("Pocket");
     const auto before = profile.stored();
@@ -380,7 +342,7 @@ bool windowsMobile() {
         int partnership = 0;
         QObject::connect(&session.connection, &DeviceConnection::partnershipRequested, [&] { ++partnership; });
         CHECK(session.connection.start(DeviceConnection::Mode::activeSync, profile.target(saved), {}, local, local).isEmpty());
-        Mobile mobile;
+        MobileSimulator mobile(19990);
         CHECK(until([&] { return session.questions == 1 || partnership || session.stopped; }));
         CHECK(session.questions == 1 && !partnership);
         CHECK(session.connected.key == guid && session.connected.name == "Sam");
@@ -402,8 +364,95 @@ bool windowsMobile() {
     bool partnership = false;
     QObject::connect(&session.connection, &DeviceConnection::partnershipRequested, [&] { partnership = true; });
     CHECK(session.connection.start(DeviceConnection::Mode::activeSync, profile.target({guid, "Sam"}), {}, local, local).isEmpty());
-    Mobile mobile;
+    MobileSimulator mobile(19990);
     CHECK(until([&] { return partnership; }) && session.questions == 0);
+    return true;
+}
+
+const Handheld mobileHandheld{"winmo:" + QString("ab").repeated(16), "Sam"};
+
+// A whole session as a guest, with and without a problem in the file exchange.
+bool mobileSession() {
+    for (const bool whole : {true, false}) {
+        TestProfile profile(whole ? "Mobile whole" : "Mobile part");
+        CHECK(!frondSync::ActiveSyncFilesFolder(profile.folder.toStdString(), true).empty());
+        Session session;
+        QObject::connect(&session.connection, &DeviceConnection::partnershipRequested,
+                         [] { frondSync::SyncManager::Get().AnswerPartnership(false); });
+        CHECK(session.connection.start(DeviceConnection::Mode::activeSync, profile.target(mobileHandheld), {}, local, local).isEmpty());
+        CHECK(!session.connection.answered() && !session.connection.syncing());
+        MobileSimulator mobile(19990);
+        mobile.failFolder = !whole;
+        CHECK(until([&] { return session.connection.answered(); }));
+        CHECK(until([&] { return session.stopped; }));
+        CHECK(succeeded() && mobile.folders == 1 && mobile.lists == (whole ? 1 : 0));
+        CHECK(session.connection.handheld().key == mobileHandheld.key);
+        const auto leftOut = session.connection.leftOut();
+        CHECK(whole ? leftOut.isEmpty() : leftOut.startsWith("File exchange failed: "));
+    }
+    return true;
+}
+
+// The question left by one session isn't asked on the next Palm listen, and is asked again when the device connects.
+bool stalePartnership() {
+    TestProfile profile("Stale");
+    int asked = 0;
+    const auto connectMobile = [&] {
+        Session session;
+        QObject::connect(&session.connection, &DeviceConnection::partnershipRequested, [&] { ++asked; });
+        CHECK(session.connection.start(DeviceConnection::Mode::activeSync, profile.target(mobileHandheld), {}, local, local).isEmpty());
+        CHECK(!until([&] { return asked > 0; }, 150));
+        MobileSimulator mobile(19990);
+        CHECK(until([&] { return asked > 0; }));
+        mobile.rapi.abort();
+        mobile.control.abort();
+        CHECK(until([&] { return session.stopped; }));
+        return true;
+    };
+    CHECK(connectMobile() && asked == 1);
+    asked = 0;
+    {
+        Session session;
+        QObject::connect(&session.connection, &DeviceConnection::partnershipRequested, [&] { ++asked; });
+        CHECK(session.listen(profile.target()));
+        CHECK(!until([&] { return asked > 0; }, 150));
+        NetworkPalm palm(0x1234, "Dan");
+        CHECK(until([&] { return session.stopped; }) && succeeded() && !asked);
+    }
+    return connectMobile() && asked == 1;
+}
+
+// Stopping in the middle returns at once and reports back when the engine has finished.
+bool stopWithoutWaiting() {
+    TestProfile profile("Stopping");
+    Session session;
+    CHECK(session.listen(profile.target()));
+    CHECK(session.connection.isOpen() && !session.connection.syncing());
+    NetworkPalm palm(0x1234, "Dan");
+    palm.holdAt = frondSync::dlpReadDBList;
+    CHECK(until([&] { return palm.held; }) && session.connection.syncing());
+    QElapsedTimer timer;
+    timer.start();
+    session.connection.requestStop();
+    CHECK(timer.elapsed() < 100 && !session.stopped && session.connection.isOpen());
+    CHECK(!session.connection.start(DeviceConnection::Mode::palmNetwork, profile.target(), {}, local, local).isEmpty());
+    CHECK(until([&] { return session.stopped; }) && failed());
+    CHECK(!session.connection.isOpen() && !session.connection.syncing());
+    session.stopped = false;
+    CHECK(session.listen(profile.target()));
+    NetworkPalm again(0x1234, "Dan");
+    CHECK(until([&] { return session.stopped; }) && succeeded());
+    return true;
+}
+
+bool backupFailure() {
+    TestProfile profile("Backup");
+    Session session;
+    CHECK(session.listen(profile.target()));
+    NetworkPalm palm(0x1234, "Dan");
+    palm.lockedDatabase = true;
+    CHECK(until([&] { return session.stopped; }) && succeeded());
+    CHECK(session.connection.leftOut() == "Not backed up: 1.");
     return true;
 }
 
@@ -510,6 +559,10 @@ int main(int argc, char** argv) {
     run("link lost while asking", stoppedWhileAsking(true));
     run("profile changed while listening", profileChanged());
     run("Windows Mobile", windowsMobile());
+    run("Windows Mobile session", mobileSession());
+    run("partnership question once", stalePartnership());
+    run("stop without waiting", stopWithoutWaiting());
+    run("backup failure", backupFailure());
 #if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
     run("shared cradle", runPalmSerial(sharedCradle));
 #endif

@@ -2,6 +2,8 @@
 
 #include "OneNoteSync.h"
 
+#include <memory>
+
 namespace oneNote {
 
 struct Failure { QString text; };
@@ -44,6 +46,12 @@ public:
     virtual QByteArray read(quint32 oid) = 0;
     virtual bool write(quint32 oid, const QByteArray& expected, const QByteArray& contents) = 0;
 };
+
+// Runs the handheld helper through a Frond RAPI socket. The wait is for each reply from the helper, in milliseconds.
+std::unique_ptr<MobileLink> openMobile(const QString& socket, const QByteArray& helper, int wait = 25000);
+
+// The unlocked sections of the notebooks stored on this computer.
+QList<Section> localSections(DesktopLink& desktop);
 
 void syncSection(DesktopLink& desktop, MobileLink& mobile, const QString& section, const QString& ledgerPath,
                  const Choices& choices, Result& result);

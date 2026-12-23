@@ -1,5 +1,6 @@
 #include "DeviceSetup.h"
 
+#include <QCollator>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDialog>
@@ -15,12 +16,14 @@
 #include <QLineEdit>
 #include <QLockFile>
 
-#include <algorithm>
 #include <QPushButton>
 #include <QSaveFile>
 #include <QSet>
 #include <QUuid>
 #include <QVBoxLayout>
+
+#include <algorithm>
+#include <tuple>
 #ifdef FRONDLY_SERIAL
 #include <QSerialPortInfo>
 #endif
@@ -56,11 +59,15 @@ bool validAddress(const QHostAddress& address) {
            !address.isMulticast() && address != QHostAddress::Broadcast;
 }
 
-std::optional<QList<SavedDevice>> readDevices(const QString& syncRoot) {
+std::optional<QList<SavedDevice>> readDevices(const QString& syncRoot, bool* damaged = nullptr) {
     QFile file(deviceFile(syncRoot));
     if (!file.exists()) return QList<SavedDevice>{};
     if (!file.open(QIODevice::ReadOnly)) return std::nullopt;
-    const auto data = QJsonDocument::fromJson(file.readAll()).object();
+    const auto bytes = file.readAll();
+    if (file.error() != QFileDevice::NoError) return std::nullopt;
+    const auto data = QJsonDocument::fromJson(bytes).object();
+    // A list from a newer Frondly isn't damaged.
+    if (damaged) *damaged = data.value("version").toInt() <= 1;
     if (data.value("version").toInt() != 1 || !data.value("devices").isArray()) return std::nullopt;
 
     QList<SavedDevice> devices;
@@ -87,7 +94,52 @@ std::optional<QList<SavedDevice>> readDevices(const QString& syncRoot) {
     return devices;
 }
 
+bool builtIn(const SerialPort& port) {
+    return !port.usb && port.description.isEmpty() && port.name.startsWith("ttyS");
+}
+
+QString portLabel(const SerialPort& port) {
+    const auto description = builtIn(port) ? QCoreApplication::translate("DeviceSetup", "Built-in serial port") : port.description;
+    return description.isEmpty() ? port.name : QStringLiteral("%1 (%2)").arg(port.name, description);
+}
+
+#ifdef FRONDLY_SERIAL
+QList<SerialPort> serialPorts() {
+    QList<SerialPort> ports;
+    for (const auto& info : QSerialPortInfo::availablePorts()) {
+        auto description = info.description().trimmed();
+        if (description.isEmpty()) description = info.manufacturer().trimmed();
+        ports.append({info.portName(), description, info.hasVendorIdentifier()});
+    }
+    return ports;
+}
+#endif
+
 }  // namespace
+
+void sortSerialPorts(QList<SerialPort>& ports) {
+    QCollator order;
+    order.setNumericMode(true);
+    std::stable_sort(ports.begin(), ports.end(), [&](const auto& a, const auto& b) {
+        const auto rank = [](const SerialPort& port) { return port.usb ? 0 : builtIn(port) ? 2 : 1; };
+        return std::make_tuple(rank(a), order.compare(a.name, b.name)) < std::make_tuple(rank(b), 0);
+    });
+}
+
+void fillSerialPorts(QComboBox* box, QList<SerialPort> ports, const QString& current) {
+    sortSerialPorts(ports);
+    box->clear();
+    for (const auto& port : ports) box->addItem(portLabel(port), port.name);
+    if (current.isEmpty()) return;
+    if (const int index = box->findData(current); index >= 0) box->setCurrentIndex(index);
+    else box->setCurrentText(current);
+}
+
+QString chosenSerialPort(const QComboBox* box) {
+    const auto text = box->currentText().trimmed();
+    const int index = box->findText(text, Qt::MatchFixedString);
+    return index >= 0 ? box->itemData(index).toString() : text;
+}
 
 QString deviceConnectionName(DeviceConnection::Mode mode) {
     switch (mode) {
@@ -100,6 +152,25 @@ QString deviceConnectionName(DeviceConnection::Mode mode) {
 
 QList<SavedDevice> loadDevices(const QString& syncRoot) {
     return readDevices(syncRoot).value_or(QList<SavedDevice>{});
+}
+
+QString setAsideDamagedDevices(const QString& syncRoot) {
+    if (readDevices(syncRoot)) return {};
+    const auto tr = [](const char* text) { return QCoreApplication::translate("DeviceSetup", text); };
+    const auto unread = tr("The saved handhelds could not be read from %1.").arg(QDir::toNativeSeparators(deviceFile(syncRoot)));
+    QLockFile lock(deviceFile(syncRoot) + ".lock");
+    if (!lock.tryLock(1000)) return unread;
+    // Another window may have replaced it in the meantime.
+    bool damaged = false;
+    if (readDevices(syncRoot, &damaged)) return {};
+    if (!damaged) return unread;
+    const auto stamp = QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss");
+    auto kept = QDir(syncRoot).filePath("devices-damaged-" + stamp + ".json");
+    for (int i = 2; QFile::exists(kept); ++i)
+        kept = QDir(syncRoot).filePath(QStringLiteral("devices-damaged-%1-%2.json").arg(stamp).arg(i));
+    if (!QFile::rename(deviceFile(syncRoot), kept)) return unread;
+    return tr("The list of saved handhelds is damaged. Add your handhelds again. The damaged list was kept as %1.")
+        .arg(QDir::toNativeSeparators(kept));
 }
 
 std::optional<QList<SavedDevice>> changeDevices(const QString& syncRoot, const SavedDevice& device, DeviceChange change) {
@@ -184,6 +255,10 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
     portLayout->setContentsMargins(0, 0, 0, 0);
     auto* port = new QComboBox(portRow);
     port->setEditable(true);
+    port->setInsertPolicy(QComboBox::NoInsert);
+    // It would finish a typed name as the port with its description.
+    port->setCompleter(nullptr);
+    port->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     port->setObjectName("deviceSerialPort");
     auto* refreshPorts = new QPushButton(tr("Refresh ports"), portRow);
     portLayout->addWidget(port, 1);
@@ -191,16 +266,19 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
     form->addRow(tr("Serial &port"), portRow);
     if (auto* label = qobject_cast<QLabel*>(form->labelForField(portRow))) label->setBuddy(port);
 
-    const auto refresh = [=] {
-        const auto current = port->currentText();
-        port->clear();
+    // A port the user picked or saved. The first one in the list is only a suggestion.
+    bool portChosen = existing && !existing->serialPort.isEmpty();
+    const auto fillPorts = [port](const QString& current) {
 #ifdef FRONDLY_SERIAL
-        for (const auto& info : QSerialPortInfo::availablePorts()) port->addItem(info.portName());
+        fillSerialPorts(port, serialPorts(), current);
+#else
+        fillSerialPorts(port, {}, current);
 #endif
-        if (!current.isEmpty()) port->setCurrentText(current);
     };
-    QObject::connect(refreshPorts, &QPushButton::clicked, &dialog, refresh);
-    refresh();
+    fillPorts(portChosen ? existing->serialPort : QString{});
+    QObject::connect(port, &QComboBox::activated, &dialog, [&] { portChosen = true; });
+    QObject::connect(port->lineEdit(), &QLineEdit::textEdited, &dialog, [&] { portChosen = true; });
+    QObject::connect(refreshPorts, &QPushButton::clicked, &dialog, [&] { fillPorts(portChosen ? chosenSerialPort(port) : QString{}); });
 
     auto* host = new QLineEdit(&dialog);
     host->setObjectName("deviceHost");
@@ -245,7 +323,6 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
         name->setText(existing->name);
         host->setText(existing->host);
         peer->setText(existing->peer);
-        if (!existing->serialPort.isEmpty()) port->setCurrentText(existing->serialPort);
         family->setCurrentIndex(existing->mode == Mode::activeSync ? 1 : 0);
         const int index = profile->findData(qlonglong(existing->profileId));
         if (index >= 0 && !deviceProfileName(library, *existing).isEmpty()) profile->setCurrentIndex(index);
@@ -290,13 +367,17 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
     QObject::connect(family, &QComboBox::currentIndexChanged, &dialog, fillConnections);
     QObject::connect(connection, &QComboBox::currentIndexChanged, &dialog, updateConnection);
     QObject::connect(profile, &QComboBox::currentIndexChanged, &dialog, updateProfile);
+    if (buttons->button(QDialogButtonBox::Save)->isEnabled()) {
+        for (auto* input : {name, host, peer, newProfile}) QObject::connect(input, &QLineEdit::textChanged, errorLabel, &QWidget::hide);
+        for (auto* input : {family, connection, port, profile}) QObject::connect(input, &QComboBox::currentTextChanged, errorLabel, &QWidget::hide);
+    }
 
     std::optional<SavedDevice> result;
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
         SavedDevice device = existing ? *existing : SavedDevice{};
         device.name = name->text().trimmed();
         device.mode = Mode(connection->currentData().toInt());
-        device.serialPort = port->currentText().trimmed();
+        device.serialPort = chosenSerialPort(port);
         device.profileId = profile->currentData().toLongLong();
         if (device.name.isEmpty()) return fail(tr("Enter a handheld name."), name);
         if (device.mode == Mode::palmSerial) {

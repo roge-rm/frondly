@@ -15,6 +15,7 @@ struct HttpRequest {
     QByteArray method;
     QList<QPair<QByteArray, QByteArray>> headers;
     QByteArray body;
+    bool finish{};  // Waits for the reply after a stop, so the result of a write is known.
 };
 
 struct HttpReply {

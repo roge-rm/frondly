@@ -267,6 +267,7 @@ private:
         if (!headerValue(token) || interrupted) return {0, {}, interrupted, true};
         HttpRequest request{google::queryUrl(QUrl(target, QUrl::StrictMode), query), method,
                             {{"Authorization", "Bearer " + token.toUtf8()}, {"Accept", "application/json"}}, {}};
+        request.finish = method != "GET";
         if (!etag.isEmpty()) request.headers.append({"If-Match", etag.toUtf8()});
         if (method == "POST" || method == "PATCH") {
             request.headers.emplaceBack("Content-Type", "application/json");

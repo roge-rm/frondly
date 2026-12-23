@@ -26,7 +26,8 @@ struct HandheldCheck {
     // Called once the handheld is assigned to the profile, with the name and key it has now.
     std::function<void(const ConnectedHandheld&)> assigned;
     // Called when a part of the sync was left out and the rest went on, with a line for the user.
-    std::function<void(const std::string&)> leftOut;
+    // backupOnly is true when only backups were left out.
+    std::function<void(const std::string&, bool backupOnly)> leftOut;
 };
 
 constexpr int handheldKeepAliveMs = 3000;

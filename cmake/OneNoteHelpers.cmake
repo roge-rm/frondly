@@ -33,7 +33,7 @@ add_custom_command(
             "${onenote_source}/MobileProvider.c" "${onenote_firmware_tool}"
             "${onenote_output}/mobile.exe"
     DEPENDS "${onenote_source}/build-mobile.py" "${onenote_source}/MobileProvider.c"
-            "${onenote_firmware_tool}"
+            "${onenote_source}/Leftovers.h" "${onenote_firmware_tool}"
     VERBATIM
 )
 add_custom_target(frondly-onenote-helpers DEPENDS "${onenote_output}/desktop.exe" "${onenote_output}/mobile.exe")

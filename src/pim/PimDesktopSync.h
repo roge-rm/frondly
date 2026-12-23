@@ -64,6 +64,8 @@ struct Preview {
     int palmSkipped{};
     int otherSource{};  // Records last linked to another source.
     int relinked{};     // How many of those match a record here and will be linked.
+    int linked{};       // Records linked to this source before the sync.
+    bool sourceEmpty{};
     QList<Item> conflicts;
     QList<Item> items;  // Every other record that changes, is skipped or has a choice.
 
@@ -75,15 +77,26 @@ using Choices = QHash<QString, Choice>;
 // Adds every record that only waits because another source has it to this one.
 Choices addOtherSource(const Preview& preview);
 
+// How many records a sync deletes on each side, or zero for a side that needs no separate question.
+struct LargeDeletion {
+    int local{};
+    int desktop{};
+    explicit operator bool() const { return local || desktop; }
+};
+LargeDeletion largeDeletion(const Preview& preview, const Choices& choices);
+
 struct Outcome {
     int completed{};
+    int kept{};  // Large deletions left out because they weren't allowed.
     QStringList skipped;  // One line for each record that couldn't be synced.
 };
 
+// Gives Status::unavailable while something else is using the profile.
 Error readSource(const Profile& selected, frondSync::PimKind kind, std::optional<Source>& result);
 Error storeSource(const Profile& selected, frondSync::PimKind kind, const std::optional<Source>& source);
 Error previewSync(const Profile& selected, const Source& source, Provider& provider, bool includeDeletions, Preview& result);
+// Leaves out what largeDeletion() counts unless allowLargeDeletion is set. The preview offers it again next time.
 Error applySync(const Profile& selected, const Source& source, Provider& provider, bool includeDeletions,
-                const QString& ticket, Outcome& result, const Choices& choices = {});
+                const QString& ticket, Outcome& result, const Choices& choices = {}, bool allowLargeDeletion = false);
 
 }  // namespace frondly::pim

@@ -32,7 +32,7 @@ Package: frondly
 Architecture: amd64
 Depends: ${shlibs:Depends}, ${misc:Depends}, ca-certificates, qt6-qpa-plugins
 Recommends: evolution-data-server, qt6-wayland, xdg-utils
-Suggests: wine
+Suggests: 7zip, innoextract, msitools, unshield, wine
 Description: desktop sync for Palm and Windows Mobile handhelds
  Sync contacts, calendars, tasks and memos with a handheld. Frondly
  also handles file exchange, Palm backups and application installation.

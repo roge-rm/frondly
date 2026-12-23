@@ -1,6 +1,6 @@
 #pragma once
 
-// The handheld's side of a HotSync over Network HotSync or a serial cradle, with no databases.
+// The handheld's side of a HotSync over Network HotSync or a serial cradle, with no databases by default.
 
 #include <algorithm>
 #include <functional>
@@ -20,6 +20,9 @@ class PalmSimulator {
     bool ended{false};
     uint16_t endStatus{0};
     std::function<void(const QByteArray&)> send;
+    int holdAt{-1};         // Never answers this request.
+    bool held{};
+    bool lockedDatabase{};  // Lists one database that can't be opened.
 
     PalmSimulator(uint32_t userId, std::string name, bool serial) : userId(userId), name(std::move(name)), serial(serial) {}
 
@@ -61,6 +64,7 @@ class PalmSimulator {
             return true;
         }
         const auto answer = raw(dlp(message));
+        if (held) return false;
         QByteArray header(6, '\0');
         header[0] = 1;
         header[1] = id;
@@ -82,6 +86,7 @@ class PalmSimulator {
         const auto message = body.mid(4);
         if (message[0] == '\x02') return true;  // the answer to the wakeup
         const auto answer = dlp(message);
+        if (held) return false;
         frondSync::Bytes reply{1, 0xc0, uint8_t(answer.size() >> 8), uint8_t(answer.size())};
         reply.insert(reply.end(), answer.begin(), answer.end());
         padp(id, reply);
@@ -94,6 +99,10 @@ class PalmSimulator {
         std::vector<DlpArg> args;
         if (!DlpParseRequest(Bytes(message.begin(), message.end()), function, args)) return {};
         calls.push_back(function);
+        if (function == holdAt) {
+            held = true;
+            return {};
+        }
         const auto put32 = [](Bytes& out, uint32_t value) {
             for (int shift = 24; shift >= 0; shift -= 8) out.push_back(uint8_t(value >> shift));
         };
@@ -116,7 +125,18 @@ class PalmSimulator {
                 return DlpResponse(function, 0, {});
             }
             case dlpGetSysDateTime: return DlpResponse(function, 0, {{0x20, {0x07, 0xd4, 1, 1, 12, 0, 0, 0}}});
-            case dlpReadDBList: return DlpResponse(function, dlpErrNotFound, {});
+            case dlpReadDBList: {
+                if (!lockedDatabase || message.back() || message[message.size() - 2]) return DlpResponse(function, dlpErrNotFound, {});
+                const std::string database = "LockedDB";
+                Bytes data{0, 0, 0, 1, uint8_t(44 + database.size() + 1), 0, 0, 8};
+                put32(data, 0x44415441);  // DATA
+                put32(data, 0x54455354);  // TEST
+                data.resize(4 + 44);
+                data.insert(data.end(), database.begin(), database.end());
+                data.push_back(0);
+                return DlpResponse(function, 0, {{0x20, data}});
+            }
+            case dlpOpenDB: return DlpResponse(function, dlpErrNotFound, {});
             case dlpEndOfSync:
                 ended = true;
                 endStatus = uint16_t(args.at(0).data[0] << 8 | args.at(0).data[1]);

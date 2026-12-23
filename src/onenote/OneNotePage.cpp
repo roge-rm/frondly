@@ -118,6 +118,10 @@ OneNotePage::~OneNotePage() {
     }
 }
 
+void OneNotePage::stop() {
+    if (worker) worker->requestInterruption();
+}
+
 void OneNotePage::setBusy(bool busy) {
     const bool enabled = oneNote::available() && !busy;
     for (QWidget* control : {static_cast<QWidget*>(prefix), static_cast<QWidget*>(socket),

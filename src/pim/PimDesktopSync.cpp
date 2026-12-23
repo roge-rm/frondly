@@ -24,6 +24,8 @@ using frondSync::PimRecord;
 
 constexpr char ledgerOwner[] = "frondly:desktop-pim";
 constexpr char ledgerKey[] = "state-v1";
+constexpr char changeKey[] = "state-v1-change-";  // Followed by a number from 0 up.
+constexpr qint64 minimumFold = 1 << 20;           // bytes
 constexpr char otherLinks[] = "others";
 constexpr char away[] = "away";  // Another source was synced since the link was last used.
 
@@ -175,7 +177,7 @@ class Ledger {
         if (profile.id <= 0) return fail(tr("Choose a sync profile."));
         std::string error;
         if (!library.Open(profile.root.toStdString(), error)) return fail(error);
-        if (!lock.Acquire(library.Root(), profile.id, error)) return fail(error);
+        if (!lock.Acquire(library.Root(), profile.id, error)) return fail(QString::fromStdString(error), Status::unavailable);
         const auto info = library.FindProfile(profile.id);
         if (!info) return fail(tr("The sync profile was removed."));
         if (!store.Open(library.ProfilePath(*info), error)) return fail(error);
@@ -189,6 +191,9 @@ class Ledger {
             return fail(tr("The desktop sync history could not be read."));
         sources = object.value("sources").toObject();
         links = object.value("links").toObject();
+        journal = object.value("journal").toString();
+        ledgerBytes = qint64(saved.size());
+        if (const auto error = replay(); error.status != Status::ok) return error;
         const auto valid = [](const QJsonObject& row) {
             return row.value("scope").toString().size() == 64 && row.value("remote").isString() &&
                    row.value("localBase").isObject() && row.value("remoteBase").isObject() && row.value("revision").isString() &&
@@ -246,11 +251,45 @@ class Ledger {
         links.insert(key, next);
     }
 
+    // Writes the whole ledger and clears the changes saved after it, in one transaction.
     Error save() {
         std::string error;
-        const QJsonObject object{{"version", 1}, {"sources", sources}, {"links", links}};
+        if (!store.BeginPimChange(error)) return fail(error);
+        const auto next = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QJsonObject object{{"version", 1}, {"sources", sources}, {"links", links}, {"journal", next}};
         const auto data = QJsonDocument(object).toJson(QJsonDocument::Compact).toStdString();
-        return store.SetDeviceValue(ledgerOwner, ledgerKey, data, &error) ? Error{} : fail(error);
+        bool saved = store.SetDeviceValue(ledgerOwner, ledgerKey, data, &error);
+        for (int i = 0; i < changes && saved; ++i) saved = store.SetDeviceValue(ledgerOwner, numbered(i), "", &error);
+        if (!saved || !store.CommitPimChange(error)) {
+            store.RollBackPimChange();
+            return fail(error);
+        }
+        journal = next;
+        changes = 0;
+        changeBytes = 0;
+        ledgerBytes = qint64(data.size());
+        return {};
+    }
+
+    // Saves only this record's links, after the last whole ledger. Needs a call to prepare() first.
+    Error saveLink(const QString& key) {
+        std::string error;
+        const QJsonObject change{{"journal", journal}, {"record", key}, {"link", links.value(key).toObject()}};
+        const auto data = QJsonDocument(change).toJson(QJsonDocument::Compact).toStdString();
+        if (!store.SetDeviceValue(ledgerOwner, numbered(changes), data, &error)) return fail(error);
+        ++changes;
+        changeBytes += qint64(data.size());
+        return {};
+    }
+
+    // Folds the saved changes into the ledger once they are as large as it is. Can't run inside a transaction.
+    Error prepare() {
+        return journal.isEmpty() || changeBytes > std::max(ledgerBytes, minimumFold) ? save() : Error{};
+    }
+
+    void restore(const QString& key, const QJsonObject& row) {
+        if (row.isEmpty()) links.remove(key);
+        else links.insert(key, row);
     }
 
     frondSync::SyncLibrary library;
@@ -258,8 +297,30 @@ class Ledger {
     frondSync::SyncProfile store;
     QJsonObject sources;
     QJsonObject links;
+    int changes{};  // Saved after the last whole ledger.
 
  private:
+    static std::string numbered(int index) { return changeKey + std::to_string(index); }
+
+    // Changes only count for the ledger they were saved after. 0.5.0 writes a ledger without the journal's name.
+    Error replay() {
+        for (;; ++changes) {
+            const auto saved = store.DeviceValue(ledgerOwner, numbered(changes));
+            if (saved.empty()) return {};
+            changeBytes += qint64(saved.size());
+            const auto change = QJsonDocument::fromJson(QByteArray::fromStdString(saved)).object();
+            const auto key = change.value("record").toString();
+            if (key.isEmpty() || !change.value("link").isObject())
+                return fail(tr("The desktop sync history could not be read."));
+            if (!journal.isEmpty() && change.value("journal").toString() == journal)
+                restore(key, change.value("link").toObject());
+        }
+    }
+
+    QString journal;
+    qint64 changeBytes{};
+    qint64 ledgerBytes{};
+
     // 0.5.0 doesn't look at the other links, so it can link the same desktop record again.
     void dropRepeatedLinks() {
         QSet<std::pair<QString, QString>> used;
@@ -456,9 +517,12 @@ class Planner {
         : plan(plan), ledger(ledger), provider(provider), scope(scope), includeDeletions(includeDeletions) {}
 
     Error run() {
+        plan.preview.sourceEmpty = plan.remote.isEmpty();
         for (const auto& key : ledger.links.keys()) {
-            const auto id = ledger.link(key, scope).value("remote").toString();
+            const auto link = ledger.link(key, scope);
+            const auto id = link.value("remote").toString();
             if (id.isEmpty()) continue;
+            plan.preview.linked += !link.value("remoteBase").toObject().isEmpty();
             if (paired.contains(id)) return fail(tr("The desktop sync history links a record twice."));
             paired.insert(id);
         }
@@ -637,7 +701,7 @@ class Planner {
                 auto& entry = skip(&record, item, tr("You discarded this change."));
                 if (!removing && canUpdate(*item))
                     offer(entry, Choice::retry, tr("Send again"), {Action::exportRecord, record.id, id});
-                if (removing && includeDeletions && plan.collection.deletable && !item->revision.isEmpty() && !remoteRevisionChanged)
+                if (removing && includeDeletions && plan.collection.deletable && !item->revision.isEmpty())
                     offer(entry, Choice::retry, tr("Delete on desktop"), {Action::removeRemote, record.id, id}, true);
                 offer(entry, Choice::keepDesktop, removing ? tr("Keep desktop, restore in Frondly") : tr("Keep desktop"),
                       {Action::import, record.id, id, false, true});
@@ -687,9 +751,9 @@ class Planner {
             if (!plan.collection.deletable || item->revision.isEmpty())
                 return void(skip(&record, item, tr("Deleted in Frondly. This collection doesn't take deletions.")));
             if (!includeDeletions) return void(skip(&record, item, tr("Deleted in Frondly. Include deletions is off.")));
-            if (remoteRevisionChanged)
-                return void(skip(&record, item, tr("Deleted in Frondly, but the desktop has a newer version.")));
-            entry = &add(Item::Action::deleteDesktop, &record, item);
+            // The delete still fails if the desktop record changes after this list was read.
+            entry = &add(Item::Action::deleteDesktop, &record, item,
+                         remoteRevisionChanged ? tr("The desktop has a newer version with the same details.") : QString{});
             entry->change = {Action::removeRemote, record.id, id};
         } else {
             if (!canUpdate(*item)) return void(skip(&record, item, tr("The collection is read-only.")));
@@ -1009,7 +1073,6 @@ Error changeLocal(Provider& provider, const Plan& plan, Ledger& ledger, const QS
     }
     auto key = sid(local.id);
     auto link = ledger.link(key, scope);
-    const auto links = ledger.links;
     if (change.action == Change::Action::park) {
         auto pending = link.value("pending").toObject();
         pending.insert("discarded", true);
@@ -1030,11 +1093,14 @@ Error changeLocal(Provider& provider, const Plan& plan, Ledger& ledger, const QS
         link = change.sent ? confirmed(link, next, current, local) : next;
         if (!change.local) key = sid(local.id);
     }
+    const auto row = ledger.links.value(key).toObject();
+    const int saved = ledger.changes;
     ledger.setLink(key, scope, link);
-    auto failure = ledger.save();
+    auto failure = ledger.saveLink(key);
     if (failure.status == Status::ok && !ledger.store.CommitPimChange(error)) failure = fail(error);
     if (failure.status == Status::ok) return {};
-    ledger.links = links;
+    ledger.restore(key, row);
+    ledger.changes = saved;
     return rollBack(failure);
 }
 
@@ -1055,7 +1121,7 @@ Error changeRemote(Provider& provider, const Collection& collection, Ledger& led
     const auto fresh = ledger.store.FindPimRecord(local.id);
     if (!fresh || fresh->revision != local.revision) return changedLocally();
     const auto key = sid(local.id);
-    const auto links = ledger.links;
+    const auto row = ledger.links.value(key).toObject();
     const auto original = ledger.link(key, scope);
     const auto last = original.value("pending").toObject();
     // Adding a record again after a discard is a new create, with a new key and the current record.
@@ -1091,13 +1157,17 @@ Error changeRemote(Provider& provider, const Collection& collection, Ledger& led
     if (whole) pending.insert("whole", true);
     link.insert("pending", pending);
     ledger.setLink(key, scope, link);
-    if (const auto failure = ledger.save(); failure.status != Status::ok) return failure;
+    // The write has to be saved before it is sent, and its result before the record can be sent again.
+    if (const auto failure = ledger.saveLink(key); failure.status != Status::ok) {
+        ledger.restore(key, row);
+        return failure;
+    }
     RemoteRecord result;
     const auto written = provider.write(collection, request, result);
     if (written.status != Status::ok) {
         if (!notWritten(written.status, create, request.retry)) return written;
         if (original.isEmpty()) {
-            ledger.links = links;
+            ledger.restore(key, row);
         } else if (create && !renew) {
             ledger.setLink(key, scope, {});
         } else {
@@ -1105,7 +1175,7 @@ Error changeRemote(Provider& provider, const Collection& collection, Ledger& led
             if (!renew) link.remove("pending");
             ledger.setLink(key, scope, link);
         }
-        if (const auto failure = ledger.save(); failure.status != Status::ok) return failure;
+        if (const auto failure = ledger.saveLink(key); failure.status != Status::ok) return failure;
         return written;
     }
     if (result.id.isEmpty() || (!request.id.isEmpty() && result.id != request.id) ||
@@ -1119,7 +1189,43 @@ Error changeRemote(Provider& provider, const Collection& collection, Ledger& led
         ledger.setLink(key, scope, confirmed(original, checkpoint(scope, sent, result.id, &result), local, sent));
         known.insert(result.id);
     }
-    return ledger.save();
+    return ledger.saveLink(key);
+}
+
+bool isLarge(int deletions, int linked) {
+    return deletions && (deletions >= linked || deletions >= 20 || (deletions >= 3 && deletions * 4 >= linked));
+}
+
+Error applyChanges(Provider& provider, const Plan& plan, Ledger& ledger, const QString& scope,
+                   const QList<Change>& changes, Outcome& result) {
+    QSet<QString> known;
+    for (const auto& key : ledger.links.keys())
+        if (const auto link = ledger.link(key, scope); !link.isEmpty()) known.insert(link.value("remote").toString());
+    int unconfirmed = 0;
+    for (const auto& change : changes) {
+        if (stopped()) return fail(tr("Desktop sync stopped."));
+        if (const auto error = ledger.prepare(); error.status != Status::ok) return error;
+        const auto remote = plan.remote.constFind(change.remote);
+        const RemoteRecord* item = remote != plan.remote.cend() ? &remote.value() : nullptr;
+        const auto local = plan.local.value(change.local);
+        const bool outbound = change.action == Change::Action::exportRecord || change.action == Change::Action::removeRemote;
+        const auto error = outbound ? changeRemote(provider, plan.collection, ledger, scope, change, local, item, known)
+                                    : changeLocal(provider, plan, ledger, scope, change, local, item);
+        switch (error.status) {
+            case Status::ok: ++result.completed; break;
+            case Status::unconfirmed:
+                // The server is likely in trouble when several records in a run end up like this.
+                if (++unconfirmed == 3) return error;
+                [[fallthrough]];
+            case Status::unsupported:
+            case Status::rejected:
+            case Status::conflict:
+                result.skipped.append(tr("%1: %2").arg(title(change.local || !item ? local : item->record), error.message));
+                break;
+            default: return error;
+        }
+    }
+    return {};
 }
 
 }  // namespace
@@ -1159,6 +1265,26 @@ Choices addOtherSource(const Preview& preview) {
     return choices;
 }
 
+LargeDeletion largeDeletion(const Preview& preview, const Choices& choices) {
+    LargeDeletion found;
+    for (const auto* list : {&preview.conflicts, &preview.items}) {
+        for (const auto& item : *list) {
+            const auto chosen = choices.constFind(item.key);
+            if (chosen == choices.cend()) {
+                found.local += item.action == Item::Action::deleteLocal;
+                found.desktop += item.action == Item::Action::deleteDesktop;
+                continue;
+            }
+            for (const auto& option : item.options)
+                if (option.choice == *chosen && option.deletes)
+                    ++(option.choice == Choice::keepDesktop ? found.local : found.desktop);
+        }
+    }
+    if (!preview.sourceEmpty && !isLarge(found.local, preview.linked)) found.local = 0;
+    if (!isLarge(found.desktop, preview.linked)) found.desktop = 0;
+    return found;
+}
+
 Error previewSync(const Profile& selected, const Source& source, Provider& provider,
                   bool includeDeletions, Preview& result) {
     Ledger ledger;
@@ -1170,7 +1296,7 @@ Error previewSync(const Profile& selected, const Source& source, Provider& provi
 }
 
 Error applySync(const Profile& selected, const Source& source, Provider& provider, bool includeDeletions,
-                const QString& ticket, Outcome& result, const Choices& choices) {
+                const QString& ticket, Outcome& result, const Choices& choices, bool allowLargeDeletion) {
     Ledger ledger;
     if (const auto error = ledger.open(selected); error.status != Status::ok) return error;
     Plan plan;
@@ -1179,34 +1305,16 @@ Error applySync(const Profile& selected, const Source& source, Provider& provide
         return fail(tr("The records changed after the preview. Preview them again."), Status::conflict);
     QList<Change> changes;
     if (const auto error = resolve(provider, ledger, plan, choices, changes, result.skipped); error.status != Status::ok) return error;
-    const auto scope = sourceKey(source);
-    QSet<QString> known;
-    for (const auto& key : ledger.links.keys())
-        if (const auto link = ledger.link(key, scope); !link.isEmpty()) known.insert(link.value("remote").toString());
-    int unconfirmed = 0;
-    for (const auto& change : std::as_const(changes)) {
-        if (stopped()) return fail(tr("Desktop sync stopped."));
-        const auto remote = plan.remote.constFind(change.remote);
-        const RemoteRecord* item = remote != plan.remote.cend() ? &remote.value() : nullptr;
-        const auto local = plan.local.value(change.local);
-        const bool outbound = change.action == Change::Action::exportRecord || change.action == Change::Action::removeRemote;
-        const auto error = outbound ? changeRemote(provider, plan.collection, ledger, scope, change, local, item, known)
-                                    : changeLocal(provider, plan, ledger, scope, change, local, item);
-        switch (error.status) {
-            case Status::ok: ++result.completed; break;
-            case Status::unconfirmed:
-                // The server is likely in trouble when several records in a run end up like this.
-                if (++unconfirmed == 3) return error;
-                [[fallthrough]];
-            case Status::unsupported:
-            case Status::rejected:
-            case Status::conflict:
-                result.skipped.append(tr("%1: %2").arg(title(change.local || !item ? local : item->record), error.message));
-                break;
-            default: return error;
-        }
+    if (const auto large = largeDeletion(plan.preview, choices); large && !allowLargeDeletion) {
+        result.kept = int(changes.removeIf([&](const Change& change) {
+            return (large.local && change.action == Change::Action::removeLocal) ||
+                   (large.desktop && change.action == Change::Action::removeRemote);
+        }));
     }
-    return {};
+    const auto error = applyChanges(provider, plan, ledger, sourceKey(source), changes, result);
+    // Everything is saved already, so a failure here only leaves the changes for the next run.
+    if (ledger.changes) ledger.save();
+    return error;
 }
 
 }  // namespace frondly::pim

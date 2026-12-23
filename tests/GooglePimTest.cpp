@@ -457,6 +457,7 @@ struct FakeGoogle {
 
     HttpReply answer(const HttpRequest& request)
     {
+        CHECK(request.finish == (request.method != "GET"));
         const auto path = request.url.path();
         if (request.url.host() == "openidconnect.googleapis.com") return reply(200, {{"sub", "fake"}});
         if (path.endsWith("/calendarList"))
