@@ -48,6 +48,60 @@ void check(bool actual, const char* message) {
 
 using namespace oneNote;
 
+// Just enough of a COM type library for the helper's argument choice, which is built for Windows.
+using HRESULT = long;
+using UINT = unsigned;
+using DISPID = long;
+using VARIANT = int;
+struct TYPEATTR { UINT cFuncs; };
+struct FUNCDESC { DISPID memid; short cParams; };
+constexpr bool FAILED(HRESULT result) { return result < 0; }
+#include "Arguments.h"
+
+struct TypeInfo {
+    TYPEATTR attributes;
+    QList<FUNCDESC> functions;
+    int held{0};
+
+    explicit TypeInfo(const QList<FUNCDESC>& functions) : attributes{UINT(functions.size())}, functions(functions) {}
+    HRESULT GetTypeAttr(TYPEATTR** type) { ++held; *type = &attributes; return 0; }
+    void ReleaseTypeAttr(TYPEATTR*) { --held; }
+    HRESULT GetFuncDesc(UINT i, FUNCDESC** function) { ++held; *function = &functions[i]; return 0; }
+    void ReleaseFuncDesc(FUNCDESC*) { --held; }
+};
+
+void checkHelperCalls() {
+    const struct { DISPID method; short in2007, in2010; } methods[] = {{0, 3, 4}, {7, 3, 4}, {8, 2, 4}, {4, 3, 3}};
+    QList<FUNCDESC> functions2007, functions2010;
+    for (const auto& method : methods) {
+        functions2007.append({method.method, method.in2007});
+        functions2010.append({method.method, method.in2010});
+    }
+    // Get hierarchy, get page, update page and create page, with the arguments last to first.
+    for (const auto& method : methods) {
+        for (const bool office2007 : {true, false}) {
+            const int wanted = office2007 ? method.in2007 : method.in2010;
+            TypeInfo info(office2007 ? functions2007 : functions2010);
+            VARIANT values[] = {4, 3, 2, 1};
+            VARIANT* arguments = values + 4 - method.in2010;
+            UINT count = method.in2010;
+            dropExtraArguments(info, method.method, arguments, count);
+            check(count == UINT(wanted) && arguments[0] == wanted && arguments[count - 1] == 1 && !info.held,
+                  "OneNote gets only the arguments its version has");
+        }
+    }
+    TypeInfo info(functions2007);
+    VARIANT value = 1;
+    VARIANT* arguments = &value;
+    UINT count = 1;
+    dropExtraArguments(info, 99, arguments, count);
+    check(count == 1 && arguments == &value, "An unknown method keeps its arguments");
+
+    check(pageChanged("frondly error 80042010") && pageChanged("frondly error 800704d5"),
+          "A page changed before the write isn't a failure");
+    check(!pageChanged("frondly error 80042001") && !pageChanged("frondly ok "), "Other replies aren't a changed page");
+}
+
 QByteArray note(const Text& text) {
     auto body = text.body.toUtf8();
     body.replace("\n", "\\par\r\n");
@@ -58,7 +112,16 @@ const QChar kept(0xE000);
 const QChar noBreak(0x00A0);
 
 // What OneNote 2010 did with the HTML in a page update: it folds spaces, except in a spacerun span.
-QString stored(QString html) {
+// OneNote 2007 keeps runs of spaces, drops hard spaces from the span and folds the ends.
+QString stored(QString html, bool office2007) {
+    if (office2007) {
+        static const QRegularExpression run2007("<span style='mso-spacerun:yes'>(?:&nbsp;)*( *)</span>");
+        for (auto match = run2007.match(html); match.hasMatch(); match = run2007.match(html))
+            html.replace(match.capturedStart(), match.capturedLength(), QString(match.capturedLength(1), kept));
+        while (html.startsWith(u' ')) html.remove(0, 1);
+        while (html.endsWith(u' ')) html.chop(1);
+        return html.replace(kept, u' ').replace(noBreak, "&nbsp;");
+    }
     static const QRegularExpression run("<span style='mso-spacerun:yes'>((?:&nbsp;)+)</span>");
     for (auto match = run.match(html); match.hasMatch(); match = run.match(html))
         html.replace(match.capturedStart(), match.capturedLength(), QString(match.capturedLength(1) / 6, kept));
@@ -70,19 +133,24 @@ QString stored(QString html) {
 
 struct FakeDesktop : DesktopLink {
     struct Page { QString title; QStringList lines; QString marker; };
-    enum Fault { none, refused, lostBefore, lostAfter, lostUnmarked };
+    enum Fault { none, refused, lostBefore, lostAfter, lostUnmarked, unmarked };
     QMap<QString, Page> pages;
     Fault onCreate{none}, onWrite{none};
     int created{0}, writes{0};
+    bool office2007{false};
     // A page's exact XML, to use in place of the one made from pages. {id} and {marker} are filled in.
     QString raw;
     QByteArray hierarchy;
+
+    QString schema() const {
+        return QString("http://schemas.microsoft.com/office/onenote/%1/onenote").arg(office2007 ? "2007" : "2010");
+    }
 
     QByteArray call(const QByteArray& op, const QString& id) override {
         if (op == "hierarchy") return hierarchy;
         if (op == "read" && !raw.isEmpty())
             return QString(raw).replace("{id}", id).replace("{marker}", pages[id].marker).toUtf8();
-        const QString space = "xmlns:one=\"http://schemas.microsoft.com/office/onenote/2010/onenote\"";
+        const auto space = QString("xmlns:one=\"%1\"").arg(schema());
         QString xml;
         if (op == "pages") {
             for (auto page = pages.cbegin(); page != pages.cend(); ++page)
@@ -105,12 +173,13 @@ struct FakeDesktop : DesktopLink {
         return QString("<one:Page %1 ID=\"%2\">%3\n</one:Page>").arg(space, id, xml).toUtf8();
     }
 
-    QString create(const QString&, const QString& marker) override {
+    QString create(const QString&, const QString& marker, const QString& used) override {
+        check(used == schema(), "A page is created in the schema OneNote answers in");
         if (onCreate == refused) throw DesktopError{{"refused"}, 0x8004200b};
         if (onCreate == lostBefore) throw Failure{"lost"};
         const auto id = QString("page-%1").arg(++created);
-        pages[id].marker = onCreate == lostUnmarked ? QString{} : marker;
-        if (onCreate != none) throw Failure{"lost"};
+        pages[id].marker = onCreate == lostUnmarked || onCreate == unmarked ? QString{} : marker;
+        if (onCreate != none && onCreate != unmarked) throw Failure{"lost"};
         return id;
     }
 
@@ -122,11 +191,12 @@ struct FakeDesktop : DesktopLink {
         for (QXmlStreamReader xml(changes); !xml.atEnd();) {
             if (xml.readNext() != QXmlStreamReader::StartElement) continue;
             const auto name = xml.name().toString();
+            check(xml.namespaceUri() == schema(), "A page is changed in the schema OneNote answers in");
             if (name == "Meta") page.marker = xml.attributes().value("content").toString();
             if (name == "Title" || name == "Outline") container = name;
             if (name == "Outline") page.lines.clear();
             if (name != "T") continue;
-            const auto text = stored(xml.readElementText());
+            const auto text = stored(xml.readElementText(), office2007);
             if (container == "Title") page.title = text;
             else page.lines.append(text);
         }
@@ -206,6 +276,14 @@ void checkInterruptedCreation() {
         const auto result = bench.run();
         check(result.desktop == 1 && result.conflicts == 0 && bench.desktop.pages.size() == 1 &&
               bench.desktop.pages["page-1"].lines == QStringList{"One."}, "A marked page is linked after an interruption");
+    }
+    {
+        Bench bench;
+        bench.mobile.notes[1] = note(first);
+        bench.desktop.onCreate = FakeDesktop::unmarked;
+        const auto result = bench.run();
+        check(result.desktop == 1 && !bench.desktop.pages["page-1"].marker.isEmpty() && bench.run().unchanged == 1,
+              "A page that couldn't be marked when it was made is marked with its text");
     }
     for (const auto fault : {FakeDesktop::lostBefore, FakeDesktop::lostUnmarked}) {
         const int blank = fault == FakeDesktop::lostUnmarked;
@@ -377,11 +455,81 @@ void checkInterruptedUpdates() {
           "Edits on both sides after an interruption are kept as a conflict");
 }
 
+void checkLineBreaks() {
+    // OneNote 2010 answers with two line ends after a Shift+Enter, and Frondly 0.6.0 kept them.
+    const QString page = "a<br>\r\r\nb<br>\r\r\n<br>\r\r\nc", oldText = "a\n\n\nb\n\n\n\n\n\nc";
+    {
+        Bench bench;
+        bench.mobile.notes[1] = note({"First", "One."});
+        bench.run();
+        bench.desktop.pages["page-1"].lines = {page};
+        check(bench.run().mobile == 1 && decodeMobile(bench.mobile.notes[1])->text.body == "a\nb\n\nc",
+              "A OneNote 2010 line break is one line break on the mobile");
+        check(bench.run().unchanged == 1, "Line breaks are unchanged by a second sync");
+        // The same text as Frondly 0.6.0 would have read, typed as a real edit.
+        bench.mobile.notes[1] = note({"First", "a\n\n\nb"});
+        bench.run();
+        bench.desktop.pages["page-1"].lines = {"a<br>\r\r\nb"};
+        check(bench.run().mobile == 1 && decodeMobile(bench.mobile.notes[1])->text.body == "a\nb",
+              "Blank lines removed on the desktop are removed on the mobile");
+    }
+    const auto synced = [&](Bench& bench) {
+        bench.mobile.notes[1] = note({"First", "One."});
+        bench.run();
+        bench.desktop.pages["page-1"].lines = {page};
+        bench.mobile.notes[1] = note({"First", oldText});
+        QFile file(bench.ledger());
+        check(file.open(QIODevice::ReadOnly), "The ledger can be read");
+        auto state = QJsonDocument::fromJson(file.readAll()).object();
+        file.close();
+        auto notes = state["notes"].toObject();
+        auto entry = notes["1"].toObject();
+        entry.remove("breaks");
+        entry["baseline"] = QJsonObject{{"title", "First"}, {"body", oldText}};
+        notes["1"] = entry;
+        state["notes"] = notes;
+        check(file.open(QIODevice::WriteOnly) && file.write(QJsonDocument(state).toJson()) > 0, "The ledger can be written");
+        file.close();
+    };
+    {
+        Bench bench;
+        synced(bench);
+        const auto before = bench.mobile.notes[1];
+        const int writes = bench.desktop.writes;
+        for (int i = 0; i < 2; ++i)
+            check(bench.run().unchanged == 1 && bench.mobile.notes[1] == before && bench.desktop.writes == writes,
+                  "A note synced by Frondly 0.6.0 isn't rewritten");
+        bench.desktop.pages["page-1"].lines = {page, "desktop"};
+        check(bench.run().mobile == 1 && decodeMobile(bench.mobile.notes[1])->text.body == "a\nb\n\nc\ndesktop",
+              "The next desktop edit has the right line breaks");
+        check(bench.run().unchanged == 1, "The corrected line breaks are unchanged by a second sync");
+    }
+    {
+        Bench bench;
+        synced(bench);
+        bench.mobile.notes[1] = note({"First", oldText + "\nmobile"});
+        const auto before = bench.mobile.notes[1];
+        const auto result = bench.run();
+        check(result.desktop == 1 && result.conflicts == 0 && bench.mobile.notes[1] == before &&
+              bench.desktop.pages["page-1"].lines.join(u'\n') == oldText + "\nmobile" && bench.run().unchanged == 1,
+              "A mobile edit of a note synced by Frondly 0.6.0 reaches the desktop");
+    }
+    {
+        Bench bench;
+        synced(bench);
+        bench.mobile.notes[1] = note({"First", oldText + "\nmobile"});
+        bench.desktop.pages["page-1"].lines = {page, "desktop"};
+        check(bench.run().conflicts == 1, "Edits on both sides since Frondly 0.6.0 are still a conflict");
+    }
+}
+
 void checkSpacing() {
     const QString body = "   \n\n  lead\ntrail  \na  b   c\n \n x\none \nend\n";
-    for (const bool plainText : {false, true}) {
+    const struct { bool plainText, office2007; } desktops[] = {{false, false}, {true, false}, {false, true}};
+    for (const auto& kind : desktops) {
         Bench bench;
-        bench.desktop.plainText = plainText;
+        bench.desktop.plainText = kind.plainText;
+        bench.desktop.office2007 = kind.office2007;
         bench.mobile.notes[1] = note({"First", body});
         const auto original = bench.mobile.notes[1];
         auto result = bench.run();
@@ -406,6 +554,18 @@ void checkSpacing() {
         const auto result = bench.run();
         check(result.error.isEmpty() && result.skipped == 1 && result.notices.size() == 1 && bench.mobile.notes[1] == before &&
               bench.desktop.pages["page-1"].lines == QStringList{line}, "Unsupported desktop text is skipped with a reason");
+    }
+    for (const bool office2007 : {false, true}) {
+        Bench bench;
+        bench.desktop.office2007 = office2007;
+        bench.mobile.notes[1] = sample({}, "Only a title");
+        bench.mobile.notes[1].replace("Only a title\\par\r\n\\par\r\n", "Only a title\\par\r\n");
+        bench.mobile.notes[1] = wrap("Only a title.00000001.1sp", bench.mobile.notes[1].mid(bench.mobile.notes[1].indexOf("{\\urtf")));
+        check(bench.run().desktop == 1 && bench.run().unchanged == 1 && bench.desktop.pages["page-1"].title == "Only a title",
+              "A note with only a title syncs");
+        bench.desktop.pages["page-1"].lines = {"Added."};
+        check(bench.run().mobile == 1 && decodeMobile(bench.mobile.notes[1])->text.body == "Added.",
+              "Text added to a title reaches the mobile");
     }
     Bench bench;
     bench.mobile.notes[1] = note({"Tab", "a\tb"});
@@ -478,6 +638,8 @@ void checkLists() {
 const QString pageStart = "<one:Page xmlns:one=\"http://schemas.microsoft.com/office/onenote/2010/onenote\" ID=\"{id}\">"
     "<one:Meta name=\"Frondly.MobileNote\" content=\"{marker}\"/>";
 const QString pageTitle = "<one:Title><one:OE><one:T><![CDATA[First]]></one:T></one:OE></one:Title>";
+
+QString in2007(QString page) { return page.replace("/2010/", "/2007/"); }
 
 QString outline(const QString& paragraphs, const QString& before = {}) {
     return "<one:Outline objectID=\"o\">" + before + "<one:OEChildren>" + paragraphs + "</one:OEChildren></one:Outline>";
@@ -558,6 +720,37 @@ void checkPages() {
         const auto result = syncPage(bench, pageStart + page.contents + "</one:Page>");
         check(result.error.isEmpty() && result.skipped == 1 && result.notices.size() == 1 && bench.desktop.writes == 1 &&
               bench.mobile.notes[1] == before, page.name);
+    }
+    // OneNote 2007 has no quick styles, and puts what all the text has in common on the page or title.
+    const auto page2007 = [](const QString& page, const QString& title, const QString& outlineStyle, const QString& html) {
+        return in2007(QString(pageStart).replace(" ID=", " style=\"" + page + "\" lang=\"en-US\" ID=")) +
+            "<one:Title style=\"" + title + "\" lang=\"en-US\"><one:OE alignment=\"left\"><one:T><![CDATA[First]]></one:T></one:OE></one:Title>" +
+            outline(paragraph(html)).replace("objectID=\"o\"", "objectID=\"o\"" + outlineStyle) + "</one:Page>";
+    };
+    const QString bodyFont = "font-family:Calibri;font-size:11.0pt", titleFont = "font-family:Calibri;font-size:17.0pt";
+    {
+        Bench bench;
+        bench.desktop.office2007 = true;
+        const auto result = syncPage(bench, page2007(bodyFont, titleFont, {}, "One.<br>\r\nTwo  &amp; three"));
+        check(result.mobile == 1 && decodeMobile(bench.mobile.notes[1])->text.body == "One.\nTwo  & three",
+              "A plain OneNote 2007 page reaches the mobile");
+    }
+    const struct { const char* name; QString contents; } unsupported2007[] = {
+        {"A OneNote 2007 page all in bold", page2007("font-weight:bold;" + bodyFont, titleFont, {}, "One.")},
+        {"A OneNote 2007 page all in one colour", page2007(bodyFont + ";color:red", titleFont, {}, "One.")},
+        {"A OneNote 2007 page all in another size", page2007("font-family:Calibri;font-size:14.0pt", titleFont, {}, "One.")},
+        {"A OneNote 2007 title in italics", page2007(bodyFont, "font-style:italic;" + titleFont, {}, "One.")},
+        {"A OneNote 2007 page aligned right", page2007(bodyFont + ";text-align:right", titleFont, {}, "One.")},
+        {"A OneNote 2007 paragraph aligned right", page2007(bodyFont, titleFont, {}, "One.")
+            .replace("objectID=\"p0\"", "objectID=\"p0\" alignment=\"right\" style=\"" + bodyFont + ";text-align:right\"")},
+        {"A OneNote 2007 outline in bold", page2007(bodyFont, titleFont, " style=\"font-weight:bold\"", "One.")},
+    };
+    for (const auto& page : unsupported2007) {
+        Bench bench;
+        bench.desktop.office2007 = true;
+        const auto before = note({"First", "One."});
+        const auto result = syncPage(bench, page.contents);
+        check(result.error.isEmpty() && result.skipped == 1 && bench.desktop.writes == 1 && bench.mobile.notes[1] == before, page.name);
     }
     for (const QString& broken : {pageStart, QString("not xml"), "<!DOCTYPE x [<!ENTITY e \"One.\">]>" + pageStart + "</one:Page>"}) {
         Bench bench;
@@ -1112,8 +1305,10 @@ int main(int argc, char** argv) {
     check(!isPlainDesktopParagraph(false, {}, "PageTitle", "left"), "Title formatting is rejected in a body");
     check(!isPlainDesktopParagraph(false, {}, "p", "center"), "Explicit alignment is rejected");
     check(!isPlainDesktopParagraph(false, "font-weight:bold", "p", "left"), "Explicit body style is rejected");
+    checkHelperCalls();
     checkInterruptedCreation();
     checkInterruptedUpdates();
+    checkLineBreaks();
     checkSpacing();
     checkLists();
     checkPages();

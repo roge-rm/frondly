@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include "Arguments.h"
+
 namespace {
 struct Text {
     BSTR value = nullptr;
@@ -44,6 +46,11 @@ HRESULT invoke(IDispatch& app, const wchar_t* name, VARIANT* arguments, UINT cou
     DISPID id;
     HRESULT result = app.GetIDsOfNames(IID_NULL, names, 1, LOCALE_USER_DEFAULT, &id);
     if (FAILED(result)) return result;
+    ITypeInfo* info = nullptr;
+    if (SUCCEEDED(app.GetTypeInfo(0, LOCALE_USER_DEFAULT, &info)) && info) {
+        dropExtraArguments(*info, id, arguments, count);
+        info->Release();
+    }
     DISPPARAMS params{arguments, nullptr, count, 0};
     EXCEPINFO error{};
     result = app.Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_METHOD, &params,

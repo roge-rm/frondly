@@ -23,7 +23,7 @@ add_custom_command(
     COMMAND "${onenote_mingw}" -std=c++17 -Os -Wall -Wextra -Werror -static
             "${onenote_source}/DesktopAutomation.cpp" -o "${onenote_output}/desktop.exe"
             -lole32 -loleaut32 -luuid
-    DEPENDS "${onenote_source}/DesktopAutomation.cpp"
+    DEPENDS "${onenote_source}/DesktopAutomation.cpp" "${onenote_source}/Arguments.h"
     VERBATIM
 )
 add_custom_command(

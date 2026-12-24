@@ -2,26 +2,26 @@
 
 [Back to the README](../README.md)
 
-[Set up OneNote 2010](#set-up-onenote-2010) · [Use a connected handheld](#use-a-connected-handheld) · [Use a Frond emulator](#use-a-frond-emulator) · [Edit and sync again](#edit-and-sync-again) · [What syncs](#what-syncs) · [Fix OneNote 2010 in Wine](#fix-onenote-2010-in-wine)
+[Set up OneNote](#set-up-onenote) · [Use a connected handheld](#use-a-connected-handheld) · [Use a Frond emulator](#use-a-frond-emulator) · [Edit and sync again](#edit-and-sync-again) · [What syncs](#what-syncs) · [Fix OneNote in Wine](#fix-onenote-in-wine)
 
-On Linux, Frondly syncs plain-text notes from OneNote Mobile to a section in OneNote 2010 running in Wine. The handheld can be a real one or a [Frond](https://github.com/roge-rm/frond) emulator.
+On Linux, Frondly syncs plain-text notes from OneNote Mobile to a section in OneNote 2007 or 2010 running in Wine. The handheld can be a real one or a [Frond](https://github.com/roge-rm/frond) emulator.
 
 | Sync with | You need | Tested with |
 |---|---|---|
 | **Connected handheld** | OneNote Mobile 2007 or 2010 | One HP iPAQ rx5915 with OneNote Mobile 2007 |
 | **Frond emulator** | OneNote Mobile 2007 or 2010 and a Frond build with private RAPI sockets | OneNote Mobile 2010 |
 
-In the iPAQ test, OneNote 2010 ran in Wine on a second computer. Both on one computer has only been tried with the emulator.
+In the iPAQ tests, OneNote 2007 or 2010 ran in Wine on a second computer. Both on one computer has only been tried with the emulator.
 
-## Set up OneNote 2010
+## Set up OneNote
 
-You need your own copies of Office 2010 and Office Mobile. Install `wine` and then OneNote 2010 in a Wine prefix, which is the folder Wine keeps its Windows files in. The default is `~/.wine`.
+You need your own copies of Office Mobile and Office 2007 or 2010. Install `wine` and then OneNote in a Wine prefix, which is the folder Wine keeps its Windows files in. The default is `~/.wine`.
 
-Open OneNote and make a local notebook with a section for your notes. If it doesn't start, see [the fixes below](#fix-onenote-2010-in-wine).
+Open OneNote and make a local notebook with a section for your notes. If it doesn't start, see [the fixes below](#fix-onenote-in-wine).
 
 ## Use a connected handheld
 
-1. Open **OneNote** in **Sync sources**. Set **Sync with** to **Connected handheld** and select the **Wine prefix** with OneNote 2010.
+1. Open **OneNote** in **Sync sources**. Set **Sync with** to **Connected handheld** and select the **Wine prefix** with OneNote.
 2. Open a local notebook in OneNote. In Frondly, click **Load sections** and choose a section.
 3. Connect the handheld in **Devices**. The connection stays open after its sync.
 4. Go back to **OneNote** and click **Sync notes**.
@@ -34,7 +34,7 @@ Click **Disconnect** in **Devices** when you're done. If a OneNote sync is runni
 
 1. Start Frond with ActiveSync and `--rapi-listen unix:/path/to/private/frond-rapi.sock`. The socket has to be in a folder only you can use.
 2. Open ActiveSync in Windows Mobile and let it connect.
-3. Open **OneNote** in **Sync sources**. Set **Sync with** to **Frond emulator**, enter the socket's path and select the **Wine prefix** with OneNote 2010.
+3. Open **OneNote** in **Sync sources**. Set **Sync with** to **Frond emulator**, enter the socket's path and select the **Wine prefix** with OneNote.
 4. Open a local notebook in OneNote. In Frondly, click **Load sections**, choose a section and click **Sync notes**.
 
 ## Edit and sync again
@@ -64,11 +64,11 @@ Frondly remembers which page it made for each note, even if you change `--sync-r
 
 While it reads or writes a note, Frondly keeps a copy in the handheld's `\Temp` folder and removes it afterwards. If the connection drops, the next sync removes what was left.
 
-## Fix OneNote 2010 in Wine
+## Fix OneNote in Wine
 
-Both of these were needed in a 32-bit Wine 10.0 prefix. Replace `/path/to/office-prefix` with your own prefix, and open OneNote again with the same one afterwards.
+In a 32-bit Wine 10.0 prefix, OneNote 2010 needed both of these and OneNote 2007 only needed the second one. Replace `/path/to/office-prefix` with your own prefix, and open OneNote again with the same one afterwards.
 
-If OneNote says Desktop Experience is missing, close it and add the InkDisp registry value. It comes from [Wine bug 47135, comment 11](https://bugs.winehq.org/show_bug.cgi?id=47135#c11).
+If OneNote 2010 says Desktop Experience is missing, close it and add the InkDisp registry value. It comes from [Wine bug 47135, comment 11](https://bugs.winehq.org/show_bug.cgi?id=47135#c11).
 
 ```sh
 WINEPREFIX="/path/to/office-prefix" wine reg add \
@@ -76,7 +76,7 @@ WINEPREFIX="/path/to/office-prefix" wine reg add \
   /ve /t REG_SZ /d '{7D868ACD-1A5D-4a47-A247-F39741353012}' /reg:32
 ```
 
-If OneNote opens and crashes, set it to use Office's RichEdit library.
+If OneNote crashes as it opens, set it to use Office's RichEdit library.
 
 ```sh
 WINEPREFIX="/path/to/office-prefix" wine reg add \

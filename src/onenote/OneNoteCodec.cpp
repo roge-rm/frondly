@@ -93,13 +93,17 @@ bool isPlainText(QStringView text) {
     return true;
 }
 
-bool isPlainDesktopParagraph(bool title, const QString& style, const QString& quickStyle, const QString& alignment) {
-    static const QRegularExpression titleFont(
-        R"re(\Afont-family:Calibri;font-size:17(?:\.0+)?pt;?\z)re",
+bool isPlainDesktopStyle(bool title, const QString& style) {
+    static const QRegularExpression font(
+        R"re(\Afont-family:Calibri;font-size:(11|17)(?:\.0+)?pt;?\z)re",
         QRegularExpression::CaseInsensitiveOption);
+    return style.isEmpty() || font.match(style).captured(1) == (title ? "17" : "11");
+}
+
+bool isPlainDesktopParagraph(bool title, const QString& style, const QString& quickStyle, const QString& alignment) {
     const bool defaultQuickStyle = quickStyle.isEmpty() || quickStyle == "p" || (title && quickStyle == "PageTitle");
     return defaultQuickStyle && (alignment.isEmpty() || alignment == "left") &&
-        (style.isEmpty() || (title && titleFont.match(style).hasMatch()));
+        (style.isEmpty() || (title && isPlainDesktopStyle(title, style)));
 }
 
 } // namespace oneNote

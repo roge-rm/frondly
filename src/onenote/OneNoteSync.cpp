@@ -44,7 +44,7 @@ constexpr int maxReply = 16 * 1024 * 1024;
 constexpr quint32 maxNotes = 16384;
 const auto temporaryPath = QStringLiteral("\\Temp\\frondly-note-");
 const auto deviceIdPath = QStringLiteral("\\frondly-onenote-device.id");
-const auto xmlSchema = QStringLiteral("http://schemas.microsoft.com/office/onenote/2010/onenote");
+const auto schema2007 = QStringLiteral("http://schemas.microsoft.com/office/onenote/2007/onenote");
 const auto markerName = QStringLiteral("Frondly.MobileNote");
 
 QString tr(const char* text) { return QCoreApplication::translate("OneNoteSync", text); }
@@ -289,11 +289,19 @@ private:
     const int wait;
 };
 
+} // namespace
+
+// The page changed before the write, found by the helper or by OneNote.
+bool pageChanged(const QByteArray& reply) {
+    return reply == "frondly error 800704d5" || reply == "frondly error 80042010";
+}
+
+namespace {
 class Desktop : public DesktopLink {
 public:
     explicit Desktop(const QString& prefix) {
         if (!QFileInfo(prefix + "/system.reg").isFile() || !QFileInfo(prefix + "/drive_c").isDir())
-            fail(tr("Choose an existing Wine prefix with OneNote 2010 installed."));
+            fail(tr("Choose an existing Wine prefix with OneNote installed."));
         const auto wine = QStandardPaths::findExecutable("wine");
         if (wine.isEmpty()) fail(tr("Wine is required to open the selected OneNote installation."));
         auto environment = QProcessEnvironment::systemEnvironment();
@@ -303,7 +311,7 @@ public:
         process.start(wine, {helper("desktop.exe")});
         if (!process.waitForStarted(timeout)) fail(tr("Could not start the OneNote desktop helper."));
         const auto reply = read();
-        if (reply != "frondly ready") fail(tr("Could not open OneNote 2010 (%1).").arg(QString::fromLatin1(reply)));
+        if (reply != "frondly ready") fail(tr("Could not open OneNote (%1).").arg(QString::fromLatin1(reply)));
     }
 
     ~Desktop() override {
@@ -322,10 +330,10 @@ public:
     }
 
     // The helper marks the page as soon as it's made, so it can be found again if the reply is lost.
-    QString create(const QString& section, const QString& marker) override {
+    QString create(const QString& section, const QString& marker, const QString& schema) override {
         const auto page = QString("<one:Page xmlns:one=\"%1\" ID=\"{page}\">"
             "<one:Meta name=\"%2\" content=\"%3\"/></one:Page>")
-            .arg(xmlSchema, markerName, marker);
+            .arg(schema, markerName, marker);
         return QString::fromUtf8(send("create " + section.toUtf8().toHex() + ' ' + page.toUtf8().toHex(), "create"));
     }
 
@@ -341,11 +349,11 @@ private:
         request += '\n';
         if (process.write(request) != request.size() ||
             (process.bytesToWrite() && !process.waitForBytesWritten(timeout)))
-            fail(tr("Could not send a request to OneNote 2010."));
+            fail(tr("Could not send a request to OneNote."));
         const auto reply = read();
-        if (allowRetry && reply == "frondly error 800704d5") return "retry";
+        if (allowRetry && pageChanged(reply)) return "retry";
         if (!reply.startsWith("frondly ok "))
-            throw DesktopError{{tr("OneNote 2010 could not %1 (%2).").arg(QString::fromLatin1(op),
+            throw DesktopError{{tr("OneNote could not %1 (%2).").arg(QString::fromLatin1(op),
                                    QString::fromLatin1(reply))},
                                reply.mid(14).toUInt(nullptr, 16)};
         return QByteArray::fromHex(reply.mid(11));
@@ -428,20 +436,25 @@ QString markupText(const QDomElement& element) {
 }
 
 // Text as HTML in an XML text node. OneNote folds spaces at the ends and in runs unless they're in a spacerun span.
-QString textXml(const QString& text) {
+// OneNote 2010 only keeps non-breaking spaces in one, and OneNote 2007 only keeps ordinary ones.
+QString textXml(const QString& text, const QString& schema) {
     static const QRegularExpression spaces("^ +| +$|  +");
+    const QString space = schema == schema2007 ? " " : "&nbsp;";
     QString html;
     qsizetype end = 0;
     for (auto matches = spaces.globalMatch(text); matches.hasNext();) {
         const auto match = matches.next();
         html += text.mid(end, match.capturedStart() - end).toHtmlEscaped() +
-            QString("<span style='mso-spacerun:yes'>%1</span>").arg(QString("&nbsp;").repeated(match.capturedLength()));
+            QString("<span style='mso-spacerun:yes'>%1</span>").arg(space.repeated(match.capturedLength()));
         end = match.capturedEnd();
     }
     return (html + text.mid(end).toHtmlEscaped()).toHtmlEscaped();
 }
 
-std::optional<QString> plainHtml(QString html) {
+std::optional<QString> plainHtml(QString html, bool lineEnds) {
+    // OneNote ends the line after a break as well, 2010 twice.
+    if (!lineEnds)
+        html.replace(QRegularExpression("(<br\\s*/?>)\n+", QRegularExpression::CaseInsensitiveOption), "\\1");
     html.replace(QRegularExpression("<br\\s*/?>", QRegularExpression::CaseInsensitiveOption), "\n");
     html.remove(QRegularExpression("<span\\s*>", QRegularExpression::CaseInsensitiveOption));
     html.remove(QRegularExpression("</span\\s*>", QRegularExpression::CaseInsensitiveOption));
@@ -457,11 +470,14 @@ std::optional<QString> plainHtml(QString html) {
 
 struct Page {
     Text text;
+    // The body as Frondly 0.6.0 read it, with the line ends OneNote puts after a line break.
+    QString oldBody;
     QString outlineId;
     QStringList paragraphIds;
     double date{0};
     QByteArray expected;
     QString marker;
+    QString schema;
 };
 
 QString mobileMarker(const QDomElement& root) {
@@ -478,9 +494,12 @@ std::optional<Page> readPage(DesktopLink& desktop, const QString& id, const QStr
     const auto root = xml(page.expected).documentElement();
     if (root.localName() != "Page" || root.attribute("ID") != id) return {};
     page.marker = mobileMarker(root);
+    page.schema = root.namespaceURI();
     auto date = QDateTime::fromString(root.attribute("lastModifiedTime"), Qt::ISODateWithMs);
     if (!date.isValid()) date = QDateTime::fromString(hierarchyTimestamp, Qt::ISODateWithMs);
     if (date.isValid()) page.date = date.toMSecsSinceEpoch() / 86400000.0 + 25569;
+    // OneNote 2007 puts what all the text has in common on the page, title or outline.
+    if (!isPlainDesktopStyle(false, root.attribute("style"))) return {};
     int outlineCount = 0;
     QMap<QString, QString> quickStyles;
     for (const auto& child : children(root)) {
@@ -503,7 +522,8 @@ std::optional<Page> readPage(DesktopLink& desktop, const QString& id, const QStr
         }
         if (kind == "PageSettings" || kind == "Meta") continue;
         if (kind != "Title" && kind != "Outline") return {};
-        QStringList values;
+        if (!isPlainDesktopStyle(kind == "Title", child.attribute("style"))) return {};
+        QStringList values, oldValues;
         const auto paragraphs = children(child, "OEChildren");
         const auto container = kind == "Title" ? child : paragraphs.value(0);
         if (kind == "Outline") {
@@ -522,13 +542,15 @@ std::optional<Page> readPage(DesktopLink& desktop, const QString& id, const QStr
             if (item.localName() != "OE" || !isPlainDesktopParagraph(kind == "Title",
                 item.attribute("style"), quickStyles.value(quickStyle, quickStyle), item.attribute("alignment")) ||
                 !allowedAttributes(item, paragraphAttributes)) return {};
-            QString text;
+            QString text, oldText;
             for (const auto& markup : children(item)) {
                 if (markup.localName() != "T" || markup.hasAttributes()) return {};
                 if (!children(markup).isEmpty()) return {};
-                const auto parsed = plainHtml(markupText(markup));
-                if (!parsed) return {};
+                const auto html = markupText(markup);
+                const auto parsed = plainHtml(html, false), old = plainHtml(html, true);
+                if (!parsed || !old) return {};
                 text += *parsed;
+                oldText += *old;
             }
             if (kind == "Outline") {
                 const auto id = item.attribute("objectID");
@@ -536,12 +558,14 @@ std::optional<Page> readPage(DesktopLink& desktop, const QString& id, const QStr
                 page.paragraphIds.append(id);
             }
             values.append(text);
+            oldValues.append(oldText);
         }
         if (kind == "Title") {
             if (values.size() > 1 || values.join(u'\n').contains(u'\n')) return {};
             page.text.title = values.join(u'\n');
         } else {
             page.text.body = values.join(u'\n');
+            page.oldBody = oldValues.join(u'\n');
         }
     }
     return page;
@@ -552,7 +576,7 @@ QString pageXml(const QString& id, const Page& before, const Text& desired, cons
         QString(" objectID=\"%1\"").arg(before.outlineId.toHtmlEscaped());
     const auto title = before.text.title == desired.title ? QString{} :
         QString("<one:Title><one:OE><one:T>%1</one:T></one:OE></one:Title>")
-            .arg(textXml(desired.title));
+            .arg(textXml(desired.title, before.schema));
     QString content;
     if (before.text.body != desired.body) {
         QString body;
@@ -562,14 +586,14 @@ QString pageXml(const QString& id, const Page& before, const Text& desired, cons
             const auto paragraph = id.isEmpty() ? QString{} :
                 QString(" objectID=\"%1\"").arg(id.toHtmlEscaped());
             body += QString("<one:OE%1><one:T>%2</one:T></one:OE>")
-                .arg(paragraph, textXml(lines[i]));
+                .arg(paragraph, textXml(lines[i], before.schema));
         }
         content = QString("<one:Outline%1><one:OEChildren>%2</one:OEChildren></one:Outline>").arg(outline, body);
     }
     const auto metadata = before.marker.isEmpty() ?
         QString("<one:Meta name=\"%1\" content=\"%2\"/>").arg(markerName, marker) : QString{};
     return QString("<one:Page xmlns:one=\"%1\" ID=\"%2\">%3%4%5</one:Page>")
-        .arg(xmlSchema, id.toHtmlEscaped(), metadata, title, content);
+        .arg(before.schema, id.toHtmlEscaped(), metadata, title, content);
 }
 
 QJsonObject pack(const Text& text) { return {{"title", text.title}, {"body", text.body}}; }
@@ -664,6 +688,7 @@ public:
         const auto root = xml(desktop.call("pages", section)).documentElement();
         if (root.localName() != "Section" || root.attribute("ID") != section)
             fail(tr("Could not read the selected OneNote section."));
+        schema = root.namespaceURI();
         for (const auto& page : children(root, "Page"))
             pages.insert(page.attribute("ID"), {page.attribute("name"), page.attribute("lastModifiedTime")});
     }
@@ -693,6 +718,8 @@ public:
     }
 
     QMap<QString, SectionPage> pages;
+    // The XML namespace of the OneNote version that answered. Changes are sent back in it.
+    QString schema;
 
 private:
     DesktopLink& desktop;
@@ -779,7 +806,7 @@ void syncRecord(Ledger& ledger, DesktopLink& desktop, MobileLink& mobile, quint3
             {"direction", "create"}, {"before", pack({})}, {"wanted", pack(device->text)}}}};
         ledger.put(row, entry);
         try {
-            pageId = desktop.create(section, marker);
+            pageId = desktop.create(section, marker, index.schema);
         } catch (const DesktopError& error) {
             if (creationRefused(error.code)) ledger.remove(row);
             throw;
@@ -794,7 +821,7 @@ void syncRecord(Ledger& ledger, DesktopLink& desktop, MobileLink& mobile, quint3
         noteNotice(result, oid, tr("Its mapped desktop page is missing from the selected section."), true);
         return;
     }
-    const auto page = readPage(desktop, pageId, index.pages.value(pageId).timestamp);
+    auto page = readPage(desktop, pageId, index.pages.value(pageId).timestamp);
     if (!page) {
         noteNotice(result, oid, tr("The desktop page contains unsupported content."), false);
         return;
@@ -815,6 +842,9 @@ void syncRecord(Ledger& ledger, DesktopLink& desktop, MobileLink& mobile, quint3
         const auto wanted = unpack(pending.value("wanted"));
         if ((direction == "mobile" ? device->text : page->text) == wanted) baseline = wanted;
     }
+    // Frondly 0.6.0 synced more line breaks than the page has. Without a new edit, the note and the page stay as they are.
+    if (!entry.value("breaks").toBool() && page->oldBody == baseline.body) page->text.body = page->oldBody;
+    else entry.insert("breaks", true);
     const auto action = decide(baseline, device->text, page->text);
     if (action == Action::conflict) {
         noteNotice(result, oid, tr("Both versions changed. Both were kept."), true);
@@ -885,6 +915,7 @@ void syncRecord(Ledger& ledger, DesktopLink& desktop, MobileLink& mobile, quint3
         }
         ++result.desktop;
     }
+    entry.insert("breaks", true);
     checkpoint(ledger, row, entry, wanted);
 }
 } // namespace

@@ -207,7 +207,7 @@ if(FRONDLY_TEST_ONENOTE)
     # The test has its own RAPI client, so it doesn't link Frond's.
     add_executable(test-onenote tests/OneNoteSyncTest.cpp src/onenote/ConnectedHandheld.cpp
         src/onenote/OneNoteCodec.cpp src/onenote/OneNoteSync.cpp)
-    target_include_directories(test-onenote PRIVATE src "${frond_common}")
+    target_include_directories(test-onenote PRIVATE src tools/onenote "${frond_common}")
     target_link_libraries(test-onenote PRIVATE Qt6::Core Qt6::Network Qt6::Xml)
     add_test(NAME onenote-sync COMMAND test-onenote)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

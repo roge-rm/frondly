@@ -50,11 +50,11 @@ You see what happens to each record before anything changes, and pick which side
 
 ### OneNote
 
-Also on Linux, plain-text notes sync between OneNote Mobile and OneNote 2010 in Wine. A note has to start on the handheld, and after that you can edit it on either side.
+Also on Linux, plain-text notes sync between OneNote Mobile and OneNote 2007 or 2010 in Wine. A note has to start on the handheld, and after that you can edit it on either side.
 
 <img src="docs/img/onenote.png" alt="The OneNote page set to the connected handheld, with a notebook section chosen" width="640">
 
-OneNote 2010 may need a few fixes to run in Wine, those are on [the OneNote page](docs/onenote.md) with the rest of the setup.
+OneNote may need a few fixes to run in Wine, those are on [the OneNote page](docs/onenote.md) with the rest of the setup.
 
 ---
 

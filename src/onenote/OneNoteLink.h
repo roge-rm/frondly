@@ -35,7 +35,7 @@ class DesktopLink {
 public:
     virtual ~DesktopLink() = default;
     virtual QByteArray call(const QByteArray& op, const QString& text = {}) = 0;
-    virtual QString create(const QString& section, const QString& marker) = 0;
+    virtual QString create(const QString& section, const QString& marker, const QString& schema) = 0;
     virtual bool write(const QString& id, const QString& changes, const QByteArray& expected, double date) = 0;
 };
 

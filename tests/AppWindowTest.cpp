@@ -472,7 +472,7 @@ void oneNoteOnLink() {
                 CHECK(!button(window, "Connect")->isHidden() && !device->isEnabled());
             }
             release();
-            CHECK(until([&] { return status().contains("OneNote 2010 could not hierarchy"); }));
+            CHECK(until([&] { return status().contains("OneNote could not hierarchy"); }));
             CHECK(until([&] { return !button(window, "Connect")->isHidden() && button(window, "Disconnect")->isHidden(); }));
             CHECK(until([&] { return mobile.rapi.state() == QAbstractSocket::UnconnectedState; }));
             CHECK(!shows(window, "The handheld disconnected."));

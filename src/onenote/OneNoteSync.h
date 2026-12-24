@@ -27,6 +27,8 @@ struct MobileNote {
 std::optional<MobileNote> decodeMobile(const QByteArray& packet);
 QByteArray replaceMobileText(const QByteArray& packet, const Text& text);
 bool isPlainText(QStringView text);
+bool pageChanged(const QByteArray& reply);
+bool isPlainDesktopStyle(bool title, const QString& style);
 bool isPlainDesktopParagraph(bool title, const QString& style, const QString& quickStyle, const QString& alignment);
 
 enum class Action { unchanged, sendToDesktop, sendToMobile, conflict };

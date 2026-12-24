@@ -22,7 +22,7 @@ On Linux, these packages let Frondly open more kinds of installers. The names ar
 | `innoextract` | Inno Setup installers |
 | `unshield` | InstallShield cabinets |
 | `msitools` | File names in MSI installers |
-| `wine` | Installers that have to run, and OneNote 2010 |
+| `wine` | Installers that have to run, and OneNote |
 
 For RAR archives on Debian, add `7zip-rar` from the non-free section.
 
