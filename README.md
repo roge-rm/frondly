@@ -49,7 +49,7 @@ Download the package for your distribution from [GitHub Releases](https://github
 On Debian, install the `.deb` with APT.
 
 ```sh
-sudo apt install ./frondly_0.5.0-1_amd64.deb
+sudo apt install ./frondly_0.6.0-1_amd64.deb
 ```
 
 On Fedora, download `frondly-release-key.asc` from the release too and import it.
@@ -61,7 +61,7 @@ sudo rpmkeys --import frondly-release-key.asc
 Then install the RPM for your Fedora version. This one is for Fedora 45.
 
 ```sh
-sudo dnf install ./frondly-0.5.0-1.fc45.x86_64.rpm
+sudo dnf install ./frondly-0.6.0-1.fc45.x86_64.rpm
 ```
 
 ## First sync
