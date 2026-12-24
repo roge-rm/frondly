@@ -1,5 +1,6 @@
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -655,6 +656,9 @@ void oauth()
         return reply(200, {{"access_token", "ephemeral-test-token"}, {"token_type", "Bearer"},
                            {"expires_in", 3600}, {"scope", scopes.join(' ')}});
     };
+    enum { allowed, refused, gone } answer = allowed;
+    QByteArray page;
+    bool closed = false;
     const auto browser = [&](const QUrl& url) {
         CHECK(url.host() == "accounts.google.com");
         const QUrlQuery query(url);
@@ -665,13 +669,23 @@ void oauth()
         const auto state = query.queryItemValue("state");
         const QUrl redirect(returnedRedirect);
         CHECK(redirect.host() == "127.0.0.1" && redirect.port() > 0);
-        const auto callback = [redirect](const QString& suppliedState) {
+        const auto callback = [&, redirect, state](const QString& suppliedState) {
             auto* socket = new QTcpSocket(QCoreApplication::instance());
-            QObject::connect(socket, &QTcpSocket::connected, socket, [socket, redirect, suppliedState] {
-                socket->write("GET /oauth2callback?state=" + suppliedState.toLatin1() + "&code=fake-google-code HTTP/1.1\r\n"
+            QObject::connect(socket, &QTcpSocket::connected, socket, [&, socket, redirect, suppliedState] {
+                socket->write("GET /oauth2callback?state=" + suppliedState.toLatin1() +
+                    (answer == allowed ? "&code=fake-google-code" : "&error=access_denied") + " HTTP/1.1\r\n"
                     "Host: 127.0.0.1:" + QByteArray::number(redirect.port()) + "\r\n\r\n");
+                if (answer != gone) return;
+                socket->flush();
+                socket->abort();
             });
-            QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            QObject::connect(socket, &QTcpSocket::disconnected, socket, [&, socket, last = suppliedState == state] {
+                if (last) {
+                    if (answer != gone) page = socket->readAll();
+                    closed = true;
+                }
+                socket->deleteLater();
+            });
             socket->connectToHost(redirect.host(), static_cast<quint16>(redirect.port()));
         };
         callback("wrong-state");
@@ -680,8 +694,20 @@ void oauth()
     };
     const google::OAuthClient client{"test-id.apps.googleusercontent.com", "test-secret"};
     google::Session session;
-    CHECK(google::authorize(client, PimKind::contacts, browser, session, send, 1500).status == Status::ok);
-    CHECK(session.token == "ephemeral-test-token");
+    for (const auto how : {allowed, refused, gone}) {
+        answer = how;
+        page.clear();
+        closed = false;
+        CHECK(google::authorize(client, PimKind::contacts, browser, session, send, 30000).status ==
+              (how == allowed ? Status::ok : Status::unauthorized));
+        CHECK(session.token == (how == allowed ? "ephemeral-test-token" : ""));
+        // The whole page is on its way by now, though nothing here has run the browser since.
+        QElapsedTimer waited;
+        waited.start();
+        while (!closed && waited.elapsed() < 30000) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        CHECK(closed);
+        if (how != gone) CHECK(page.startsWith("HTTP/1.1 200 OK\r\n") && page.endsWith("\r\n\r\nReturn to Frondly to finish Google sign-in."));
+    }
     CHECK(google::authorize(client, PimKind::contacts, [](const QUrl&) { return true; }, session, send, 20)
         .status == Status::unauthorized && session.token.isEmpty());
 }

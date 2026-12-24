@@ -63,6 +63,12 @@ If it hasn't answered after about 10 seconds, Frondly shows the address it's try
 
 With the .deb or .rpm package you don't have to do anything, it lets Frondly use port 990.
 
+With this permission, a Wine that needs `LD_LIBRARY_PATH` doesn't get it from Frondly, and Evolution sync only works if the session bus is in its standard place, `$XDG_RUNTIME_DIR/bus`. If either is a problem, remove the permission with this command and use one of the other ways below for Windows Mobile. Updating the package adds it again.
+
+```sh
+sudo setcap -r /usr/bin/frondly
+```
+
 Most Linux systems keep ports below 1024 for administrators, so a build from source can't listen on 990 by itself. Frondly then shows the command that allows it for Frondly only, with the path of the program you're running. Start Frondly again after it, and do it again after each build.
 
 ```sh

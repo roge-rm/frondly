@@ -2,6 +2,8 @@
 
 export QT_QPA_PLATFORM = offscreen
 export CTEST_OUTPUT_ON_FAILURE = 1
+# Qt can send its messages to the journal without this.
+export QT_FORCE_STDERR_LOGGING = 1
 
 %:
 	dh $@ --buildsystem=cmake
@@ -16,6 +18,12 @@ override_dh_auto_configure:
 # The full GPL is in /usr/share/common-licenses.
 execute_after_dh_auto_install:
 	rm debian/frondly/usr/share/doc/frondly/LICENSE
+	# dh_strip only strips Linux programs.
+	x86_64-w64-mingw32-strip debian/frondly/usr/libexec/frondly/installer-shims/*.exe \
+		debian/frondly/usr/libexec/frondly/installer-shims/*.dll
+	i686-w64-mingw32-strip debian/frondly/usr/libexec/frondly/installer-shims/x86/*.exe \
+		debian/frondly/usr/libexec/frondly/installer-shims/x86/*.dll \
+		debian/frondly/usr/libexec/frondly/onenote-helpers/desktop.exe
 	desktop-file-validate debian/frondly/usr/share/applications/com.rm.frondly.desktop
 	appstreamcli validate --no-net debian/frondly/usr/share/metainfo/com.rm.frondly.metainfo.xml
 	test -f debian/frondly/usr/share/icons/hicolor/256x256/apps/com.rm.frondly.png

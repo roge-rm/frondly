@@ -2,6 +2,7 @@
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDeadlineTimer>
 #include <QEventLoop>
 #include <QFile>
 #include <QHostAddress>
@@ -163,6 +164,11 @@ Error authorize(const OAuthClient& client, frondSync::PimKind kind,
     interruption.start(200);
     if (!openBrowser(login)) return {Status::failed, tr("Could not open the browser for Google sign-in.")};
     if (!finished) loop.exec();
+    // Returning drops the connections, so the pages still being sent go out first. A browser that is gone can't hold this up.
+    const QDeadlineTimer sending(1000);
+    for (auto* socket : server.findChildren<QTcpSocket*>()) {
+        if (socket->state() == QAbstractSocket::ClosingState) socket->waitForDisconnected(int(sending.remainingTime()));
+    }
     server.close();
     if (!finished || denied || QThread::currentThread()->isInterruptionRequested())
         return {Status::unauthorized, tr("Google sign-in expired or was cancelled. Try again.")};

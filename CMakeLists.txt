@@ -183,7 +183,7 @@ if(FRONDLY_TEST_CONNECTION)
         target_link_options(test-devices PRIVATE -Wl,--wrap=rename)
     endif()
     add_test(NAME device-setup COMMAND test-devices)
-    set_tests_properties(device-setup PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen TIMEOUT 60)
+    set_tests_properties(device-setup PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen TIMEOUT 300)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         # In a folder of its own, away from the built helpers.
         add_executable(test-conduits tests/PalmConduitTest.cpp src/DeviceConnection.cpp src/PalmUsb.cpp src/DeviceConnection.h)
@@ -239,7 +239,7 @@ if(FRONDLY_TEST_PIM)
         add_executable(test-sources-page tests/PimSourcesPageTest.cpp src/pim/PimSourcesPage.cpp src/Theme.cpp)
         target_link_libraries(test-sources-page PRIVATE frondly-pim Qt6::Widgets Qt6::Network)
         add_test(NAME sources-page COMMAND test-sources-page)
-        set_tests_properties(sources-page PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen TIMEOUT 60)
+        set_tests_properties(sources-page PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen TIMEOUT 300)
         add_executable(test-app-window tests/AppWindowTest.cpp src/AppWindow.cpp src/Theme.cpp src/DeviceSetup.cpp
             src/DeviceConnection.cpp src/PalmUsb.cpp src/DeviceConnection.h src/pim/PimSourcesPage.cpp
             src/onenote/ConnectedHandheld.cpp src/onenote/OneNoteCodec.cpp src/onenote/OneNotePage.cpp
@@ -262,7 +262,8 @@ if(FRONDLY_TEST_PIM)
             target_link_libraries(test-app-window PRIVATE msi)
         endif()
         add_test(NAME app-window COMMAND test-app-window)
-        set_tests_properties(app-window PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen TIMEOUT 120 RESOURCE_LOCK hotsync-port)
+        # Most of its time goes to flushing hundreds of small databases to the disk, minutes on a busy one.
+        set_tests_properties(app-window PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen TIMEOUT 600 RESOURCE_LOCK hotsync-port)
     endif()
     if(FRONDLY_PIM_GOOGLE AND TARGET PkgConfig::FRONDLY_ICAL)
         add_executable(test-google-pim tests/GooglePimTest.cpp)

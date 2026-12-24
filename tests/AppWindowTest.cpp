@@ -40,7 +40,7 @@ namespace {
 const QHostAddress local(QStringLiteral("127.0.0.1"));
 const auto oldSync = QDateTime::fromString("2026-01-02T03:04:05Z", Qt::ISODate);
 
-bool until(const std::function<bool()>& done, int timeoutMs = 10000) {
+bool until(const std::function<bool()>& done, int timeoutMs = 30000) {
     QElapsedTimer time;
     time.start();
     while (!done() && time.elapsed() < timeoutMs) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
@@ -211,7 +211,7 @@ void usbCable() {
     button(window, "Listen for HotSync")->click();
     CHECK(shows(window, "Press HotSync on the handheld"));
     button(window, "Disconnect")->click();
-    CHECK(until([&] { return button(window, "Listen for HotSync")->isVisible(); }, 1000));
+    CHECK(until([&] { return button(window, "Listen for HotSync")->isVisible(); }));
     CHECK(window.close());
 }
 

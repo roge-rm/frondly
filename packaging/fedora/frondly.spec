@@ -59,8 +59,14 @@ and queues handheld apps for installation.
 
 %install
 %cmake_install
+# RPM only strips Linux programs.
+helpers=%{buildroot}%{_libexecdir}/frondly
+x86_64-w64-mingw32-strip $helpers/installer-shims/*.exe $helpers/installer-shims/*.dll
+i686-w64-mingw32-strip $helpers/installer-shims/x86/*.exe $helpers/installer-shims/x86/*.dll $helpers/onenote-helpers/desktop.exe
 
 %check
+# Qt sends its messages to the journal without this.
+export QT_FORCE_STDERR_LOGGING=1
 %ctest
 desktop-file-validate %{buildroot}%{_datadir}/applications/com.rm.frondly.desktop
 appstreamcli validate --no-net %{buildroot}%{_datadir}/metainfo/com.rm.frondly.metainfo.xml

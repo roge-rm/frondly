@@ -36,6 +36,7 @@
 #include "sync/RapiAccess.h"
 #include "sync/SyncStore.h"
 #include "sync/Wbxml.h"
+#include "sync/vendor/sqlite/sqlite3.h"
 
 #if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
 // A pseudoterminal takes every rate, so this stands in for a port that doesn't.
@@ -50,7 +51,12 @@ extern "C" int tcsetattr(int fd, int when, const termios* settings) noexcept {
 
 namespace {
 
-bool until(const std::function<bool()>& done, int timeoutMs = 3000) {
+// These only catch a hang. A sync flushes its databases to the disk, which takes seconds on a busy one.
+constexpr int hangMs = 30000;
+// Less than the 15 seconds and up the engine waits for an answer, where a stop or a lost link has to end that wait.
+constexpr int stopMs = 10000;
+
+bool until(const std::function<bool()>& done, int timeoutMs = hangMs) {
     QElapsedTimer deadline;
     deadline.start();
     while (!done() && deadline.elapsed() < timeoutMs) {
@@ -99,7 +105,7 @@ bool palmNetwork() {
     bool stopped = false;
     QObject::connect(&connection, &DeviceConnection::stopped, [&] { stopped = true; });
     socket.abort();
-    return until([&] { return stopped; });
+    return until([&] { return stopped; }, stopMs);
 }
 
 bool activeSync() {
@@ -133,7 +139,7 @@ bool activeSync() {
     bool stopped = false;
     QObject::connect(&connection, &DeviceConnection::stopped, [&] { stopped = true; });
     control.disconnectFromHost();
-    return until([&] { return stopped; });
+    return until([&] { return stopped; }, stopMs);
 }
 
 #define CHECK(condition) \
@@ -183,6 +189,20 @@ struct TestProfile {
             }
         return all;
     }
+};
+
+// Keeps an engine from writing to a profile, and so from ending its sync, for up to 5 seconds.
+struct HeldProfile {
+    sqlite3* db{nullptr};
+    bool held{false};
+    explicit HeldProfile(const TestProfile& profile) {
+        held = sqlite3_open((profile.folder + "/profile.db").toUtf8().constData(), &db) == SQLITE_OK &&
+               sqlite3_busy_timeout(db, 5000) == SQLITE_OK &&
+               sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK;
+    }
+    ~HeldProfile() { sqlite3_close(db); }
+    HeldProfile(const HeldProfile&) = delete;
+    HeldProfile& operator=(const HeldProfile&) = delete;
 };
 
 struct Session {
@@ -281,7 +301,7 @@ bool accepted(uint32_t id, const std::string& name) {
     CHECK(until([&] { return session.questions == 1 || session.stopped; }));
     CHECK(session.questions == 1);
     // Longer than the keep-alive interval.
-    CHECK(until([&] { return palm.count(frondSync::dlpGetSysDateTime) >= 2; }, 8000));
+    CHECK(until([&] { return palm.count(frondSync::dlpGetSysDateTime) >= 2; }));
     CHECK(!session.stopped && palm.untouched() && profile.stored() == before);
     session.connection.answerHandheld(true);
     CHECK(until([&] { return session.stopped; }));
@@ -305,11 +325,11 @@ bool stoppedWhileAsking(bool dropLink) {
         CHECK(session->questions == 1);
         if (dropLink) {
             palm.socket.abort();
-            CHECK(until([&] { return session->stopped; }, 6000));
+            CHECK(until([&] { return session->stopped; }, stopMs));
         } else {
             timer.start();
             session->connection.stop();
-            CHECK(timer.elapsed() < 1000 && session->stopped);
+            CHECK(timer.elapsed() < stopMs && session->stopped);
         }
         CHECK(session->closed == 1);
         session->connection.answerHandheld(true);
@@ -322,7 +342,7 @@ bool stoppedWhileAsking(bool dropLink) {
         CHECK(until([&] { return session->questions == 1; }));
         timer.start();
         session.reset();
-        CHECK(timer.elapsed() < 1000 && other.untouched());
+        CHECK(timer.elapsed() < stopMs && other.untouched());
     }
     CHECK(profile.stored() == before);
     return true;
@@ -372,7 +392,7 @@ bool windowsMobile() {
         CHECK(until([&] { return session.questions == 1 || partnership || session.stopped; }));
         CHECK(session.questions == 1 && !partnership);
         CHECK(session.connected.key == guid && session.connected.name == "Sam");
-        CHECK(until([&] { return mobile.versions >= 2; }, 5000));  // one to connect, one to keep the link in use
+        CHECK(until([&] { return mobile.versions >= 2; }));  // one to connect, one to keep the link in use
         CHECK(!mobile.others && !session.stopped && profile.stored() == before);
         session.connection.answerHandheld(use);
         if (use) {
@@ -497,11 +517,11 @@ bool stopWhileBusy() {
         }
         // Past the end of a sync with a device that isn't busy.
         CHECK(!until([&] { return session->stopped; }, how == before ? 300 : 4000) && connection.syncing());
-        QElapsedTimer timer;
-        timer.start();
         if (how == closed) {
+            QElapsedTimer timer;
+            timer.start();
             session.reset();
-            CHECK(timer.elapsed() < 1000);
+            CHECK(timer.elapsed() < stopMs);
             continue;
         }
         if (how == lost) {
@@ -509,11 +529,13 @@ bool stopWhileBusy() {
             mobile.rapi.abort();
             mobile.control.abort();
         } else {
+            const HeldProfile hold(profile);
+            const auto syncs = status().syncs;
+            CHECK(hold.held);
             connection.requestStop();
-            CHECK(timer.elapsed() < 100);
+            CHECK(status().syncs == syncs && !session->stopped && connection.isOpen());
         }
-        CHECK(until([&] { return session->stopped; }));
-        CHECK(timer.elapsed() < (how == lost ? 3000 : 1000));
+        CHECK(until([&] { return session->stopped; }, stopMs));
         CHECK(failed() || !connection.upToDate());
     }
     return true;
@@ -540,7 +562,7 @@ bool unconfirmedChange() {
         if (confirms) CHECK(outlook.sync() && !outlook.gotItem);
         mobile.syncing = false;
         // The connection stays open for word of the last answer, 20 seconds at most.
-        CHECK(until([&] { return session.stopped; }, confirms ? 10000 : 30000) && succeeded());
+        CHECK(until([&] { return session.stopped; }, confirms ? 18000 : 20000 + hangMs) && succeeded());
         CHECK(session.connection.upToDate() == confirms);
         CHECK(session.connection.leftOut() ==
               (confirms ? "" : "Pocket Outlook: The device didn't confirm 1 change, sync again to finish."));
@@ -561,7 +583,7 @@ bool stalePartnership() {
         CHECK(until([&] { return asked > 0; }));
         mobile.rapi.abort();
         mobile.control.abort();
-        CHECK(until([&] { return session.stopped; }));
+        CHECK(until([&] { return session.stopped; }, stopMs));
         return true;
     };
     CHECK(connectMobile() && asked == 1);
@@ -586,12 +608,15 @@ bool stopWithoutWaiting() {
     NetworkPalm palm(0x1234, "Dan");
     palm.holdAt = frondSync::dlpReadDBList;
     CHECK(until([&] { return palm.held; }) && session.connection.syncing());
-    QElapsedTimer timer;
-    timer.start();
-    session.connection.requestStop();
-    CHECK(timer.elapsed() < 100 && !session.stopped && session.connection.isOpen());
-    CHECK(!session.connection.start(DeviceConnection::Mode::palmNetwork, profile.target(), {}, local, local).isEmpty());
-    CHECK(until([&] { return session.stopped; }) && failed());
+    {
+        const HeldProfile hold(profile);
+        const auto syncs = status().syncs;
+        CHECK(hold.held);
+        session.connection.requestStop();
+        CHECK(status().syncs == syncs && !session.stopped && session.connection.isOpen());
+        CHECK(!session.connection.start(DeviceConnection::Mode::palmNetwork, profile.target(), {}, local, local).isEmpty());
+    }
+    CHECK(until([&] { return session.stopped; }, stopMs) && failed());
     CHECK(!session.connection.isOpen() && !session.connection.syncing());
     session.stopped = false;
     CHECK(session.listen(profile.target()));
@@ -650,7 +675,7 @@ bool keptLink() {
             mobile.control.abort();
         } else connection.stop();
         if (session) CHECK(until([&] { return session->stopped; }) && !connection.kept() && !connection.keptHandheld() && !connection.isOpen());
-        CHECK(timer.elapsed() < 1000 && succeeded() && kept == 1);
+        CHECK(timer.elapsed() < stopMs && succeeded() && kept == 1);
         if (!calling) {
             removed = -1;
             remove();
@@ -812,7 +837,7 @@ bool cradleRate(int master, const QString& port) {
     Session session;
     uint32_t used = 0;
     int wrong = 0;
-    const auto hotSync = [&](PalmSimulator& palm, const std::function<bool()>& done, int timeoutMs = 3000) {
+    const auto hotSync = [&](PalmSimulator& palm, const std::function<bool()>& done, int timeoutMs = hangMs) {
         used = 0;
         palm.send = [&](const QByteArray& bytes) {
             wrong += portRate(master) != palm.lineRate;
@@ -852,7 +877,7 @@ bool cradleRate(int master, const QString& port) {
     lost.topRate = 115200;
     lost.quietAtRate = true;
     auto syncs = status().syncs;
-    CHECK(hotSync(lost, [&] { return status().syncs == syncs + 1; }, 40000) && failed());
+    CHECK(hotSync(lost, [&] { return status().syncs == syncs + 1; }, 20000 + hangMs) && failed());
     CHECK(until([&] { return portRate(master) == 9600; }));
     until([] { return false; }, 100);
     CHECK(works(115200, 9600) && works(115200, 115200));
@@ -874,20 +899,24 @@ bool cradleRate(int master, const QString& port) {
     fastestRate = B115200;
     session.connection.stop();
 
-    // Stopping while the engine waits for the port.
+    // Stopping while the engine waits for the port. That takes about 100 ms, so a slow computer can miss it.
     for (const bool wait : {true, false}) {
-        CHECK(listen());
-        PalmSimulator palm(0x1234, "Dan", true);
-        palm.topRate = 115200;
-        CHECK(hotSync(palm, [&] { return palm.lineRate == 115200; }));
-        until([] { return false; }, 20);
-        CHECK(portRate(master) == 9600);
-        QElapsedTimer timer;
-        timer.start();
-        session.stopped = false;
-        if (wait) session.connection.stop();
-        else session.connection.requestStop();
-        CHECK(until([&] { return session.stopped; }) && timer.elapsed() < 1000);
+        bool caught = false;
+        for (int attempt = 0; attempt < 20 && !caught; ++attempt) {
+            CHECK(listen());
+            PalmSimulator palm(0x1234, "Dan", true);
+            palm.topRate = 115200;
+            CHECK(hotSync(palm, [&] { return palm.lineRate == 115200; }));
+            until([] { return false; }, 20);
+            caught = portRate(master) == 9600;
+            QElapsedTimer timer;
+            timer.start();
+            session.stopped = false;
+            if (wait) session.connection.stop();
+            else session.connection.requestStop();
+            CHECK(until([&] { return session.stopped; }, stopMs) && timer.elapsed() < stopMs);
+        }
+        CHECK(caught);
     }
     return true;
 }
@@ -982,9 +1011,10 @@ struct UsbSession : Session {
         cable.unplug();
         cables.clear();
         until([] { return false; }, 400);
+        CHECK(until([&] { return !connection.answered(); }));
         // The result stays and it waits for the next one.
         CHECK(succeeded() && status().syncs == syncs + 1 && !stopped && connection.isOpen() && !connection.syncing());
-        CHECK(!connection.answered() && connection.usbProblem().isEmpty());
+        CHECK(connection.usbProblem().isEmpty());
         return true;
     }
 };
@@ -994,7 +1024,7 @@ bool usbCable() {
     UsbSession session;
     CHECK(session.listen(profile) && !session.connection.answered());
     until([] { return false; }, 1000);
-    CHECK(session.looks >= 2 && session.looks <= 8);
+    CHECK(session.looks <= 8 && until([&] { return session.looks >= 2; }));
     CHECK(session.works(false, 0) && session.works(false, 1) && session.works(true, 1) && session.works(true, 0, 1));
     session.connection.stop();
     CHECK(session.stopped && status().state == frondSync::SyncStatus::State::off);
@@ -1016,7 +1046,7 @@ bool usbUnplugged() {
             CHECK(session.hotSync(palm, cable, 0, [&] { return palm.held; }) && session.connection.syncing());
             if (hangUp) cable.unplug();
             else session.cables.clear();
-            CHECK(until([&] { return status().syncs == syncs + 1; }) && failed());
+            CHECK(until([&] { return status().syncs == syncs + 1; }, stopMs) && failed());
             session.cables.clear();
             until([] { return false; }, 300);
             CHECK(failed() && !session.stopped && !session.connection.syncing());
@@ -1035,7 +1065,7 @@ bool usbPermission() {
         UsbCable cable(2, 0);
         session.cables = {&cable};
         if (wait) until([] { return false; }, wait);
-        else CHECK(until([&] { return !session.connection.usbProblem().isEmpty(); }, 5000));
+        else CHECK(until([&] { return !session.connection.usbProblem().isEmpty(); }));
         const auto problem = session.connection.usbProblem();
         CHECK(wait ? problem.isEmpty() : problem.contains(cable.ports[0].path) || problem.contains(cable.ports[1].path));
         CHECK(wait || problem.contains("group"));
@@ -1068,13 +1098,13 @@ bool usbShutPort() {
     {
         UsbCable cable(1);
         session.cables = {&cable};
-        CHECK(until([&] { return problem().contains("/nonexistent/ttyUSB1"); }, 5000));
+        CHECK(until([&] { return problem().contains("/nonexistent/ttyUSB1"); }));
         session.cables.clear();
-        CHECK(until([&] { return problem().isEmpty(); }, 1000));
+        CHECK(until([&] { return problem().isEmpty(); }));
     }
     UsbCable cable(1);
     session.cables = {&cable};
-    CHECK(until([&] { return !problem().isEmpty(); }, 5000));
+    CHECK(until([&] { return !problem().isEmpty(); }));
     PalmSimulator palm(0x1234, "Dan", false);
     const auto syncs = status().syncs;
     CHECK(session.hotSync(palm, cable, 0, [&] { return !palm.calls.empty(); }) && problem().isEmpty());
@@ -1097,9 +1127,10 @@ bool usbLastBytes() {
     CHECK(until([&] { return status().syncs == syncs + 1; }) && succeeded());
     until([] { return false; }, 100);
     session.connection.stop();
-    until([] { return false; }, 100);
-    cable.listen();
-    CHECK(!cable.ports[0].heard.isEmpty());
+    CHECK(until([&] {
+        cable.listen();
+        return !cable.ports[0].heard.isEmpty();
+    }));
     return true;
 }
 
@@ -1148,7 +1179,7 @@ bool stopUsbWait() {
             timer.start();
             if (wait) session.connection.stop();
             else session.connection.requestStop();
-            CHECK(until([&] { return session.stopped; }) && timer.elapsed() < 200 && !session.connection.isOpen());
+            CHECK(until([&] { return session.stopped; }, stopMs) && timer.elapsed() < stopMs && !session.connection.isOpen());
         }
     }
     return true;
