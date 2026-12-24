@@ -490,6 +490,7 @@ Error DavProvider::read(const Collection& collection, const QUrl& resource, Remo
         decodeError = translate("The DAV server gave no usable revision.");
     }
     if (!result.supported) result.problem = decodeError;
+    result.otherKind = !result.supported && collection.kind != PimKind::contacts && holdsOtherKind(response.body, collection.kind);
     if (payload) *payload = response.body;
     return {};
 }
@@ -537,8 +538,8 @@ Error DavProvider::snapshot(const Collection& collection, Snapshot& result)
                 return {Status::retryLater, translate("The DAV collection changed while Frondly was reading it. Sync again.")};
         }
         cache.insert(id, record);
-        // A shared calendar can contain events, tasks and journals. Wrong-kind resources remain
-        // visible as unsupported to prevent mistaken deletes and are never written in this collection.
+        // A shared calendar can contain events, tasks and journals. Wrong-kind resources stay
+        // in the list as unsupported to prevent mistaken deletes and are never written in this collection.
         result.records.append(std::move(record));
     }
     result.complete = sawCollection;

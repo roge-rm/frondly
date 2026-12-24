@@ -58,6 +58,7 @@ struct RemoteRecord {
     frondSync::PimRecord record;
     bool supported{true};
     QString problem{};  // Why the record isn't supported.
+    bool otherKind{};   // A task in a calendar of events, or the reverse. Only listed when it has a link.
 };
 
 struct Snapshot {

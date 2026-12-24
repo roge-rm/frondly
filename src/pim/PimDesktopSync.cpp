@@ -777,7 +777,7 @@ class Planner {
             sent.append(provider.projected(plan.collection, record).value_or(record));
         }
         for (const auto& [id, item] : plan.remote.asKeyValueRange()) {
-            if (paired.contains(id)) continue;
+            if (paired.contains(id) || item.otherKind) continue;
             bool mayBeSent = held.contains(id) || sentNames.contains(identity(item.record));
             for (const auto& record : std::as_const(sent)) mayBeSent = mayBeSent || (usable(item) && sameRecord(record, item.record));
             if (mayBeSent) {
@@ -854,7 +854,7 @@ class Planner {
             }
         }
         for (const auto& [id, item] : plan.remote.asKeyValueRange()) {
-            if (paired.contains(id) || contested.contains(id) || taken.contains(id)) continue;
+            if (paired.contains(id) || item.otherKind || contested.contains(id) || taken.contains(id)) continue;
             if (!usable(item)) skip(nullptr, &item, obstacle(item));
             else if (waiting.contains(id)) skip(nullptr, &item, tr("May be a record Frondly is still waiting to confirm."));
             else if (reservedNames.contains(identity(item.record)))

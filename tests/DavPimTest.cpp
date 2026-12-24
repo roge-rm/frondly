@@ -233,6 +233,48 @@ void lostUpdate() {
     CHECK(sync.only().fields.at("phone4") == "4444" && sync.only().fields.at("custom1") == "Still Palm only");
 }
 
+QByteArray calendarText(const QByteArray& items) {
+    return "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n" + items + "END:VCALENDAR\r\n";
+}
+
+QByteArray calendarItem(const QByteArray& type, const QByteArray& lines) {
+    return "BEGIN:" + type + "\r\nUID:item\r\nDTSTAMP:20260301T120000Z\r\n" + lines + "END:" + type + "\r\n";
+}
+
+// Events and tasks in one calendar. Each kind leaves the other alone.
+void sharedCalendar() {
+    Server server;
+    server.calendar = true;
+    const auto dav = makeDavProvider(server.url(), {}, {});
+    SlotSync sync(*dav);
+    CHECK(sync.source.collection.kind == PimKind::calendar);
+    const QByteArray times = "DTSTART:20260302T091500\r\nDTEND:20260302T100000\r\n";
+    server.put("/book/event.ics", calendarText(calendarItem("VEVENT", times + "SUMMARY:Event\r\n")));
+    sync.run(1, 0);
+    server.put("/book/task.ics", calendarText(calendarItem("VTODO", "SUMMARY:Task\r\n")));
+    server.put("/book/journal.ics", calendarText(calendarItem("VJOURNAL", "SUMMARY:Note\r\n")));
+    server.put("/book/series.ics", calendarText(
+        calendarItem("VEVENT", "RECURRENCE-ID:20260309T091500\r\n" + times + "SUMMARY:Moved\r\n") +
+        calendarItem("VEVENT", times + "RRULE:FREQ=WEEKLY;COUNT=4\r\nSUMMARY:Series\r\n")));
+    auto shown = sync.preview(true);
+    CHECK(!shown.hasChanges() && shown.conflicts.isEmpty() && shown.skipped == 1 && shown.items.size() == 1);
+    CHECK(shown.items[0].name.startsWith("Series") && shown.items[0].reason.contains("changed occurrences"));
+
+    // An event without a title isn't taken for one of the others.
+    frondSync::PimRecord untitled;
+    untitled.kind = PimKind::calendar;
+    untitled.fields = {{"date", "2026-05-05"}, {"startTime", "09:00"}, {"endTime", "09:30"}};
+    std::string error;
+    CHECK(sync.local.SavePimRecord(untitled, error));
+    shown = sync.preview();
+    CHECK(shown.toDesktop == 1 && shown.conflicts.isEmpty());
+
+    // A linked event that turns into a task isn't deleted.
+    server.put("/book/event.ics", calendarText(calendarItem("VTODO", "SUMMARY:Event\r\n")));
+    shown = sync.preview(true);
+    CHECK(shown.deletions == 0 && shown.skipped == 2);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -242,5 +284,6 @@ int main(int argc, char** argv) {
     compressed();
     engine();
     lostUpdate();
+    sharedCalendar();
     return 0;
 }

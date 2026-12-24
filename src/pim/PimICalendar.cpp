@@ -662,10 +662,33 @@ QString iCalendarUid(const QByteArray& raw, PimKind kind) {
     return item ? QString::fromUtf8(icalcomponent_get_uid(item)) : QString{};
 }
 
+bool holdsOtherKind(const QByteArray& raw, PimKind kind) {
+    Component root(icalcomponent_new_from_string(raw.constData()), icalcomponent_free);
+    if (!root || icalcomponent_isa(root.get()) != ICAL_VCALENDAR_COMPONENT || icalcomponent_count_errors(root.get())) return false;
+    bool other = false;
+    for (const auto type : {ICAL_VEVENT_COMPONENT, ICAL_VTODO_COMPONENT, ICAL_VJOURNAL_COMPONENT}) {
+        if (!icalcomponent_get_first_component(root.get(), type)) continue;
+        if (type == componentKind(kind)) return false;
+        other = true;
+    }
+    return other;
+}
+
 bool decodeICalendar(const QByteArray& raw, PimKind kind, PimRecord& record, QString& error) {
     Component root(icalcomponent_new_from_string(raw.constData()), icalcomponent_free);
     auto* item = singleItem(root.get(), kind);
-    if (!item) return fail(error, "The calendar item is invalid or contains multiple recurrence entries.");
+    if (!item) {
+        const auto type = componentKind(kind);
+        auto* first = root && kind != PimKind::contacts && !icalcomponent_count_errors(root.get())
+            ? icalcomponent_get_first_component(root.get(), type) : nullptr;
+        if (!first) return fail(error, "The calendar item is invalid.");
+        // The series has the name, and a changed occurrence can come before it.
+        for (auto* next = first; next; next = icalcomponent_get_next_component(root.get(), type))
+            if (!property(next, ICAL_RECURRENCEID_PROPERTY)) first = next;
+        record.kind = kind;
+        set(record, "summary", value(first, ICAL_SUMMARY_PROPERTY));
+        return fail(error, "This has changed occurrences, which the handheld can't store.");
+    }
     return decodeItem(item, kind, record, error);
 }
 
