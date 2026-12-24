@@ -2,9 +2,7 @@
 
 Frondly syncs old Palm and Windows Mobile handhelds with a current computer, so your contacts, calendar, tasks and memos are the same on both. It also copies files, installs apps and backs up a Palm every time you HotSync. You don't need Palm Desktop or ActiveSync.
 
-It's for Linux for now. It builds for Windows and macOS too, but I haven't tested those.
-
-Let me know what works, what doesn't and what you'd like, just open an issue here.
+Tested on Linux, Windows and MacOS builds have not been tested or packaged yet.
 
 <img src="docs/img/devices.png" alt="The Devices page with a Palm and a Windows Mobile handheld, after a sync that sent 28 records to Pocket Outlook" width="640">
 
