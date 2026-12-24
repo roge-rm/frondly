@@ -1,6 +1,7 @@
 #include "DeviceConnection.h"
 #include "HandheldCheck.h"
 #include "PalmNetwork.h"
+#include "PortAccess.h"
 
 #include <algorithm>
 #include <array>
@@ -87,8 +88,17 @@ QString DeviceConnection::start(Mode next, const SyncTarget& target, const QStri
 #ifdef FRONDLY_SERIAL
         auto serial = std::make_unique<QSerialPort>(serialPort);
         serial->setReadBufferSize(SyncPipe::queueBytes);
-        if (!serial->setBaudRate(QSerialPort::Baud9600) || !serial->open(QIODevice::ReadWrite))
+        if (!serial->setBaudRate(QSerialPort::Baud9600) || !serial->open(QIODevice::ReadWrite)) {
+#ifdef Q_OS_LINUX
+            // Qt has the same error for a port that is in use.
+            if (serial->error() == QSerialPort::PermissionError) {
+                const auto path = serialPort.startsWith('/') ? serialPort : "/dev/" + serialPort;
+                const auto access = portAccess(path);
+                return access.allowed ? portBusy(path) : portDenied(path, access);
+            }
+#endif
             return tr("Could not open %1: %2").arg(serialPort, serial->errorString());
+        }
         const auto maxRate = highestSerialRate(*serial);
         if (!maxRate) return tr("Could not open %1: %2").arg(serialPort, serial->errorString());
         palm.Start(Transport::serial, maxRate);
@@ -115,15 +125,15 @@ QString DeviceConnection::start(Mode next, const SyncTarget& target, const QStri
 
         const quint16 port = mode == Mode::palmNetwork ? palmPort : activeSyncPort;
         if (!listener.listen(host, port))
-            return tr("Could not listen on port %1: %2").arg(port).arg(listener.errorString());
+            return listenProblem(port, listener.serverError(), listener.errorString(), setcapProgram());
         QString error;
         if (mode == Mode::palmNetwork) {
             if (!wakeup.bind(host, palmWakeupPort, QAbstractSocket::DontShareAddress))
-                error = tr("Could not listen for Palm HotSync wakeups: %1").arg(wakeup.errorString());
+                error = listenProblem(palmWakeupPort, wakeup.error(), wakeup.errorString(), setcapProgram());
             else SetPalmNetworkHostAddress(host.toIPv4Address());
         } else {
             if (!airListener.listen(host, airSyncPort))
-                error = tr("Could not listen for Pocket Outlook: %1").arg(airListener.errorString());
+                error = listenProblem(airSyncPort, airListener.serverError(), airListener.errorString(), setcapProgram());
             else if (!wakeup.bind(host, 0) ||
                      wakeup.writeDatagram(QByteArray(1, '\x7f'), peer, activeSyncWakeupPort) != 1)
                 error = tr("Could not request an ActiveSync connection: %1").arg(wakeup.errorString());
@@ -224,6 +234,9 @@ bool DeviceConnection::syncing() const {
 }
 
 void DeviceConnection::closeLink() {
+#ifdef FRONDLY_PALM_USB
+    const bool cut = usb && palm.Running() && SyncManager::Get().Status().state == SyncStatus::State::syncing;
+#endif
     timer.stop();
     linkKept = false;
     access.reset();
@@ -244,7 +257,8 @@ void DeviceConnection::closeLink() {
 #ifdef FRONDLY_PALM_USB
     if (usb) {
         if (palm.Running()) palm.Pipe()->Close();
-        usb->close();
+        // The end of a finished sync still has to reach the Palm.
+        usb->close(cut);
     }
 #endif
     channels.clear();
@@ -431,7 +445,7 @@ void DeviceConnection::pollUsb() {
         const bool finished = palm.Finished();
         if (!palm.Pipe()->Closed() && (finished || !pumpUsb())) {
             palm.Pipe()->Close();
-            usb->close();
+            usb->close(!finished);
         }
         reportHandheld();
         emit statusChanged(QString::fromStdString(SyncManager::Get().Status().Describe()));

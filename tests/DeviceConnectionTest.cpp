@@ -15,6 +15,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <stdlib.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
@@ -27,6 +28,10 @@
 #include "PalmSimulator.h"
 #if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
 #include "PalmUsb.h"
+#include "PortAccess.h"
+#ifdef FRONDLY_PALM_USB
+#include "UsbCable.h"
+#endif
 #endif
 #include "sync/RapiAccess.h"
 #include "sync/SyncStore.h"
@@ -666,14 +671,97 @@ bool keptLink() {
     return true;
 }
 
+// The group and program are made up, so it doesn't depend on this computer.
+bool portProblems() {
+    using Member = PortAccess::Member;
+    const QString denied = "Frondly isn't allowed to use /dev/ttyS4.";
+    CHECK(portDenied("/dev/ttyS4", {false, "uucp", Member::no}) == denied +
+          " Add yourself to the uucp group with this command, then log out and back in.\nsudo usermod -aG uucp $USER");
+    CHECK(portDenied("/dev/ttyS4", {false, "uucp", Member::afterLogin}) == denied +
+          " You're in the uucp group now, so log out and back in.");
+    CHECK(portDenied("/dev/ttyS4", {false, "uucp", Member::yes}) == denied);
+    CHECK(portBusy("/dev/ttyS4") == "Another program is using /dev/ttyS4.");
+
+    const auto listening = [](quint16 port, QAbstractSocket::SocketError error, const QString& program) {
+        return listenProblem(port, error, "Reason", program);
+    };
+    const auto refused = QAbstractSocket::SocketAccessError;
+    const QString command = "Frondly isn't allowed to use port 990. Run this command, then start Frondly again."
+                            "\nsudo setcap cap_net_bind_service=ep ";
+    CHECK(listening(990, refused, "/usr/bin/frondly") == command + "/usr/bin/frondly");
+    CHECK(listening(990, refused, "/home/a b/it's/frondly") == command + "'/home/a b/it'\\''s/frondly'");
+    CHECK(listening(990, refused, {}) == "Could not listen on port 990: Reason");
+    CHECK(listening(19990, refused, "/usr/bin/frondly") == "Could not listen on port 19990: Reason");
+    CHECK(listening(990, QAbstractSocket::AddressInUseError, "/usr/bin/frondly") == "Another program is using port 990.");
+
+    // From the real errors.
+    TestProfile profile("Ports");
+    QTcpServer other;
+    CHECK(other.listen(local, 14238));
+    DeviceConnection connection;
+    CHECK(connection.start(DeviceConnection::Mode::palmNetwork, profile.target(), {}, local, local) == "Another program is using port 14238.");
+    return true;
+}
+
+#if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
+bool serialProblems(int, const QString& port) {
+    TestProfile profile("Serial");
+    DeviceConnection connection;
+    const auto start = [&] { return connection.start(DeviceConnection::Mode::palmSerial, profile.target(), port, {}, {}); };
+    if (!geteuid()) {
+        qInfo("serial port problems: skipped, as root can open every port");
+        return true;
+    }
+    const int other = open(port.toLocal8Bit().constData(), O_RDWR | O_NOCTTY);
+    CHECK(other >= 0 && !ioctl(other, TIOCEXCL));
+    const auto busy = start();
+    ioctl(other, TIOCNXCL);
+    close(other);
+    CHECK(busy == "Another program is using " + port + ".");
+    CHECK(!chmod(port.toLocal8Bit().constData(), 0));
+    CHECK(start().startsWith("Frondly isn't allowed to use " + port + "."));
+    return true;
+}
+#endif
+
 bool backupFailure() {
     TestProfile profile("Backup");
-    Session session;
-    CHECK(session.listen(profile.target()));
-    NetworkPalm palm(0x1234, "Dan");
-    palm.lockedDatabase = true;
-    CHECK(until([&] { return session.stopped; }) && succeeded());
-    CHECK(session.connection.leftOut() == "Not backed up: 1.");
+    struct Outcome { QString leftOut; std::string message; };
+    uint32_t modification = 0;
+    Outcome result;
+    const auto sync = [&](std::vector<std::string> databases, std::vector<std::string> locked) {
+        Session session;
+        if (!session.listen(profile.target())) return false;
+        NetworkPalm palm(0x1234, "Dan");
+        palm.databases = std::move(databases);
+        palm.locked = std::move(locked);
+        palm.modification = ++modification;
+        const bool passed = until([&] { return session.stopped; }) && succeeded();
+        result = {session.connection.leftOut(), status().message};
+        return passed;
+    };
+    // Never backed up, so there is nothing to warn about on the first sync or later.
+    CHECK(sync({"MemoDB", "ToDoDB"}, {"LockedDB"}));
+    CHECK(result.leftOut.isEmpty() && result.message == "Synced. 2 databases backed up.");
+    CHECK(sync({"MemoDB"}, {"LockedDB"}));
+    CHECK(result.leftOut.isEmpty() && result.message == "Synced. 1 database backed up.");
+    // The first failure of one that was backed up before is new, the next one isn't.
+    CHECK(sync({"MemoDB"}, {"LockedDB", "ToDoDB"}));
+    CHECK(result.leftOut == "Not backed up: ToDoDB.");
+    CHECK(sync({}, {"LockedDB", "ToDoDB"}));
+    CHECK(result.leftOut.isEmpty() && result.message == "Synced.");
+    CHECK(sync({"ToDoDB"}, {"LockedDB", "MemoDB"}));
+    CHECK(result.leftOut == "Not backed up: MemoDB.");
+    // It worked last time, so it's new again.
+    CHECK(sync({"MemoDB"}, {"ToDoDB"}));
+    CHECK(result.leftOut == "Not backed up: ToDoDB.");
+    // Every failure is in the log.
+    frondSync::SyncProfile store;
+    std::string error;
+    CHECK(store.Open(profile.folder.toStdString(), error));
+    int logged = 0;
+    for (const auto& entry : store.LogEntries({})) logged += entry.text.rfind("Not backed up ", 0) == 0;
+    CHECK(logged == 9);
     return true;
 }
 
@@ -840,64 +928,18 @@ bool runPalmSerial(bool (*test)(int, const QString&)) {
     return passed;
 }
 
-// A Palm on a USB cable, with a pseudoterminal for each of its ports.
-struct UsbCable {
-    struct Port {
-        int master{-1};
-        QString path;
-        QByteArray heard;
-    };
-    std::vector<Port> ports;
-    QString device;
-
-    explicit UsbCable(int count = 2, mode_t access = 0600) {
-        static int connected = 0;
-        device = QStringLiteral("palm#%1").arg(++connected);
-        for (int i = 0; i < count; ++i) {
-            const int master = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
-            if (master < 0 || grantpt(master) || unlockpt(master)) qFatal("pseudoterminal");
-            // What the Palm sends before the port is open stays as it is.
-            termios settings{};
-            tcgetattr(master, &settings);
-            cfmakeraw(&settings);
-            tcsetattr(master, TCSANOW, &settings);
-            ports.push_back({master, QString::fromLocal8Bit(ptsname(master)), {}});
-        }
-        allow(access);
-    }
-    ~UsbCable() { unplug(); }
-    UsbCable(const UsbCable&) = delete;
-    UsbCable& operator=(const UsbCable&) = delete;
-    void allow(mode_t access) {
-        for (const auto& port : ports) chmod(port.path.toLocal8Bit().constData(), access);
-    }
-    void unplug() {
-        for (const auto& port : ports) close(port.master);
-        ports.clear();
-    }
-    QList<PalmUsbPort> list() const {
-        QList<PalmUsbPort> found;
-        for (size_t i = 0; i < ports.size(); ++i) found.append({device, int(i), ports[i].path});
-        return found;
-    }
-    // Keeps what the desktop sends to each port.
-    void listen() {
-        for (auto& port : ports) {
-            char chunk[256];
-            const auto count = read(port.master, chunk, sizeof(chunk));
-            if (count > 0) port.heard.append(chunk, count);
-        }
-    }
-};
-
 struct UsbSession : Session {
     std::vector<UsbCable*> cables;
+    QString missing;  // one more port on each cable, which can't be opened
     int looks{};
     UsbSession() {
         connection.setUsbPorts([this] {
             ++looks;
             QList<PalmUsbPort> found;
-            for (const auto* cable : cables) found += cable->list();
+            for (const auto* cable : cables) {
+                found += cable->list();
+                if (!missing.isEmpty()) found.append({cable->device, 1, missing});
+            }
             return found;
         });
     }
@@ -906,12 +948,12 @@ struct UsbSession : Session {
         return connection.start(DeviceConnection::Mode::palmUsb, profile.target(), {}, {}, {}).isEmpty();
     }
     // Runs a HotSync on one of the cable's ports until done. Each NetSync header has to come by itself.
-    bool hotSync(PalmSimulator& palm, UsbCable& cable, size_t port, const std::function<bool()>& done) {
+    bool hotSync(PalmSimulator& palm, UsbCable& cable, size_t port, const std::function<bool()>& done, bool start = true) {
         const int master = cable.ports.at(port).master;
         bool split = true;
         qsizetype body = 0;
         palm.send = [&](const QByteArray& bytes) { if (write(master, bytes.data(), size_t(bytes.size())) < 0) qCritical("write"); };
-        palm.start();
+        if (start) palm.start();
         return until([&] {
             char chunk[4096];
             const auto count = read(master, chunk, sizeof(chunk));
@@ -985,7 +1027,6 @@ bool usbUnplugged() {
 }
 
 bool usbPermission() {
-    if (!geteuid()) return true;
     TestProfile profile("Permission");
     UsbSession session;
     CHECK(session.listen(profile));
@@ -1014,6 +1055,51 @@ bool usbPermission() {
     PalmSimulator palm(0x1234, "Dan", false);
     const auto syncs = status().syncs;
     CHECK(session.hotSync(palm, cable, 0, [&] { return status().syncs == syncs + 1; }) && succeeded());
+    return true;
+}
+
+// One of the Palm's ports can't be opened. That only matters until the Palm speaks on the other or is unplugged.
+bool usbShutPort() {
+    TestProfile profile("Shut");
+    UsbSession session;
+    const auto problem = [&] { return session.connection.usbProblem(); };
+    session.missing = "/nonexistent/ttyUSB1";
+    CHECK(session.listen(profile));
+    {
+        UsbCable cable(1);
+        session.cables = {&cable};
+        CHECK(until([&] { return problem().contains("/nonexistent/ttyUSB1"); }, 5000));
+        session.cables.clear();
+        CHECK(until([&] { return problem().isEmpty(); }, 1000));
+    }
+    UsbCable cable(1);
+    session.cables = {&cable};
+    CHECK(until([&] { return !problem().isEmpty(); }, 5000));
+    PalmSimulator palm(0x1234, "Dan", false);
+    const auto syncs = status().syncs;
+    CHECK(session.hotSync(palm, cable, 0, [&] { return !palm.calls.empty(); }) && problem().isEmpty());
+    CHECK(session.hotSync(palm, cable, 0, [&] { return status().syncs == syncs + 1; }, false) && succeeded());
+    // Nor does it come back while the Palm stays plugged in.
+    CHECK(!until([&] { return !problem().isEmpty(); }, 4000) && succeeded());
+    return true;
+}
+
+// The Palm still gets the last acknowledgement when Disconnect comes right after the sync.
+bool usbLastBytes() {
+    TestProfile profile("End");
+    UsbSession session;
+    UsbCable cable;
+    session.cables = {&cable};
+    CHECK(session.listen(profile));
+    PalmSimulator palm(0x1234, "Dan", true);
+    const auto syncs = status().syncs;
+    CHECK(session.hotSync(palm, cable, 0, [&] { return palm.ended; }));
+    CHECK(until([&] { return status().syncs == syncs + 1; }) && succeeded());
+    until([] { return false; }, 100);
+    session.connection.stop();
+    until([] { return false; }, 100);
+    cable.listen();
+    CHECK(!cable.ports[0].heard.isEmpty());
     return true;
 }
 
@@ -1140,13 +1226,18 @@ int main(int argc, char** argv) {
     run("stop without waiting", stopWithoutWaiting());
     run("link kept for OneNote", keptLink());
     run("backup failure", backupFailure());
+    run("port problems", portProblems());
 #if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
+    run("serial port problems", runPalmSerial(serialProblems));
     run("shared cradle", runPalmSerial(sharedCradle));
     run("cradle rate", runPalmSerial(cradleRate));
     run("USB port list", usbPortList());
     run("USB cable", usbCable());
     run("USB cable unplugged", usbUnplugged());
-    run("USB port permission", usbPermission());
+    if (geteuid()) run("USB port permission", usbPermission());
+    else qInfo("USB port permission: skipped, as root can open every port");
+    run("USB port that stays shut", usbShutPort());
+    run("end of a USB sync", usbLastBytes());
     run("two USB Palms", twoUsbPalms());
     run("quiet USB Palm", quietUsbPalm());
     run("stop while waiting for USB", stopUsbWait());

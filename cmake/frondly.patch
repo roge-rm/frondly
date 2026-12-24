@@ -616,25 +616,34 @@
  #include <random>
  
  #include "PalmConduit.h"
-@@ -35,6 +38,9 @@
+@@ -35,6 +38,15 @@
      return std::uniform_int_distribution<uint32_t>(1, 0xfffffffe)(generator);
  }
  
 +std::mutex handheldCheckMutex;
 +HandheldCheck handheldCheck;
 +
++constexpr char failedBackupsKey[] = "frondly-failed-backups";  // from the last finished sync
++
++std::string Count(int count, const std::string& what) {
++    return std::to_string(count) + " " + what + (count == 1 ? "" : "s");
++}
++
  class Failure {
     public:
      explicit Failure(std::string why) : why(std::move(why)) {}
-@@ -62,6 +68,7 @@
+@@ -62,6 +74,10 @@
      UserInfo user;
      HotSyncResult result;
      std::vector<uint32_t> conduits;
 +    std::string conduitProblem;
++    std::string failedBackups{"\n"};          // every database that failed, each name followed by a line break
++    std::vector<std::string> warnedBackups;   // the ones the user hears about
++    bool unreadable{false};                   // the handheld couldn't give the last database
  
      Session(PacketLink& link, const SyncOptions& options, SyncManager& manager, Transport transport)
          : link(link),
-@@ -80,18 +87,25 @@
+@@ -80,18 +96,25 @@
      void Log(const std::string& text) {
          if (profile.IsOpen()) profile.Log(result.deviceKey, text);
      }
@@ -662,7 +671,7 @@
              chosen = library.FindProfile(options.profile);
              if (!chosen) {
                  ProfileInfo made;
-@@ -115,7 +129,28 @@
+@@ -115,7 +138,28 @@
              throw Failure("The sync profile was changed");
          info = *current;
          if (!profile.Open(library.ProfilePath(info), error)) throw Failure(error);
@@ -691,7 +700,7 @@
          if (newUser) {
              // A new or hard-reset handheld: name it and give it an ID, as Palm Desktop does
              // once the user picks a name.
-@@ -135,6 +170,7 @@
+@@ -135,6 +179,7 @@
              assignment.userId = user.userId;
              if (!library.RememberAssignmentUser(assignment, error)) throw Failure(error);
          }
@@ -699,7 +708,7 @@
          result.fast = user.lastSyncPc == profile.PcId() && !assignment.slowNext && !newUser;
          manager.Update([&](SyncStatus& s) { s.profile = info.name, s.user = user.name; });
          Log(std::string(newUser ? "New user " : "HotSync with ") + user.name + " over " + TransportName(transport) +
-@@ -151,7 +187,9 @@
+@@ -151,7 +196,9 @@
          for (const auto& item : items) {
              Progress(index++, item.dbName);
              std::string why;
@@ -710,7 +719,7 @@
                  ++result.installed;
                  if (!profile.FinishInstall(item.id, true, "Installed"))
                      throw Failure("Could not update the install queue");
-@@ -304,8 +342,13 @@
+@@ -304,14 +351,20 @@
              return SaveRecovery(*existing, original, source, why);
          };
          if (!RunPalmConduits(dlp, library.ProfilePath(info), result.deviceKey, user, stop, wasFast, recovery,
@@ -726,7 +735,35 @@
      }
  
      void Backup() {
-@@ -431,6 +474,24 @@
+         Must(dlp.OpenConduit(), dlp, "Starting Backup");
+         const auto list = ListRam();
+         Stage("backup", int(list.size()));
++        const auto failedLast = profile.DeviceValue(result.deviceKey, failedBackupsKey);
+         int index = 0;
+         for (const auto& entry : list) {
+             Progress(index++, entry.name);
+@@ -336,6 +389,10 @@
+                 ++result.backupFailed;
+                 Log("Not backed up " + entry.name + ": " + why);
+                 if (!link.error.empty()) throw Failure("Backup of " + entry.name + ": " + why);
++                failedBackups += entry.name + "\n";
++                // Some databases can't be read on any sync. Those only go in the log.
++                if (!unreadable || (stored && failedLast.find("\n" + entry.name + "\n") == std::string::npos))
++                    warnedBackups.push_back(PalmPimText(Bytes(entry.name.begin(), entry.name.end())));
+             }
+         }
+         Progress(index, "");
+@@ -387,7 +444,8 @@
+     bool BackupOne(const DbInfo& entry, std::string& why) {
+         PalmDb db;
+         uint8_t handle = 0;
+-        if (!ReadDatabase(entry, db, handle, why, false)) return false;
++        unreadable = !ReadDatabase(entry, db, handle, why, false);
++        if (unreadable) return false;
+         Bytes file;
+         std::string error;
+         const bool stored = db.Write(file, &error) && profile.StoreBackup(result.deviceKey, db, file, error);
+@@ -431,6 +489,24 @@
  
  }  // namespace
  
@@ -751,7 +788,7 @@
  HotSyncResult RunHotSync(PacketLink& link, const SyncOptions& options, const std::string& root, Transport transport,
                           SyncManager& manager, const std::atomic<bool>* stop) {
      Session s(link, options, manager, transport);
-@@ -438,18 +499,21 @@
+@@ -438,19 +514,28 @@
          s.Stage("user");
          Must(s.dlp.ReadSysInfo(s.sys), s.dlp, "Reading the handheld's system info");
          Must(s.dlp.ReadUserInfo(s.user), s.dlp, "Reading the handheld's user");
@@ -763,18 +800,30 @@
          s.Backup();
          s.Finish();
          s.result.ok = true;
-+        if (s.result.installFailed) s.LeftOut("Not installed: " + std::to_string(s.result.installFailed) + ".");
-+        if (s.result.backupFailed) s.LeftOut("Not backed up: " + std::to_string(s.result.backupFailed) + ".", true);
-         s.result.message = "Profile " + s.info.name + ", user " + s.user.name + ": " + std::to_string(s.result.installed) +
-                            " installed" + (s.result.installFailed ? " (" + std::to_string(s.result.installFailed) + " failed)" : "") +
-                            ", " + std::to_string(s.result.backedUp) + " backed up" +
-                            (s.result.backupFailed ? " (" + std::to_string(s.result.backupFailed) + " failed)" : "") +
+-        s.result.message = "Profile " + s.info.name + ", user " + s.user.name + ": " + std::to_string(s.result.installed) +
+-                           " installed" + (s.result.installFailed ? " (" + std::to_string(s.result.installFailed) + " failed)" : "") +
+-                           ", " + std::to_string(s.result.backedUp) + " backed up" +
+-                           (s.result.backupFailed ? " (" + std::to_string(s.result.backupFailed) + " failed)" : "") +
 -                           (s.result.fast ? ", fast" : ", slow");
-+                           (s.result.fast ? ", fast" : ", slow") +
-+                           (s.conduitProblem.empty() ? "" : ". " + s.conduitProblem);
-         s.Log("Done: " + s.result.message);
+-        s.Log("Done: " + s.result.message);
++        if (s.result.installFailed) s.LeftOut("Not installed: " + std::to_string(s.result.installFailed) + ".");
++        s.profile.SetDeviceValue(s.result.deviceKey, failedBackupsKey, s.failedBackups);
++        if (!s.warnedBackups.empty()) {
++            constexpr size_t shown = 5;
++            std::string names;
++            for (size_t i = 0; i < std::min(shown, s.warnedBackups.size()); ++i) names += (i ? ", " : "") + s.warnedBackups[i];
++            if (s.warnedBackups.size() > shown) names += " and " + std::to_string(s.warnedBackups.size() - shown) + " more";
++            s.LeftOut("Not backed up: " + names + ".", true);
++        }
++        std::string counts;
++        if (s.result.installed) counts = Count(s.result.installed, "file") + " installed";
++        if (s.result.backedUp) counts += (counts.empty() ? "" : ", ") + Count(s.result.backedUp, "database") + " backed up";
++        s.result.message = "Synced." + (counts.empty() ? "" : " " + counts + ".") +
++                           (s.conduitProblem.empty() ? "" : " " + s.conduitProblem);
++        s.Log(s.result.message);
      } catch (const Failure& failure) {
          s.result.ok = false;
+         s.result.message = failure.why;
 --- a/PalmConduit.cpp
 +++ b/PalmConduit.cpp
 @@ -551,7 +551,7 @@

@@ -65,6 +65,8 @@ class ProfileWindow : public SyncWindow {
         auto* conduits = findChild<QCheckBox*>("profilePalmConduits");
         auto* installs = static_cast<QVBoxLayout*>(conduits->parentWidget()->layout());
         installs->insertWidget(installs->count() - 1, conduits);
+        restore = findChild<QPushButton*>("backupRestore");
+        restore->installEventFilter(this);
     }
     void reject() override {}
     void setMainAction(const char* name) {
@@ -73,6 +75,20 @@ class ProfileWindow : public SyncWindow {
     void hideProfileBar() {
         if (auto* bar = findChild<QWidget*>(QStringLiteral("syncProfileBar"))) bar->hide();
     }
+    // Takes effect with the next refresh.
+    void setReadOnly(bool on) { readOnly = on; }
+
+ protected:
+    // The page turns the button on again each time it lists backups.
+    bool eventFilter(QObject* object, QEvent* event) override {
+        if (object == restore && event->type() == QEvent::EnabledChange && readOnly && restore->isEnabled())
+            restore->setEnabled(false);
+        return SyncWindow::eventFilter(object, event);
+    }
+
+ private:
+    QPushButton* restore;
+    bool readOnly{false};
 };
 
 QLabel* label(const QString& text = {}, const char* style = nullptr) {
@@ -120,7 +136,7 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
     auto* sidebar = new QFrame;
-    sidebar->setObjectName("sidebar");
+    sidebar->setObjectName("appSidebar");  // Qt's file dialog has a "sidebar" too
     sidebar->setFixedWidth(164);
     auto* side = new QVBoxLayout(sidebar);
     side->setContentsMargins(12, 24, 12, 16);
@@ -212,6 +228,8 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     auto* overviewLayout = new QVBoxLayout(overview);
     overviewLayout->setContentsMargins(0, 6, 0, 0);
     deviceStatus = label({}, "deviceStatus");
+    // It can hold a command to copy.
+    deviceStatus->setTextInteractionFlags(Qt::TextSelectableByMouse);
     lastSync = label({}, "muted");
     overviewLayout->addWidget(deviceStatus);
     overviewLayout->addWidget(lastSync);
@@ -491,6 +509,7 @@ void AppWindow::showDeviceTab(int index) {
     }
     devicePanels->setCurrentWidget(deviceTools);
     deviceTools->machineNames = windowsMobileNames();
+    static_cast<ProfileWindow*>(deviceTools)->setReadOnly(profileInUse());
     deviceTools->refresh();
     deviceTools->selectProfile(device->profileId);
     deviceTools->setEnabled(deviceTools->selectedProfileId() == device->profileId);
@@ -631,8 +650,10 @@ void AppWindow::showDevice() {
             // A hidden tab bar doesn't tell its layout about new tabs.
             deviceTabs->updateGeometry();
         }
-        for (int i = 1; i < deviceTabs->count(); ++i) deviceTabs->setTabEnabled(i, !profileInUse());
-        deviceTabs->setCurrentIndex(!profileInUse() && tabs.contains(selected) ? deviceTabIndex(selected) : 0);
+        // The engine can write to the profile while these two read it.
+        const auto usable = [this](DeviceTab tab) { return !profileInUse() || tab == overviewTab || tab == backupsTab || tab == logTab; };
+        for (int i = 0; i < tabs.size(); ++i) deviceTabs->setTabEnabled(i, usable(tabs.at(i)));
+        deviceTabs->setCurrentIndex(tabs.contains(selected) && usable(selected) ? deviceTabIndex(selected) : 0);
     }
     deviceName->setText(device->name);
     const auto address = device->mode == Mode::palmSerial ? device->serialPort : device->peer;
@@ -688,6 +709,7 @@ void AppWindow::startConnection() {
     shownSyncCount = savedSyncCount = lastSyncCount = frondSync::SyncManager::Get().Status().syncs;
     const bool keepOpen = oneNotePage && oneNotePage->usesHandheld() && device->mode == Mode::activeSync;
     connection.setKeepOpen(keepOpen);
+    deviceTabs->setCurrentIndex(0);
     const auto error = connection.start(device->mode,
                                         {deviceProfileName(library, *device), device->profileId, device->profilePcId,
                                          expectedHandheld(library, root, *device)}, device->serialPort,
@@ -723,18 +745,24 @@ void AppWindow::updateStatus(const QString& text) {
     if (!device) return;
     const auto status = frondSync::SyncManager::Get().Status();
     using State = frondSync::SyncStatus::State;
+    const bool ended = status.syncs > lastSyncCount && (status.state == State::done || status.state == State::failed);
+    if (ended) {
+        rememberSync();
+        if (shownSyncCount != status.syncs) {
+            shownSyncCount = status.syncs;
+            const auto text = syncResult(status, connection.leftOut());
+            showResult(text, status.state == State::failed ? text : connection.leftOut());
+            // A cradle or cable stays open after a sync, so an open Backups or Sync log needs the new entries.
+            if (navigation->currentRow() == devicesPage) showDeviceTab(deviceTabs->currentIndex());
+        }
+    }
     QString message;
     if (disconnecting && oneNoteUsesLink()) {
         message = tr("Stopping the OneNote sync…");
     } else if (const auto problem = connection.usbProblem(); !problem.isEmpty()) {
         message = problem;
-    } else if (status.syncs > lastSyncCount && (status.state == State::done || status.state == State::failed)) {
-        rememberSync();
+    } else if (ended) {
         message = syncResult(status, connection.leftOut());
-        if (shownSyncCount != status.syncs) {
-            shownSyncCount = status.syncs;
-            showResult(message, status.state == State::failed ? message : connection.leftOut());
-        }
     } else if (handheldQuestion->isVisible()) {
         message = tr("Waiting for your answer");
     } else if (status.state == State::syncing && status.stage != "connecting") {

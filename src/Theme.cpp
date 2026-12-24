@@ -24,7 +24,7 @@ constexpr char styleSheet[] = R"(
     QDialog#syncManager { background: transparent; }
     QScrollArea#pageScroll { background: transparent; border: none; }
 
-    QFrame#sidebar { background: #18342b; }
+    QFrame#appSidebar { background: #18342b; }
     QFrame#card { background: white; border: 1px solid #dae3d9; border-radius: 13px; }
     QLabel#pageTitle { font-size: 33px; font-weight: 700; }
     QLabel#deviceTitle { font-size: 23px; font-weight: 650; }

@@ -47,8 +47,9 @@ class PalmUsb {
     // Whether the Palm has been unplugged or has ended the connection.
     bool gone();
 
-    // Closes every port and looks for a Palm again.
-    void close();
+    // Closes every port and looks for a Palm again. drop throws away what the Palm hasn't taken yet, for a HotSync
+    // that was cut short.
+    void close(bool drop = false);
     // Why a Palm that is there can't sync, or nothing.
     QString problem() const { return trouble; }
     // How long to wait before the next look, in milliseconds.
@@ -75,6 +76,7 @@ class PalmUsb {
     std::vector<Port> open;
     int used{-1};  // the port the HotSync is on
     QString device, trouble;
+    QString spoken;  // the last device that started a HotSync
     QByteArray unsent;
     QSocketNotifier* notifier{};
     QElapsedTimer scanned, waiting;

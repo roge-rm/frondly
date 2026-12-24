@@ -16,11 +16,15 @@ This only works on Linux. I've tested it with a Palm TX.
 
 Frondly keeps waiting for the next HotSync until you click **Disconnect**. Connect one Palm at a time.
 
-If Frondly says it isn't allowed to use the port, add yourself to the group it names, then log out and back in. That's `dialout` on Debian and Fedora.
+### Allow the port on Linux
+
+If Frondly says it isn't allowed to use a USB or serial port, run the command it shows, then log out and back in. The group is `dialout` on Debian and Fedora.
 
 ```sh
-sudo usermod -aG dialout "$USER"
+sudo usermod -aG dialout $USER
 ```
+
+If you've done that already, Frondly only asks you to log out and back in.
 
 ## Palm with a serial cradle
 
@@ -59,7 +63,7 @@ If it hasn't answered after about 10 seconds, Frondly shows the address it's try
 
 With the .deb or .rpm package you don't have to do anything, it lets Frondly use port 990.
 
-Most Linux systems keep ports below 1024 for administrators, so a build from source can't listen on 990 by itself. This allows it for Frondly only. Do it again after each build.
+Most Linux systems keep ports below 1024 for administrators, so a build from source can't listen on 990 by itself. Frondly then shows the command that allows it for Frondly only, with the path of the program you're running. Start Frondly again after it, and do it again after each build.
 
 ```sh
 sudo setcap cap_net_bind_service=ep build/frondly

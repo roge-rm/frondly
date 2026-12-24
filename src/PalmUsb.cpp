@@ -1,4 +1,5 @@
 #include "PalmUsb.h"
+#include "PortAccess.h"
 
 #if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
 #include <algorithm>
@@ -61,6 +62,9 @@ bool PalmUsb::look() {
     for (size_t i = 0; i < open.size(); ++i) {
         if (!started(open[i])) continue;
         used = int(i);
+        // The other port isn't needed.
+        spoken = device;
+        trouble.clear();
         note("HotSync on " + open[i].path);
         return true;
     }
@@ -98,15 +102,18 @@ bool PalmUsb::gone() {
     return lost || device.isEmpty();
 }
 
-void PalmUsb::close() {
+void PalmUsb::close(bool drop) {
     if (notifier) {
         notifier->setEnabled(false);
         notifier->deleteLater();
         notifier = nullptr;
     }
     if (!open.empty()) note("closed");
-    // Linux waits up to 30 seconds for unsent bytes here.
-    for (const auto& port : open) std::thread([file = port.file] { ::close(file); }).detach();
+    for (const auto& port : open) {
+        if (drop) tcflush(port.file, TCOFLUSH);
+        // Linux waits up to 30 seconds for unsent bytes here.
+        std::thread([file = port.file] { ::close(file); }).detach();
+    }
     open.clear();
     device.clear();
     unsent.clear();
@@ -128,6 +135,7 @@ void PalmUsb::scan() {
     for (const auto& port : ports) devices.insert(port.device);
     if (!device.isEmpty() && !devices.contains(device)) {
         note("the Palm is gone");
+        trouble.clear();
         // The owner still reads the port in use and then closes it.
         if (used >= 0) return device.clear();
         close();
@@ -169,16 +177,14 @@ void PalmUsb::openPorts(const QList<PalmUsbPort>& ports) {
         }
         const int error = errno;
         if (file >= 0) ::close(file);
-        auto group = QFileInfo(port.path).group();
-        if (group.isEmpty() || group == "root") group = "dialout";
-        failed = error == EACCES || error == EPERM
-            ? tr("Frondly isn't allowed to use %1. Add yourself to the %2 group, then log out and back in.").arg(port.path, group)
+        failed = error == EACCES || error == EPERM ? portDenied(port.path, portAccess(port.path))
+            : error == EBUSY ? portBusy(port.path)
             : tr("Could not open %1: %2").arg(port.path, qt_error_string(error));
         missing = true;
     }
     if (!missing) {
         trouble.clear();
-    } else if (waiting.hasExpired(patienceMs) && trouble != failed) {
+    } else if (device != spoken && waiting.hasExpired(patienceMs) && trouble != failed) {
         trouble = failed;
         note(failed);
     }

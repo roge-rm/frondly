@@ -22,6 +22,9 @@ class AppWindow : public QWidget {
  public:
     AppWindow(quint16 activeSyncPort, const QString& syncRoot);
     ~AppWindow() override;
+#ifdef FRONDLY_PALM_USB
+    void setUsbPorts(std::function<QList<PalmUsbPort>()> ports) { connection.setUsbPorts(std::move(ports)); }
+#endif
 
  protected:
     bool eventFilter(QObject* object, QEvent* event) override;

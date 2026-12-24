@@ -25,7 +25,9 @@ class PalmSimulator {
     uint32_t topRate{9600};   // The serial rate it asks for.
     uint32_t lineRate{9600};  // The one it uses now.
     bool quietAtRate{};       // Stops answering once the rate has changed.
-    bool lockedDatabase{};  // Lists one database that can't be opened.
+    std::vector<std::string> databases;  // Empty ones it lists.
+    std::vector<std::string> locked;     // Listed too, but they can't be opened.
+    uint32_t modification{};             // Of every database.
 
     PalmSimulator(uint32_t userId, std::string name, bool serial) : userId(userId), name(std::move(name)), serial(serial) {}
 
@@ -133,17 +135,32 @@ class PalmSimulator {
             }
             case dlpGetSysDateTime: return DlpResponse(function, 0, {{0x20, {0x07, 0xd4, 1, 1, 12, 0, 0, 0}}});
             case dlpReadDBList: {
-                if (!lockedDatabase || message.back() || message[message.size() - 2]) return DlpResponse(function, dlpErrNotFound, {});
-                const std::string database = "LockedDB";
-                Bytes data{0, 0, 0, 1, uint8_t(44 + database.size() + 1), 0, 0, 8};
+                auto all = databases;
+                all.insert(all.end(), locked.begin(), locked.end());
+                const auto index = get16(message, int(message.size()) - 2);
+                if (index >= all.size()) return DlpResponse(function, dlpErrNotFound, {});
+                const auto& database = all[index];
+                Bytes data{0, uint8_t(index), 0, 1, uint8_t(44 + database.size() + 1), 0, 0, 8};
                 put32(data, 0x44415441);  // DATA
                 put32(data, 0x54455354);  // TEST
-                data.resize(4 + 44);
+                data.resize(4 + 14);
+                put32(data, modification);
+                data.resize(4 + 43);
+                data.push_back(uint8_t(index));
                 data.insert(data.end(), database.begin(), database.end());
                 data.push_back(0);
                 return DlpResponse(function, 0, {{0x20, data}});
             }
-            case dlpOpenDB: return DlpResponse(function, dlpErrNotFound, {});
+            case dlpOpenDB: {
+                const auto& data = args.at(0).data;
+                const std::string database(data.begin() + 2, data.end() - 1);
+                if (std::find(databases.begin(), databases.end(), database) == databases.end())
+                    return DlpResponse(function, dlpErrNotFound, {});
+                return DlpResponse(function, 0, {{0x20, {1}}});
+            }
+            case dlpReadOpenDBInfo: return DlpResponse(function, 0, {{0x20, {0, 0}}});
+            case dlpReadAppBlock:
+            case dlpReadSortBlock: return DlpResponse(function, dlpErrNotFound, {});
             case dlpEndOfSync:
                 ended = true;
                 endStatus = uint16_t(args.at(0).data[0] << 8 | args.at(0).data[1]);

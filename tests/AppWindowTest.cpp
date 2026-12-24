@@ -23,6 +23,9 @@
 #include "DavServer.h"
 #include "MobileSimulator.h"
 #include "PalmSimulator.h"
+#ifdef FRONDLY_PALM_USB
+#include "UsbCable.h"
+#endif
 #include "onenote/OneNoteSync.h"
 #include "pim/PimDesktopSync.h"
 #include "pim/dav/DavProvider.h"
@@ -109,18 +112,84 @@ void partialSync() {
     Setup setup;
     setup.open();
     auto& window = *setup.window;
+    uint32_t modification = 0;
     const auto sync = [&](bool locked) {
         button(window, "Listen for HotSync")->click();
         NetworkPalm palm;
-        palm.lockedDatabase = locked;
+        if (locked) palm.locked = {"MemoDB"};
+        else palm.databases = {"MemoDB"};
+        palm.modification = ++modification;
         CHECK(until([&] { return button(window, "Listen for HotSync")->isVisible(); }) && palm.ended);
     };
     sync(true);
-    CHECK(shows(window, "Partly synced. Not backed up: 1."));
+    CHECK(shows(window, "Synced.") && !shows(window, "Partly synced"));
+    sync(false);
+    CHECK(shows(window, "Synced. 1 database backed up."));
+    sync(true);
+    CHECK(shows(window, "Partly synced. Not backed up: MemoDB."));
     // The records were synced, so only the message tells about the backup.
     CHECK(setup.saved().lastSync > oldSync && setup.saved().handheld.name == "Dan");
     sync(false);
     CHECK(!shows(window, "Partly synced"));
+}
+
+// Backups and the Sync log can be read while the profile is in use, before and during a sync.
+void readWhileListening() {
+    Setup setup;
+    frondSync::PalmDb database;
+    database.name = "SavedDB";
+    frondSync::Bytes file;
+    std::string error;
+    CHECK(database.Write(file, &error) && setup.store.StoreBackup("palm:00001234:Dan", database, file, error));
+    setup.store.Log("palm:00001234:Dan", "Not backed up SavedDB");
+    setup.open();
+    auto& window = *setup.window;
+    QTabBar* tabs{};
+    for (auto* found : window.findChildren<QTabBar*>("sectionTabs"))
+        if (found->accessibleName() == "Device sections") tabs = found;
+    CHECK(tabs && tabs->count() == 4);
+    const auto tab = [&](const QString& name) {
+        for (int i = 0; i < tabs->count(); ++i)
+            if (tabs->tabText(i) == name) return i;
+        CHECK(!"tab");
+        return -1;
+    };
+    const auto shown = [&](const char* name) {
+        for (auto* found : window.findChildren<QWidget*>(name))
+            if (found->isVisible()) return found;
+        CHECK(!"shown");
+        return static_cast<QWidget*>(nullptr);
+    };
+    const auto rows = [&](const char* name) { return qobject_cast<QTableWidget*>(shown(name))->rowCount(); };
+    const auto check = [&](int logged) {
+        CHECK(tabs->isTabEnabled(tab("Backups")) && tabs->isTabEnabled(tab("Sync log")) && !tabs->isTabEnabled(tab("Apps")));
+        tabs->setCurrentIndex(tab("Backups"));
+        CHECK(rows("syncBackups") == 1 && !shown("backupRestore")->isEnabled());
+        auto* device = qobject_cast<QComboBox*>(shown("syncBackupDevice"));
+        device->setCurrentIndex(-1);
+        device->setCurrentIndex(0);
+        CHECK(rows("syncBackups") == 1 && !shown("backupRestore")->isEnabled());
+        qobject_cast<QTableWidget*>(shown("syncBackups"))->selectRow(0);
+        CHECK(shown("backupExport")->isEnabled());
+        tabs->setCurrentIndex(tab("Sync log"));
+        CHECK(rows("syncLog") == logged);
+    };
+    tabs->setCurrentIndex(tab("Backups"));
+    CHECK(shown("backupRestore")->isEnabled());
+    button(window, "Listen for HotSync")->click();
+    CHECK(tabs->currentIndex() == 0 && shows(window, "Press HotSync on the handheld"));
+    check(1);
+    {
+        NetworkPalm palm;
+        palm.holdAt = frondSync::dlpReadDBList;
+        CHECK(until([&] { return palm.held; }));
+        check(2);
+        tabs->setCurrentIndex(tab("Backups"));
+        button(window, "Disconnect")->click();
+        CHECK(until([&] { return button(window, "Listen for HotSync")->isVisible(); }));
+    }
+    CHECK(tabs->currentIndex() == tab("Backups") && shown("backupRestore")->isEnabled() && tabs->isTabEnabled(tab("Apps")));
+    CHECK(window.close());
 }
 
 void closeWithoutSync() {
@@ -144,6 +213,39 @@ void usbCable() {
     button(window, "Disconnect")->click();
     CHECK(until([&] { return button(window, "Listen for HotSync")->isVisible(); }, 1000));
     CHECK(window.close());
+}
+
+// A port that can't be opened doesn't keep a sync on the other one from being shown and remembered.
+void usbShutPort() {
+    Setup setup(Mode::palmUsb);
+    setup.open();
+    auto& window = *setup.window;
+    UsbCable before(1), cable(1);
+    auto* plugged = &before;
+    window.setUsbPorts([&] {
+        if (!plugged) return QList<PalmUsbPort>{};
+        return plugged->list() << PalmUsbPort{plugged->device, 1, "/nonexistent/ttyUSB1"};
+    });
+    button(window, "Listen for HotSync")->click();
+    CHECK(until([&] { return shows(window, "Could not open /nonexistent/ttyUSB1"); }));
+    plugged = nullptr;
+    CHECK(until([&] { return shows(window, "Press HotSync on the handheld"); }));
+    plugged = &cable;
+    CHECK(until([&] { return shows(window, "Could not open /nonexistent/ttyUSB1"); }));
+
+    PalmSimulator palm(0x1234, "Dan", false);
+    const int master = cable.ports[0].master;
+    palm.send = [&](const QByteArray& bytes) { CHECK(write(master, bytes.data(), size_t(bytes.size())) == bytes.size()); };
+    palm.start();
+    CHECK(until([&] {
+        char chunk[4096];
+        const auto count = read(master, chunk, sizeof(chunk));
+        if (count > 0) palm.receive({chunk, qsizetype(count)});
+        return shows(window, "Synced.");
+    }));
+    CHECK(!shows(window, "Could not open") && setup.saved().lastSync > oldSync && setup.saved().handheld.name == "Dan");
+    button(window, "Disconnect")->click();
+    CHECK(until([&] { return button(window, "Listen for HotSync")->isVisible(); }) && window.close());
 }
 #endif
 
@@ -506,9 +608,11 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
     partialSync();
+    readWhileListening();
     closeWithoutSync();
 #ifdef FRONDLY_PALM_USB
     usbCable();
+    usbShutPort();
 #endif
     closeDuringHotSync();
     partnershipFirst();
