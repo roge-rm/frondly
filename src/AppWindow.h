@@ -25,6 +25,9 @@ class AppWindow : public QWidget {
 #ifdef FRONDLY_PALM_USB
     void setUsbPorts(std::function<QList<PalmUsbPort>()> ports) { connection.setUsbPorts(std::move(ports)); }
 #endif
+#ifdef FRONDLY_POCKET_PC
+    void setPocketPcOpen(PocketPcOpen open) { connection.setPocketPcOpen(std::move(open)); }
+#endif
 
  protected:
     bool eventFilter(QObject* object, QEvent* event) override;

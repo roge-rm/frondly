@@ -155,7 +155,23 @@ bool expected(const QString& root) {
     CHECK(expectedHandheld(library, root, device).key == dan.key && expectedHandheld(library, root, device).name == "Dan");
     device.mode = Mode::activeSync;
     CHECK(expectedHandheld(library, root, device).key == "winmo:ab");
+    // An older Pocket PC is asked about, and one that was saved isn't taken for a newer one.
+    device.mode = Mode::pocketPc;
+    CHECK(expectedHandheld(library, root, device).key.isEmpty());
+    auto pocket = device;
+    pocket.id = "pocket";
+    pocket.handheld = {"winmo:ab", "Sam"};
+    CHECK(changeDevices(root, pocket, DeviceChange::add) && expectedHandheld(library, root, pocket).key == "winmo:ab");
+    device.mode = Mode::activeSync;
+    CHECK(expectedHandheld(library, root, device).key.isEmpty() && changeDevices(root, pocket, DeviceChange::remove));
+    // The profile's Palm is the expected one for another way to connect it too.
+    auto cable = device;
+    cable.id = "cable";
+    cable.mode = Mode::palmUsb;
+    cable.handheld = dan;
+    CHECK(changeDevices(root, cable, DeviceChange::add));
     device.mode = Mode::palmNetwork;
+    CHECK(expectedHandheld(library, root, device).key == dan.key && changeDevices(root, cable, DeviceChange::remove));
     CHECK(assign("palm:00005678:Eve", "Eve", home.id, "palm"));
     CHECK(expectedHandheld(library, root, device).key.isEmpty());
 
@@ -328,12 +344,119 @@ bool usbChoice(const QString& root) {
 }
 #endif
 
+// Every kind of device 0.6.0 saves loads and is written back as it was.
+bool devicesFrom060(const QString& root) {
+    const auto row = [](const char* id, const char* mode, const char* port, const char* host, const char* peer) {
+        return QJsonObject{{"id", id}, {"name", id}, {"mode", mode}, {"profileId", 1}, {"profilePcId", 77}, {"serialPort", port},
+                           {"host", host}, {"peer", peer}, {"lastSync", "2026-12-01T10:00:00Z"}};
+    };
+    auto known = row("mobile", "active-sync", "", "192.168.1.2", "192.168.1.3");
+    known.insert("handheld", "winmo:abababababababababababababababab");
+    known.insert("handheldName", "Sam");
+    const QJsonArray rows{row("cradle", "palm-serial", "ttyUSB0", "", ""), row("cable", "palm-serial", "usb:", "", ""),
+                          row("network", "palm-network", "", "192.168.1.2", "192.168.1.4"), known,
+                          // Changed from a cradle, with the port still there.
+                          row("changed", "active-sync", "ttyUSB0", "192.168.1.2", "192.168.1.5")};
+    QFile file(root + "/devices.json");
+    CHECK(file.open(QIODevice::WriteOnly) && file.write(QJsonDocument(QJsonObject{{"version", 1}, {"devices", rows}}).toJson()) > 0);
+    file.close();
+    const auto stored = [&] {
+        if (!file.open(QIODevice::ReadOnly)) return QJsonArray{};
+        const auto all = QJsonDocument::fromJson(file.readAll()).object();
+        file.close();
+        return all.value("version").toInt() == 1 ? all.value("devices").toArray() : QJsonArray{};
+    };
+    const auto devices = loadDevices(root);
+    CHECK(devices.size() == 5 && devices[0].mode == Mode::palmSerial && devices[1].mode == Mode::palmUsb);
+    CHECK(devices[2].mode == Mode::palmNetwork && devices[3].mode == Mode::activeSync && devices[4].mode == Mode::activeSync);
+    CHECK(devices[3].handheld.key == "winmo:abababababababababababababababab");
+
+    SavedDevice pocket;
+    pocket.id = "pocket";
+    pocket.name = "iPAQ";
+    pocket.mode = Mode::pocketPc;
+    pocket.profileId = 1;
+    pocket.profilePcId = 77;
+    for (const QString port : {"", "3-3.2"}) {
+        pocket.serialPort = port;
+        CHECK(changeDevices(root, pocket, DeviceChange::add));
+        // 0.6.0 sets the list aside over a mode it doesn't know.
+        const auto saved = stored();
+        CHECK(saved.size() == 6 && saved[5].toObject().value("mode") == "active-sync");
+        CHECK(saved[5].toObject().value("serialPort") == "pocket-pc-usb:" + port);
+        CHECK(loadDevices(root)[5].mode == Mode::pocketPc && loadDevices(root)[5].serialPort == port);
+        CHECK(!saved[5].toObject().contains("handheldModel"));
+        CHECK(changeDevices(root, pocket, DeviceChange::remove) && stored() == rows);
+    }
+
+    // The model is one more field, which 0.6.0 doesn't read. A device saved without one gets it later.
+    pocket.handheld = {"winmo:cd", "Sam"};
+    CHECK(changeDevices(root, pocket, DeviceChange::add) && loadDevices(root)[5].handheld.model.isEmpty());
+    const auto without = stored()[5].toObject();
+    pocket.handheld.model = "Made Up 1000";
+    CHECK(changeDevices(root, pocket, DeviceChange::rememberSync) && loadDevices(root)[5].handheld.model == "Made Up 1000");
+    auto with = stored()[5].toObject();
+    CHECK(with.take("handheldModel") == "Made Up 1000" && with == without);
+    pocket.name = "h1000";
+    pocket.handheld = {};
+    CHECK(changeDevices(root, pocket, DeviceChange::edit) && loadDevices(root)[5].handheld.model == "Made Up 1000");
+    CHECK(changeDevices(root, pocket, DeviceChange::remove) && stored() == rows);
+    return QFile::remove(file.fileName());
+}
+
+#ifdef FRONDLY_POCKET_PC
+// Like the others in the dialog, with a USB port in place of addresses.
+bool pocketPcChoice(const QString& root) {
+    const PocketPcPort older{"3-3.2", false, {}, 0, "/dev/ttyUSB1"}, newer{"3-1", true, {}, 0, "/dev/ttyUSB0"};
+    QComboBox box;
+    fillPocketPcPorts(&box, {newer, older}, {});
+    CHECK(box.count() == 2 && box.currentText() == "Any" && box.itemData(1).toString() == "3-3.2");
+    // The saved one stays while it's unplugged.
+    fillPocketPcPorts(&box, {}, "3-9");
+    CHECK(box.currentText() == "USB port 3-9" && box.currentData().toString() == "3-9");
+
+    bool passed = false;
+    const auto steps = [&] {
+        auto* dialog = QApplication::activeModalWidget();
+        dialog->findChild<QLineEdit*>("deviceName")->setText("iPAQ");
+        auto* family = dialog->findChild<QComboBox*>("deviceFamily");
+        CHECK(!dialog->findChild<QComboBox*>("deviceUsbPort")->isVisible());
+        family->setCurrentIndex(family->findText("Pocket PC 2003"));
+        CHECK(dialog->findChild<QComboBox*>("deviceConnection")->currentText() == "USB cable");
+        CHECK(dialog->findChild<QComboBox*>("deviceUsbPort")->isVisible() && !dialog->findChild<QComboBox*>("deviceSerialPort")->isVisible());
+        CHECK(!dialog->findChild<QLineEdit*>("deviceHost")->isVisible() && !dialog->findChild<QLineEdit*>("devicePeer")->isVisible());
+        dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+        return true;
+    };
+    QTimer::singleShot(0, [&] {
+        passed = steps();
+        if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) dialog->reject();
+    });
+    const auto saved = configureDevice(nullptr, root, nullptr);
+    CHECK(passed && saved && saved->mode == Mode::pocketPc && saved->serialPort.isEmpty() && saved->host.isEmpty());
+    return true;
+}
+#endif
+
 bool question() {
     CHECK(handheldQuestionText("My Palm", "Home", dan, {"palm:00005678:Sam", "Sam"})
               .startsWith("My Palm syncs with “Dan”, but “Sam” connected."));
     CHECK(handheldQuestionText("My Palm", "Home", dan, {"palm:0000abcd:Dan", "Dan"})
               .startsWith("My Palm syncs with “Dan (00001234)”, but “Dan (0000ABCD)” connected."));
     CHECK(handheldQuestionText("My Palm", "Home", dan, {}).contains("is new or was reset"));
+    // An older Pocket PC, which syncs only files.
+    const Handheld sam{"winmo:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", "Sam", "Made Up 1000"};
+    const auto first = handheldQuestionText("iPAQ", "Home", {}, sam, true);
+    CHECK(first.startsWith("“Sam (Made Up 1000)” connected for the first time.") && first.contains("Use it as iPAQ? Its files sync with the Home profile."));
+    CHECK(handheldQuestionText("iPAQ", "Home", {"winmo:00", "Eve"}, sam, true).contains("Its files sync"));
+    // Two with one name, the saved one with and without its model.
+    CHECK(handheldQuestionText("iPAQ", "Home", {"winmo:abababababababababababababababab", "Sam"}, sam, true)
+              .startsWith("iPAQ syncs with “Sam (ABABABAB)”, but “Sam (Made Up 1000) (CDCDCDCD)” connected."));
+    CHECK(handheldQuestionText("iPAQ", "Home", {"winmo:abababababababababababababababab", "Sam", "Made Up 1000"}, sam, true)
+              .startsWith("iPAQ syncs with “Sam (Made Up 1000) (ABABABAB)”, but “Sam (Made Up 1000) (CDCDCDCD)” connected."));
+    // Two with one ID.
+    CHECK(handheldQuestionText("iPAQ", "Home", {sam.key, "Sam", "Made Up 2000"}, sam, true)
+              .startsWith("iPAQ syncs with “Sam (Made Up 2000)”, but “Sam (Made Up 1000)” connected."));
     CHECK(handheldName("Ren\xe9") == QString::fromUtf8("René"));
     return true;
 }
@@ -343,10 +466,13 @@ bool question() {
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     QTemporaryDir data;
-    if (!data.isValid() || !savedDevices(data.path()) || !usbDevice(data.path()) || !damagedDevices(data.path()) || !changes(data.path()) || !serialPorts()) return 1;
+    if (!data.isValid() || !savedDevices(data.path()) || !usbDevice(data.path()) || !devicesFrom060(data.path()) || !damagedDevices(data.path()) || !changes(data.path()) || !serialPorts()) return 1;
     if (!expected(data.path()) || !question() || !dialogErrors(data.path())) return 1;
 #ifdef FRONDLY_SERIAL
     if (!savedPort(data.path())) return 1;
+#endif
+#ifdef FRONDLY_POCKET_PC
+    if (!pocketPcChoice(data.path())) return 1;
 #endif
 #ifdef FRONDLY_PALM_USB
     if (!usbChoice(data.path())) return 1;

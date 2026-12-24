@@ -39,6 +39,7 @@ Some Palm installers also add a conduit, a small program that syncs their own da
 Open **Files** and click **Open sync folder…**. From then on, that folder syncs with the `Frond Sync` folder in the handheld's documents folder, usually `My Documents`. **Files** shows its full name after the first sync.
 
 - File names can only use plain ASCII characters that Windows allows, and files can be up to 16 MB.
+- Subfolders are skipped.
 - Deleting a file on one side deletes it on the other. Replaced and deleted files are kept in `.frond-recovery` in the folder they were in.
 - If both sides change a file, each side keeps its own version.
 

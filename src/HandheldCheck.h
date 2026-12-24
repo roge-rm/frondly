@@ -12,6 +12,7 @@ namespace frondSync {
 // The connected handheld. The key is empty for a new or hard-reset Palm, which has no user yet.
 struct ConnectedHandheld {
     std::string deviceKey, name;
+    std::string model{};  // empty if it isn't known
 };
 
 // Set before a session starts and cleared once it has stopped. The functions run on the engine's thread.

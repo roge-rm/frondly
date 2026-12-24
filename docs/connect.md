@@ -2,7 +2,7 @@
 
 [Back to the README](../README.md)
 
-[Palm with a USB cable](#palm-with-a-usb-cable) · [Palm with a serial cradle](#palm-with-a-serial-cradle) · [Palm over a network](#palm-over-a-network) · [Windows Mobile](#windows-mobile) · [Allow port 990 on Linux](#allow-port-990-on-linux) · [When Frondly asks something](#when-frondly-asks-something) · [Move your profiles](#move-your-profiles)
+[Palm with a USB cable](#palm-with-a-usb-cable) · [Palm with a serial cradle](#palm-with-a-serial-cradle) · [Palm over a network](#palm-over-a-network) · [Windows Mobile](#windows-mobile) · [Pocket PC 2003](#pocket-pc-2003) · [Allow port 990 on Linux](#allow-port-990-on-linux) · [When Frondly asks something](#when-frondly-asks-something) · [Move your profiles](#move-your-profiles)
 
 Add the handheld with **Add device…** on the **Devices** page. **Edit…** changes its settings later.
 
@@ -58,6 +58,12 @@ If it hasn't answered after about 10 seconds, Frondly shows the address it's try
 | UDP 5679 on the handheld | Waking it up |
 | TCP 990 on the computer | ActiveSync |
 | TCP 26675 on the computer | Pocket Outlook |
+
+## Pocket PC 2003
+
+This only works on Linux, with a USB cable, and only does files and apps. Files need [names Windows Mobile can use](files-and-apps.md#copy-files-to-windows-mobile). Set **Handheld** to **Pocket PC 2003**, plug it in and click **Connect**. For a build from source, copy `packaging/70-frondly.rules` to `/etc/udev/rules.d/` first.
+
+A handheld with a password can't sync, so turn its password off first.
 
 ## Allow port 990 on Linux
 

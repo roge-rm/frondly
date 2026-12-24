@@ -23,6 +23,9 @@
 #include "DavServer.h"
 #include "MobileSimulator.h"
 #include "PalmSimulator.h"
+#ifdef FRONDLY_POCKET_PC
+#include "PocketPcSimulator.h"
+#endif
 #ifdef FRONDLY_PALM_USB
 #include "UsbCable.h"
 #endif
@@ -319,6 +322,50 @@ void filesFolder() {
         CHECK(window.close());
     }
 }
+
+#ifdef FRONDLY_POCKET_PC
+// An older Pocket PC on a USB cable has files and apps, and no personal data.
+void olderPocketPc() {
+    PocketPcSimulator device;
+    Setup setup(Mode::pocketPc);
+    setup.open();
+    auto& window = *setup.window;
+    window.setPocketPcOpen(device.opener());
+    QStringList tabs;
+    for (auto* found : window.findChildren<QTabBar*>("sectionTabs"))
+        if (found->accessibleName() == "Device sections")
+            for (int i = 0; i < found->count(); ++i)
+                if (found->isTabVisible(i)) tabs << found->tabText(i);
+    CHECK(tabs.contains("Files") && tabs.contains("Apps") && !tabs.contains("Backups"));
+    setup.showPage(1);
+    CHECK(shows(window, "Handheld doesn't sync contacts, calendar or tasks."));
+    setup.showPage(0);
+
+    device.refuse990 = true;
+    button(window, "Connect")->click();
+    CHECK(until([&] { return shows(window, "Handheld isn't ready to sync yet."); }));
+    device.refuse990 = false;
+    const auto question = [&] {
+        for (auto* box : window.findChildren<QMessageBox*>())
+            if (box->isVisible()) return box;
+        return static_cast<QMessageBox*>(nullptr);
+    };
+    CHECK(until([&] { return question(); }));
+    CHECK(question()->windowTitle() == "New handheld" && question()->text().startsWith("“Sam (Made Up 1000)” connected for the first time."));
+    button(*question(), "Use this handheld")->click();
+    CHECK(until([&] { return button(window, "Connect")->isVisible(); }));
+    CHECK(shows(window, "No CABs queued.") && setup.saved().handheld.name == "Sam" && setup.saved().lastSync > oldSync);
+    CHECK(setup.saved().handheld.model == "Made Up 1000");
+
+    // The saved one isn't asked about. The window closes once the handheld has hung up.
+    device.refuse990 = true;
+    button(window, "Connect")->click();
+    CHECK(until([&] { return shows(window, "Handheld isn't ready to sync yet."); }) && !question());
+    window.close();
+    if (setup.question->isVisible()) button(*setup.question, "Stop and close")->click();
+    CHECK(until([&] { return !window.isVisible(); }) && device.hangUps == 2);
+}
+#endif
 
 // The write being sent finishes and is recorded. The one after it is left for the next sync.
 void closeDuringDesktopSync() {
@@ -617,6 +664,9 @@ int main(int argc, char** argv) {
     closeDuringHotSync();
     partnershipFirst();
     filesFolder();
+#ifdef FRONDLY_POCKET_PC
+    olderPocketPc();
+#endif
     closeDuringDesktopSync();
     oneNoteOnLink();
     appsQueue();

@@ -427,11 +427,17 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
         const bool wait = oneNoteUsesLink() && !disconnecting;
         disconnecting = true;
         if (wait) return oneNotePage->stop();
+        // An older Pocket PC takes a few seconds to hang up. The rest follows in stopped.
+        if (connection.hangsUp()) {
+            disconnect->setEnabled(false);
+            deviceStatus->setText(tr("Disconnecting…"));
+            return connection.requestStop();
+        }
         connection.stop();
         disconnecting = false;
     });
     connect(openFolder, &QPushButton::clicked, this, [this] {
-        if (const auto* device = selectedDevice(); !profileInUse() && device && device->mode == Mode::activeSync &&
+        if (const auto* device = selectedDevice(); !profileInUse() && device && DeviceConnection::usesActiveSync(device->mode) &&
             !deviceProfileName(library, *device).isEmpty()) {
             const auto error = openFiles(library, device->profileId);
             if (!error.isEmpty()) QMessageBox::warning(this, tr("Files"), error);
@@ -483,7 +489,10 @@ void AppWindow::updateNotice() {
     if (stopping) text = tr("Stopping the sync…");
     else if (!unseenProblem.isEmpty()) text = tr("%1: %2").arg(device->name, unseenProblem);
     else if (profileInUse() && navigation->currentRow() == personalPage)
-        text = device->mode == Mode::activeSync ? tr("Unavailable while ActiveSync is open.") : tr("Unavailable while HotSync is open.");
+        text = DeviceConnection::usesActiveSync(device->mode) ? tr("Unavailable while ActiveSync is open.") : tr("Unavailable while HotSync is open.");
+    else if (device && device->mode == Mode::pocketPc && (navigation->currentRow() == personalPage || navigation->currentRow() == sourcesPage) &&
+             profiles->selectedProfileId() == device->profileId)
+        text = tr("%1 doesn't sync contacts, calendar or tasks.").arg(device->name);
     notice->setText(text);
 }
 
@@ -513,7 +522,7 @@ void AppWindow::showDeviceTab(int index) {
     deviceTools->refresh();
     deviceTools->selectProfile(device->profileId);
     deviceTools->setEnabled(deviceTools->selectedProfileId() == device->profileId);
-    deviceTools->setDeviceKind(device->mode == Mode::activeSync ? "winmo" : "palm");
+    deviceTools->setDeviceKind(DeviceConnection::usesActiveSync(device->mode) ? "winmo" : "palm");
     if (tab == appsTab) deviceTools->showSection(2);
     else if (tab == backupsTab) deviceTools->showSection(1);
     else if (tab == logTab) deviceTools->showSection(3);
@@ -523,7 +532,7 @@ void AppWindow::showDeviceTab(int index) {
 QHash<QString, QString> AppWindow::windowsMobileNames() const {
     QHash<QString, QString> names;
     const auto add = [&](const SavedDevice& device) {
-        if (device.mode == Mode::activeSync && !device.handheld.key.isEmpty()) names.insert(device.handheld.key, device.name);
+        if (DeviceConnection::usesActiveSync(device.mode) && !device.handheld.key.isEmpty()) names.insert(device.handheld.key, device.name);
     };
     for (const auto& device : devices) add(device);
     // One handheld can be saved more than once.
@@ -568,7 +577,7 @@ void AppWindow::updateSources() {
     for (const auto& device : devices) {
         if (device.profileId != id || deviceProfileName(library, device).isEmpty()) continue;
         hasHandheld = true;
-        hasPalm = device.mode != Mode::activeSync;
+        hasPalm = !DeviceConnection::usesActiveSync(device.mode);
         if (hasPalm) break;
     }
     bool hasRetainedBackups = false;
@@ -582,6 +591,8 @@ void AppWindow::updateSources() {
         bool windowsMobile = false;
         for (const auto& device : loadDevices(syncRoot)) {
             if (device.profileId != id || device.profilePcId != pcId) continue;
+            // An older Pocket PC doesn't get these records.
+            if (device.mode == Mode::pocketPc) continue;
             if (device.mode != Mode::activeSync) return false;
             windowsMobile = true;
         }
@@ -594,7 +605,7 @@ void AppWindow::refreshDeviceLabels() {
         const auto& device = devices.at(row);
         const auto profile = deviceProfileName(library, device);
         const auto state = connected && row == deviceList->currentRow()
-            ? (device.mode == Mode::activeSync ? tr("ActiveSync open") : tr("HotSync open"))
+            ? (DeviceConnection::usesActiveSync(device.mode) ? tr("ActiveSync open") : tr("HotSync open"))
             : device.lastSync.isValid() ? tr("Last sync %1").arg(QLocale().toString(device.lastSync.toLocalTime().date(), QLocale::ShortFormat))
             : tr("Never synced");
         deviceList->item(row)->setText(tr("%1\n%2\n%3").arg(device.name, profile.isEmpty() ? tr("Profile needed") : profile, state));
@@ -637,7 +648,7 @@ void AppWindow::showDevice() {
     {
         const QSignalBlocker block(deviceTabs);
         const auto selected = DeviceTab(deviceTabs->tabData(deviceTabs->currentIndex()).toInt());
-        const auto windowsMobile = device->mode == Mode::activeSync;
+        const auto windowsMobile = DeviceConnection::usesActiveSync(device->mode);
         const auto tabs = profile.isEmpty() ? QList<DeviceTab>{overviewTab} : windowsMobile
             ? QList<DeviceTab>{overviewTab, filesTab, appsTab, logTab}
             : QList<DeviceTab>{overviewTab, appsTab, backupsTab, logTab};
@@ -656,17 +667,20 @@ void AppWindow::showDevice() {
         deviceTabs->setCurrentIndex(tabs.contains(selected) && usable(selected) ? deviceTabIndex(selected) : 0);
     }
     deviceName->setText(device->name);
-    const auto address = device->mode == Mode::palmSerial ? device->serialPort : device->peer;
+    const auto address = device->mode == Mode::palmSerial ? device->serialPort
+        : device->mode != Mode::pocketPc ? device->peer
+        : device->serialPort.isEmpty() ? QString{} : tr("port %1").arg(device->serialPort);
     const auto kind = deviceConnectionName(device->mode);
-    deviceDetails->setText(tr("%1  ·  %2").arg(device->mode == Mode::palmUsb ? kind : tr("%1 (%2)").arg(kind, address),
+    deviceDetails->setText(tr("%1  ·  %2").arg(device->mode == Mode::palmUsb || address.isEmpty() ? kind : tr("%1 (%2)").arg(kind, address),
                             profile.isEmpty() ? tr("Profile needed") : profile));
     lastSync->setText(device->lastSync.isValid()
         ? tr("Last sync %1").arg(QLocale().toString(device->lastSync.toLocalTime(), QLocale::ShortFormat))
         : tr("Never synced"));
-    connectDevice->setText(device->mode == Mode::activeSync ? tr("Connect") : tr("Listen for HotSync"));
+    connectDevice->setText(DeviceConnection::usesActiveSync(device->mode) ? tr("Connect") : tr("Listen for HotSync"));
     connectDevice->setVisible(!connected);
     connectDevice->setEnabled(!profile.isEmpty());
     disconnect->setVisible(connected);
+    disconnect->setEnabled(true);
     edit->setEnabled(!connected);
     remove->setEnabled(!connected);
     if (device->id != resultDevice) result.clear();
@@ -765,14 +779,20 @@ void AppWindow::updateStatus(const QString& text) {
         message = syncResult(status, connection.leftOut());
     } else if (handheldQuestion->isVisible()) {
         message = tr("Waiting for your answer");
+    } else if (device->mode == Mode::pocketPc && status.state == State::syncing && status.stage == "waiting") {
+        message = tr("%1 isn't ready to sync yet. Trying again…").arg(device->name);
+        // The next try gets its own time to connect.
+        connectingFor.start();
     } else if (status.state == State::syncing && status.stage != "connecting") {
         message = tr("Syncing %1…").arg(device->name);
         if (!status.item.empty()) message += QStringLiteral(" ") + QString::fromStdString(status.item);
         if (status.total > 0) message += tr(" (%1 of %2)").arg(status.done).arg(status.total);
-    } else if (device->mode == Mode::activeSync) {
+    } else if (DeviceConnection::usesActiveSync(device->mode)) {
         message = tr("Connecting to %1…").arg(device->name);
         if (!connection.answered() && connectingFor.hasExpired(slowConnectionMs))
-            message = tr("%1 hasn't answered yet. Check that it's connected and its address is %2.").arg(device->name, device->peer);
+            message = device->mode == Mode::pocketPc
+                ? tr("%1 hasn't answered yet. Check that it's on, or unplug it and plug it in again.").arg(device->name)
+                : tr("%1 hasn't answered yet. Check that it's connected and its address is %2.").arg(device->name, device->peer);
     } else {
         message = tr("Press HotSync on the handheld");
     }
@@ -805,8 +825,10 @@ void AppWindow::askHandheld(const Handheld& expected, const Handheld& connected)
     const auto* device = selectedDevice();
     if (!device) return connection.answerHandheld(false);
     closeQuestion->hide();
-    handheldQuestion->setWindowTitle(connected.key.isEmpty() ? tr("New or reset Palm") : tr("Different handheld"));
-    handheldQuestion->setText(handheldQuestionText(device->name, deviceProfileName(library, *device), expected, connected));
+    handheldQuestion->setWindowTitle(connected.key.isEmpty() ? tr("New or reset Palm")
+                                     : expected.key.isEmpty() ? tr("New handheld") : tr("Different handheld"));
+    handheldQuestion->setText(handheldQuestionText(device->name, deviceProfileName(library, *device), expected, connected,
+                                                   device->mode == Mode::pocketPc));
     showHandheldQuestion();
 }
 
@@ -851,9 +873,11 @@ bool AppWindow::busy() const {
 }
 
 void AppWindow::closeEvent(QCloseEvent* event) {
-    if (!stopping && !busy()) return QWidget::closeEvent(event);
+    if (!stopping && !busy() && !connection.hangsUp()) return QWidget::closeEvent(event);
     event->ignore();
     if (stopping) return;
+    // Nothing is syncing, but the handheld needs a few seconds to hang up.
+    if (!busy()) return stopAndClose();
     // One question at a time.
     auto* open = QApplication::activeModalWidget();
     if (!open && handheldQuestion->isVisible()) open = handheldQuestion;

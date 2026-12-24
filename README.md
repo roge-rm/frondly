@@ -65,7 +65,7 @@ OneNote may need a few fixes to run in Wine, those are on [the OneNote page](doc
 | Palm OS | USB cable on Linux, serial cradle, or Network HotSync | Palm TX, over USB |
 | Windows Mobile 5, and others with the same kind of ActiveSync | A network connection, which can run over USB | HP iPAQ rx5915, with PPP over USB |
 
-I have both of these myself and tested them on Linux. Older Pocket PCs, like Pocket PC 2003, connect in a way Frondly doesn't have.
+I have both of these myself and tested them on Linux. Older Pocket PCs, like Pocket PC 2003, connect in a different way and only do files and apps, on Linux with a USB cable.
 
 My TX freezes partway through a HotSync over Wi-Fi and I don't know why yet, so use the USB cable if you have one.
 

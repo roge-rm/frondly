@@ -31,6 +31,7 @@ BuildRequires:  pkgconfig(libebook-1.2)
 BuildRequires:  pkgconfig(libecal-2.0)
 BuildRequires:  pkgconfig(libedataserver-1.2)
 BuildRequires:  pkgconfig(libical)
+BuildRequires:  pkgconfig(slirp)
 BuildRequires:  /usr/bin/dbus-run-session
 
 Suggests:       7zip
@@ -78,6 +79,7 @@ appstreamcli validate --no-net %{buildroot}%{_datadir}/metainfo/com.rm.frondly.m
 %{_datadir}/applications/com.rm.frondly.desktop
 %{_datadir}/icons/hicolor/256x256/apps/com.rm.frondly.png
 %{_datadir}/metainfo/com.rm.frondly.metainfo.xml
+%{_prefix}/lib/udev/rules.d/70-frondly.rules
 %doc README.md docs
 %license %{_licensedir}/%{name}/
 

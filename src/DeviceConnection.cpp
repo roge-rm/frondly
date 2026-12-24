@@ -32,9 +32,10 @@ constexpr quint16 activeSyncWakeupPort = 5679;
 constexpr quint16 airSyncPort = 26675;
 constexpr int airSyncChannels = 6;
 constexpr int pollMs = 10;
+constexpr int pocketPcTries = 3;
 
 Handheld toHandheld(const ConnectedHandheld& connected) {
-    return {QString::fromStdString(connected.deviceKey), handheldName(connected.name)};
+    return {QString::fromStdString(connected.deviceKey), handheldName(connected.name), QString::fromStdString(connected.model)};
 }
 }
 
@@ -117,6 +118,15 @@ QString DeviceConnection::start(Mode next, const SyncTarget& target, const QStri
 #else
         return tr("HotSync over a USB cable needs Linux and Qt Serial Port.");
 #endif
+    } else if (mode == Mode::pocketPc) {
+#ifdef FRONDLY_POCKET_PC
+        pocketPcReopen = pocketPcOpen ? pocketPcOpen
+            : [serialPort](const PocketPcStop& stop) { return openPocketPc(serialPort, stop); };
+        unreadyLinks = 0;
+        startPocketPc(pocketPcReopen);
+#else
+        return tr("Older Pocket PCs need Linux and a Frondly built with libslirp.");
+#endif
     } else {
         if (host.protocol() != QAbstractSocket::IPv4Protocol || host == QHostAddress::AnyIPv4 ||
             peer.protocol() != QAbstractSocket::IPv4Protocol || peer == QHostAddress::AnyIPv4 ||
@@ -145,7 +155,7 @@ QString DeviceConnection::start(Mode next, const SyncTarget& target, const QStri
             return error;
         }
         if (mode == Mode::activeSync) {
-            active = std::make_unique<ActiveSyncSession>();
+            active = std::make_shared<ActiveSyncSession>();
             if (keepOpen) {
                 access = std::make_shared<RapiAccess>();
                 active->SetRapiAccess(access);
@@ -168,6 +178,7 @@ void DeviceConnection::stop() {
     closeLink();
     palm.Stop();
     endUsb();
+    endPocketPc();
     active.reset();
     SetHandheldCheck({});
     if (!running) return;
@@ -180,6 +191,16 @@ void DeviceConnection::requestStop() {
     closeLink();
     stopper.reset(QThread::create([this] {
         palm.Stop();
+#ifdef FRONDLY_POCKET_PC
+        if (pocketPc) {
+            // Hanging up lets the handheld take the next connection sooner.
+            active->GiveUp("Sync cancelled.");
+            active->Stop();
+            // Between two tries the session has already ended with its own message.
+            if (active->RapiUnavailable()) SyncManager::Get().Update([](SyncStatus& status) { status.message = "Sync cancelled."; });
+            return pocketPc->finish();
+        }
+#endif
         if (active) active->Stop();
     }));
     connect(stopper.get(), &QThread::finished, this, [this] {
@@ -192,6 +213,7 @@ void DeviceConnection::finishStop() {
     stopper->wait();
     stopper.reset();
     endUsb();
+    endPocketPc();
     active.reset();
     SetHandheldCheck({});
     reportHandheld();
@@ -202,6 +224,33 @@ void DeviceConnection::endUsb() {
 #ifdef FRONDLY_PALM_USB
     if (usb) SyncManager::Get().EndpointClosed(Transport::usb);
     usb.reset();
+#endif
+}
+
+#ifdef FRONDLY_POCKET_PC
+void DeviceConnection::startPocketPc(PocketPcOpen open) {
+    active = std::make_shared<ActiveSyncSession>(ActiveSyncSession::Transport::legacy);
+    active->Start();
+    pocketPc = std::make_unique<PocketPcLink>(active, std::move(open));
+}
+#endif
+
+void DeviceConnection::endPocketPc() {
+#ifdef FRONDLY_POCKET_PC
+    if (pocketPc && active) {
+        active->GiveUp("Sync cancelled.");
+        // The link's thread can still have it.
+        active->Stop();
+    }
+    pocketPc.reset();
+#endif
+}
+
+bool DeviceConnection::hangsUp() const {
+#ifdef FRONDLY_POCKET_PC
+    return pocketPc && !pocketPc->finished();
+#else
+    return false;
 #endif
 }
 
@@ -230,7 +279,8 @@ bool DeviceConnection::syncing() const {
         if (questionOpen) return false;
     }
     const auto status = SyncManager::Get().Status();
-    return status.state == SyncStatus::State::syncing && status.stage != "connecting";
+    return status.state == SyncStatus::State::syncing && status.stage != "connecting" &&
+           !(mode == Mode::pocketPc && status.stage == "waiting");
 }
 
 void DeviceConnection::closeLink() {
@@ -290,7 +340,9 @@ bool DeviceConnection::admit(const ConnectedHandheld& found, const std::function
     std::unique_lock lock(handheldMutex);
     accepted = false;
     const auto handheld = toHandheld(found);
-    if (expected.key.isEmpty() || handheld.key == expected.key) return true;
+    // Two handhelds with one ID can still be different models. The name can be changed on the handheld.
+    const bool sameModel = expected.model.isEmpty() || handheld.model.isEmpty() || handheld.model == expected.model;
+    if (expected.key.isEmpty() ? mode != Mode::pocketPc : handheld.key == expected.key && sameModel) return true;
     connected = handheld;
     answer.reset();
     ++question;
@@ -313,7 +365,9 @@ bool DeviceConnection::admit(const ConnectedHandheld& found, const std::function
 void DeviceConnection::assigned(const ConnectedHandheld& found) {
     std::lock_guard lock(handheldMutex);
     // One serial session can take several HotSyncs, so the next one is checked against this handheld.
-    expected = current = toHandheld(found);
+    auto handheld = toHandheld(found);
+    if (handheld.model.isEmpty() && handheld.key == expected.key) handheld.model = expected.model;
+    expected = current = handheld;
     problem.clear();
     behind = false;
     replaced |= accepted;
@@ -458,7 +512,7 @@ void DeviceConnection::pollUsb() {
 
 void DeviceConnection::poll() {
     if (mode == Mode::palmUsb) return pollUsb();
-    while (wakeup.hasPendingDatagrams()) {
+    while (wakeup.state() == QAbstractSocket::BoundState && wakeup.hasPendingDatagrams()) {
         const auto datagram = wakeup.receiveDatagram(1024);
         auto payload = datagram.data();
         if (mode == Mode::palmNetwork && datagram.senderAddress() == device && payload.size() >= 4 &&
@@ -493,6 +547,21 @@ void DeviceConnection::poll() {
         return;
     }
     reportHandheld();
+#ifdef FRONDLY_POCKET_PC
+    if (pocketPc && status.state == SyncStatus::State::failed) {
+        // It may be starting over, which the link knows once it has closed.
+        if (hangsUp() || active->Running()) return;
+        // Port 990 stays away for the rest of a link, and usually answers on the next one.
+        const bool unready = active->RapiUnavailable(), restarted = pocketPc->restarted();
+        unreadyLinks = unready ? unreadyLinks + 1 : 0;
+        if (unready ? unreadyLinks < pocketPcTries : restarted) {
+            active->Stop();
+            if (restarted) startPocketPc([files = pocketPc->takePort()](const PocketPcStop&) { return files; });
+            else startPocketPc(pocketPcReopen);
+            return;
+        }
+    }
+#endif
     // The stage stays in the status when a session ends at the question.
     if (active && status.state == SyncStatus::State::syncing && status.stage == "partnership-question" && !asked) {
         asked = true;
@@ -506,6 +575,6 @@ void DeviceConnection::poll() {
     const bool drained = std::all_of(channels.begin(), channels.end(), [](const Channel& channel) {
         return !channel.pipe->PendingToDevice() && !channel.io->bytesToWrite();
     });
-    if (drained && ((active && !active->Running()) || (palm.Running() && palm.Finished())))
+    if (drained && ((active && !active->Running() && !hangsUp()) || (palm.Running() && palm.Finished())))
         stop();
 }

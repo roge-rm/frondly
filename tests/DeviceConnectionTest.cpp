@@ -26,6 +26,11 @@
 #include "DeviceConnection.h"
 #include "MobileSimulator.h"
 #include "PalmSimulator.h"
+#ifdef FRONDLY_POCKET_PC
+#include "PocketPcSimulator.h"
+#include <signal.h>
+#include <sys/wait.h>
+#endif
 #if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
 #include "PalmUsb.h"
 #include "PortAccess.h"
@@ -438,6 +443,337 @@ bool mobileSession() {
     }
     return true;
 }
+
+#ifdef FRONDLY_POCKET_PC
+// A write of a multiple of 64 bytes never goes out, nothing is lost and only flags are added.
+bool pocketPcWrites() {
+    for (const int size : {1, 63, 64, 65, 128, 192, 1000}) {
+        for (const bool frame : {false, true}) {
+            QByteArray waiting(size, 'x');
+            if (frame) waiting.back() = '\x7e';
+            const auto all = waiting;
+            QByteArray sent;
+            while (!waiting.isEmpty()) {
+                const auto piece = nextPocketPcWrite(waiting);
+                CHECK(!piece.isEmpty() && piece.size() % 64);
+                sent += piece;
+            }
+            CHECK(sent == (frame && size % 64 == 0 ? all + '\x7e' : all));
+        }
+    }
+    QByteArray waiting(128, 'x');
+    CHECK(nextPocketPcWrite(waiting).size() == 127 && waiting == "x");
+    return true;
+}
+
+// Linux's list of USB devices.
+struct UsbTree {
+    QTemporaryDir folder;
+    int number{10};
+    bool add(const QString& socket, const QByteArray& serial, const QString& tty, const QByteArray& product = "1016") {
+        const auto device = folder.path() + '/' + socket;
+        const auto write = [&](const char* name, const QByteArray& text) {
+            QFile file(device + '/' + name);
+            return file.open(QIODevice::WriteOnly) && file.write(text + '\n') > 0;
+        };
+        return QDir().mkpath(device + '/' + socket + ":1.0/" + tty) && write("idVendor", "03f0") && write("idProduct", product) &&
+               write("busnum", "3") && write("devnum", QByteArray::number(++number)) && write("bConfigurationValue", "1") &&
+               (serial.isEmpty() || write("serial", serial));
+    }
+};
+
+// Two handhelds with one USB ID, whatever numbers their ports get.
+bool pocketPcChoice() {
+    const QByteArray serial = "00000000-0000-0000-0000-000000000000";
+    QString problem;
+    for (const bool swapped : {false, true}) {
+        UsbTree usb;
+        CHECK(usb.add("3-1", serial, swapped ? "ttyUSB1" : "ttyUSB0") && usb.add("3-3.2", {}, swapped ? "ttyUSB0" : "ttyUSB1"));
+        CHECK(usb.add("3-4", {}, "ttyUSB2", "2016"));
+        const auto ports = pocketPcPorts(usb.folder.path());
+        CHECK(ports.size() == 2);
+        const auto found = choosePocketPc(ports, {}, problem);
+        CHECK(found && !found->newer && found->socket == "3-3.2" && found->path == (swapped ? "/dev/ttyUSB0" : "/dev/ttyUSB1"));
+        CHECK(choosePocketPc(ports, "3-3.2", problem));
+        // The newer one is never taken, even in the saved port.
+        CHECK(!choosePocketPc(ports, "3-1", problem) && !problem.isEmpty());
+    }
+    UsbTree newer;
+    CHECK(newer.add("3-1", serial, "ttyUSB0"));
+    CHECK(!choosePocketPc(pocketPcPorts(newer.folder.path()), {}, problem) && problem.contains("newer Windows Mobile"));
+    UsbTree two;
+    CHECK(two.add("3-1", {}, "ttyUSB0") && two.add("3-2", {}, "ttyUSB1"));
+    const auto ports = pocketPcPorts(two.folder.path());
+    CHECK(!choosePocketPc(ports, {}, problem) && problem.startsWith("More than one"));
+    CHECK(choosePocketPc(ports, "3-2", problem) && choosePocketPc(ports, "3-2", problem)->path == "/dev/ttyUSB1");
+    CHECK(!choosePocketPc({}, {}, problem) && problem.startsWith("No older Pocket PC"));
+    return true;
+}
+
+// A port another program holds, and what to do without permission.
+bool pocketPcAccess() {
+    QTemporaryDir folder;
+    const auto path = folder.path() + "/LCK..ttyUSB0";
+    const auto write = [&](const QByteArray& text) {
+        QFile file(path);
+        return file.open(QIODevice::WriteOnly) && file.write(text) == text.size();
+    };
+    CHECK(!lockedByProgram(path));
+    const int child = fork();
+    if (!child) {
+        pause();
+        _exit(0);
+    }
+    CHECK(child > 0);
+    const auto number = QByteArray::number(child);
+    const QList<QByteArray> locks{number.rightJustified(10) + '\n', number + "\nterminal\ncomputer\nmachine\nboot\n"};
+    QList<bool> held, stale;
+    for (const auto& lock : locks) held << (write(lock) && lockedByProgram(path));
+    kill(child, SIGKILL);
+    waitpid(child, nullptr, 0);
+    for (const auto& lock : locks) stale << (write(lock) && !lockedByProgram(path));
+    CHECK(held == QList<bool>({true, true}) && stale == held);
+    CHECK(write(QByteArray::number(getpid()) + "\nfrondly\n") && !lockedByProgram(path));
+    CHECK(write("\n") && !lockedByProgram(path));
+
+    CHECK(restartDenied({folder.path()}).contains("sudo cp packaging/70-frondly.rules"));
+    QFile rule(folder.path() + "/70-frondly.rules");
+    CHECK(rule.open(QIODevice::WriteOnly));
+    const auto installed = restartDenied({folder.path() + "/none", folder.path()});
+    CHECK(!installed.contains("sudo") && installed.endsWith("Unplug the handheld and plug it in again."));
+    return true;
+}
+
+const Handheld pocketPc{"winmo:" + QString("cd").repeated(16), "Sam"};
+// The end of a session can take the pings to notice, about 25 seconds.
+constexpr int pingMs = 60000;
+
+struct PocketPcSession : Session {
+    PocketPcSimulator device;
+    bool open(const TestProfile& profile, const Handheld& expected = pocketPc) {
+        stopped = false;
+        connection.setPocketPcOpen(device.opener());
+        const auto error = connection.start(DeviceConnection::Mode::pocketPc, profile.target(expected), {}, {}, {});
+        if (!error.isEmpty()) qCritical().noquote() << error;
+        return error.isEmpty();
+    }
+    ~PocketPcSession() { connection.stop(); }
+};
+
+// Files go both ways, then nothing does, each time over a link of its own.
+bool pocketPcFiles() {
+    TestProfile profile("Pocket PC");
+    const auto folder = QString::fromStdString(frondSync::ActiveSyncFilesFolder(profile.folder.toStdString(), true));
+    const QByteArray large(20000, '~');
+    QFile file(folder + "/to handheld.txt");
+    CHECK(!folder.isEmpty() && file.open(QIODevice::WriteOnly) && file.write(large) == large.size());
+    file.close();
+    PocketPcSession session;
+    const QString there = "\\My Documents\\Frond Sync\\";
+    session.device.store(there + "from handheld.txt", "Hello");
+    int partnership = 0;
+    QObject::connect(&session.connection, &DeviceConnection::partnershipRequested, [&] { ++partnership; });
+    for (const int link : {1, 2}) {
+        session.device.writes = 0;
+        CHECK(session.open(profile) && !session.connection.syncing());
+        CHECK(until([&] { return session.stopped; }));
+        if (!succeeded()) qCritical("%s", status().message.c_str());
+        CHECK(succeeded() && !partnership && !session.questions && session.connection.leftOut().isEmpty());
+        CHECK(session.device.greetings == link && session.device.hangUps == link && session.device.turnedAway == link);
+        CHECK((link == 1) == (session.device.writes > 0) && !session.device.unknown);
+        const auto stored = session.device.stored();
+        // The third is the mark Frond puts in the folder.
+        CHECK(stored.size() == 3 && stored.value(there + "to handheld.txt") == large);
+        QFile got(folder + "/from handheld.txt");
+        CHECK(got.open(QIODevice::ReadOnly) && got.readAll() == "Hello");
+    }
+    return true;
+}
+
+// The first handheld is asked about by name, and so is another one than the saved one.
+bool pocketPcQuestion() {
+    for (const auto& saved : {Handheld{}, Handheld{"winmo:" + QString("00").repeated(16), "Eve"}}) {
+        TestProfile profile(saved.key.isEmpty() ? "Pocket PC new" : "Pocket PC other");
+        const auto before = profile.stored();
+        for (const int answer : {0, 1, 2}) {  // cancel, stop, use
+            PocketPcSession session;
+            CHECK(session.open(profile, saved));
+            CHECK(until([&] { return session.questions || session.stopped; }));
+            CHECK(session.questions == 1 && session.connected.key == pocketPc.key && session.connected.name == "Sam" &&
+                  session.connected.model == "Made Up 1000");
+            CHECK(session.expected.key == saved.key && profile.stored() == before);
+            // Past a check that it's still there.
+            const auto versions = session.device.versions.load();
+            CHECK(until([&] { return session.device.versions > versions; }) && !session.stopped);
+            if (answer == 1) session.connection.requestStop();
+            else session.connection.answerHandheld(answer == 2);
+            CHECK(until([&] { return session.stopped; }));
+            CHECK(session.closed == 1 && succeeded() == (answer == 2));
+            if (answer == 2) {
+                CHECK(session.replaced && session.replaced->key == pocketPc.key);
+                CHECK(profile.assignments().size() == 1 && profile.assignments()[0].deviceKey == pocketPc.key.toStdString());
+            } else CHECK(status().message == "Sync cancelled." && !session.replaced && profile.stored() == before);
+        }
+    }
+    return true;
+}
+
+// The same ID with another model is asked about. A new name or a model that wasn't saved isn't.
+bool pocketPcModel() {
+    TestProfile profile("Pocket PC model");
+    for (const auto& saved : {Handheld{pocketPc.key, "Sam"}, Handheld{pocketPc.key, "Old name", "Made Up 1000"}}) {
+        PocketPcSession session;
+        CHECK(session.open(profile, saved));
+        CHECK(until([&] { return session.stopped || session.questions; }) && !session.questions && succeeded());
+        CHECK(session.connection.handheld().name == "Sam" && session.connection.handheld().model == "Made Up 1000");
+    }
+    for (const bool use : {false, true}) {
+        PocketPcSession session;
+        CHECK(session.open(profile, {pocketPc.key, "Sam", "Made Up 2000"}));
+        CHECK(until([&] { return session.stopped || session.questions; }) && session.questions == 1);
+        CHECK(session.expected.model == "Made Up 2000" && session.connected.model == "Made Up 1000");
+        session.connection.answerHandheld(use);
+        CHECK(until([&] { return session.stopped; }) && succeeded() == use && bool(session.replaced) == use);
+        CHECK(!use || session.replaced->model == "Made Up 1000");
+    }
+    return true;
+}
+
+// Pulled out in the middle of a file, then connected again.
+bool pocketPcUnplugged() {
+    TestProfile profile("Pocket PC cut");
+    const auto folder = QString::fromStdString(frondSync::ActiveSyncFilesFolder(profile.folder.toStdString(), true));
+    const QByteArray large(100000, 'x');
+    QFile file(folder + "/large.txt");
+    CHECK(file.open(QIODevice::WriteOnly) && file.write(large) == large.size());
+    file.close();
+    PocketPcSession session;
+    session.device.cutAfter = 20000;
+    CHECK(session.open(profile));
+    CHECK(until([&] { return session.stopped; }) && failed() && !session.connection.isOpen());
+    CHECK(session.device.writes > 0 && !session.device.hangUps);
+    session.device.cutAfter = -1;
+    CHECK(session.open(profile));
+    CHECK(until([&] { return session.stopped; }) && succeeded() && session.device.greetings == 2);
+    CHECK(session.device.stored().value("\\My Documents\\Frond Sync\\large.txt") == large);
+    return true;
+}
+
+// Port 990 refuses a few times after a cut link. It can be waited for or stopped.
+bool pocketPcWait() {
+    TestProfile profile("Pocket PC wait");
+    for (const bool stop : {true, false}) {
+        PocketPcSession session;
+        session.device.refuse990 = true;
+        CHECK(session.open(profile));
+        CHECK(until([&] { return session.device.refusals >= 2 && status().stage == "waiting"; }));
+        CHECK(!session.connection.syncing() && session.connection.answered());
+        if (stop) {
+            session.connection.requestStop();
+            CHECK(!session.stopped);
+            CHECK(until([&] { return session.stopped; }, stopMs) && status().message == "Sync cancelled.");
+        } else {
+            session.device.refuse990 = false;
+            CHECK(until([&] { return session.stopped; }) && succeeded());
+        }
+    }
+    return true;
+}
+
+// A session gives up on port 990 after about 10 seconds, and a new link follows once the handheld has hung up.
+bool pocketPcTries() {
+    TestProfile profile("Pocket PC tries");
+    {
+        PocketPcSession session;
+        session.device.refuse990 = true;
+        CHECK(session.open(profile));
+        CHECK(until([&] { return session.stopped; }, pingMs) && failed() && status().message.find("isn't ready yet") != std::string::npos);
+        CHECK(session.device.greetings == 3 && session.device.hangUps == 3 && !session.connection.isOpen());
+    }
+    {
+        // A session that got through starts the count again, so the third refusal here isn't the last try.
+        PocketPcSession session;
+        session.device.refuse990 = true;
+        CHECK(session.open(profile, {}));
+        CHECK(until([&] { return session.stopped || session.device.greetings == 3; }, pingMs) && !session.stopped);
+        session.device.refuse990 = false;
+        CHECK(until([&] { return session.stopped || session.questions == 1; }) && !session.stopped);
+        session.device.refuse990 = true;
+        session.device.recradle();
+        CHECK(until([&] { return session.stopped || session.device.greetings == 5; }, pingMs) && !session.stopped);
+        session.device.refuse990 = false;
+        CHECK(until([&] { return session.stopped || session.questions == 2; }) && !session.stopped);
+        session.connection.answerHandheld(true);
+        CHECK(until([&] { return session.stopped; }) && succeeded() && session.device.greetings == 5);
+    }
+    {
+        // Stopped before the handheld has hung up.
+        PocketPcSession session;
+        session.device.refuse990 = session.device.staysUp = true;
+        CHECK(session.open(profile));
+        CHECK(until([&] { return session.stopped || failed(); }) && !session.stopped && session.connection.hangsUp());
+        session.connection.requestStop();
+        CHECK(until([&] { return session.stopped; }, stopMs) && session.device.greetings == 1 && !session.connection.isOpen());
+        CHECK(failed() && status().message == "Sync cancelled.");
+    }
+    {
+        // Stopped while the port opens again.
+        PocketPcSession session;
+        session.device.refuse990 = true;
+        std::atomic<int> opened{0};
+        session.connection.setPocketPcOpen([&](const PocketPcStop& stop) {
+            if (++opened == 1) return session.device.open(stop);
+            while (!stop.wait(1000)) {}
+            return PocketPcFiles{};
+        });
+        CHECK(session.connection.start(DeviceConnection::Mode::pocketPc, profile.target(pocketPc), {}, {}, {}).isEmpty());
+        CHECK(until([&] { return session.stopped || opened == 2; }) && !session.stopped);
+        session.connection.requestStop();
+        CHECK(until([&] { return session.stopped; }, stopMs) && status().message == "Sync cancelled." && opened == 2);
+    }
+    return true;
+}
+
+// Stopping while the port opens, and a port that can't be opened.
+bool pocketPcOpening() {
+    TestProfile profile("Pocket PC opening");
+    std::atomic<bool> opening{false};
+    Session session;
+    session.connection.setPocketPcOpen([&](const PocketPcStop& stop) {
+        opening = true;
+        while (!stop.wait(1000)) {}
+        return PocketPcFiles{};
+    });
+    const auto start = [&] { return session.connection.start(DeviceConnection::Mode::pocketPc, profile.target(pocketPc), {}, {}, {}).isEmpty(); };
+    CHECK(start() && until([&] { return opening.load(); }));
+    session.connection.requestStop();
+    CHECK(until([&] { return session.stopped; }, stopMs) && status().message == "Sync cancelled.");
+    session.stopped = false;
+    session.connection.setPocketPcOpen([](const PocketPcStop&) { return PocketPcFiles{-1, -1, "No port."}; });
+    CHECK(start() && until([&] { return session.stopped; }, stopMs) && failed() && status().message == "No port.");
+    return true;
+}
+
+// CLIENT in the middle of a session starts another one on the same port.
+bool pocketPcRestart() {
+    TestProfile profile("Pocket PC restart");
+    PocketPcSession session;
+    CHECK(session.open(profile, {}));
+    CHECK(until([&] { return session.questions == 1; }));
+    std::atomic<int> opened{0};
+    session.connection.setPocketPcOpen([&](const PocketPcStop&) {
+        ++opened;
+        return PocketPcFiles{-1, -1, "Opened again."};
+    });
+    session.device.recradle();
+    CHECK(until([&] { return session.questions == 2 || session.stopped; }, pingMs));
+    if (session.stopped) qCritical("%s", status().message.c_str());
+    CHECK(!session.stopped && session.closed == 1 && session.device.greetings == 2 && !opened);
+    session.connection.answerHandheld(true);
+    CHECK(until([&] { return session.stopped; }) && succeeded() && session.device.hangUps == 1);
+    return true;
+}
+#endif
 
 // The device's Pocket Outlook, with only Contacts turned on.
 struct PocketOutlook {
@@ -1258,6 +1594,19 @@ int main(int argc, char** argv) {
     run("link kept for OneNote", keptLink());
     run("backup failure", backupFailure());
     run("port problems", portProblems());
+#ifdef FRONDLY_POCKET_PC
+    run("Pocket PC writes", pocketPcWrites());
+    run("Pocket PC port choice", pocketPcChoice());
+    run("Pocket PC access", pocketPcAccess());
+    run("Pocket PC files", pocketPcFiles());
+    run("Pocket PC question", pocketPcQuestion());
+    run("Pocket PC model", pocketPcModel());
+    run("Pocket PC unplugged", pocketPcUnplugged());
+    run("Pocket PC wait for port 990", pocketPcWait());
+    run("Pocket PC tries", pocketPcTries());
+    run("Pocket PC opening", pocketPcOpening());
+    run("Pocket PC restart", pocketPcRestart());
+#endif
 #if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
     run("serial port problems", runPalmSerial(serialProblems));
     run("shared cradle", runPalmSerial(sharedCradle));

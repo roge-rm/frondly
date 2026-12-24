@@ -15,6 +15,7 @@
 #include <QUdpSocket>
 
 #include "PalmEndpoint.h"
+#include "PocketPc.h"
 #include "sync/ActiveSync.h"
 
 class QIODevice;
@@ -29,6 +30,7 @@ namespace frondSync { struct ConnectedHandheld; }
 // The library's device key, "palm:ID:NAME" or "winmo:GUID", and the name to show.
 struct Handheld {
     QString key, name;
+    QString model{};  // empty if it isn't known
 };
 
 // Palm names are in the handheld's own encoding.
@@ -38,24 +40,33 @@ struct SyncTarget {
     QString profile;
     qint64 profileId{};      // zero syncs by name and makes a missing profile
     uint32_t profilePcId{};
-    Handheld expected;       // empty takes the first handheld
+    Handheld expected;       // empty takes the first handheld, except for pocketPc, which asks
 };
 
 class DeviceConnection : public QObject {
     Q_OBJECT
 
  public:
-    enum class Mode { palmNetwork, palmSerial, activeSync, palmUsb };
+    enum class Mode { palmNetwork, palmSerial, activeSync, palmUsb, pocketPc };
+    // Both kinds of ActiveSync, over IP and with an older Pocket PC on a USB cable.
+    static bool usesActiveSync(Mode mode) { return mode == Mode::activeSync || mode == Mode::pocketPc; }
 
     explicit DeviceConnection(quint16 activeSyncPort = 990, QObject* parent = nullptr);
     ~DeviceConnection() override;
 
+    // For pocketPc, serialPort is the USB port the handheld is plugged into, or empty for the only one there is.
     QString start(Mode mode, const SyncTarget& target, const QString& serialPort,
                   const QHostAddress& host, const QHostAddress& device);
 #ifdef FRONDLY_PALM_USB
     // Where palmUsb looks for a Palm's ports instead of asking Linux. For the next start.
     void setUsbPorts(std::function<QList<PalmUsbPort>()> ports);
 #endif
+#ifdef FRONDLY_POCKET_PC
+    // How pocketPc gets its port instead of from a real cable. For the next start.
+    void setPocketPcOpen(PocketPcOpen open) { pocketPcOpen = std::move(open); }
+#endif
+    // Whether an older Pocket PC still has to hang up, which takes up to 5 seconds after a sync or requestStop.
+    bool hangsUp() const;
     // Why a Palm on the USB cable can't sync yet, or nothing.
     QString usbProblem() const;
     // Keeps the ActiveSync link open after a sync that worked, until stop or until the handheld goes. For the next start.
@@ -71,7 +82,7 @@ class DeviceConnection : public QObject {
     // Whether a handheld is syncing. Not while it connects or waits for the answer to handheldQuestion.
     bool syncing() const;
     // Whether the handheld has connected since start.
-    bool answered() const { return !channels.empty() || (mode == Mode::palmUsb && palm.Running()); }
+    bool answered() const { return !channels.empty() || (mode == Mode::palmUsb && palm.Running()) || (mode == Mode::pocketPc && active && active->connections); }
     // Answers the open handheldQuestion.
     void answerHandheld(bool use);
     // The last handheld assigned to the profile since start.
@@ -86,7 +97,8 @@ class DeviceConnection : public QObject {
     void linkIsKept();
     void stopped();
     void partnershipRequested();
-    // Another handheld than expected connected. A new or reset Palm has an empty key.
+    // Another handheld than expected connected. A new or reset Palm has an empty key. For pocketPc the first one is
+    // asked about too, with nothing expected.
     void handheldQuestion(const Handheld& expected, const Handheld& connected);
     void handheldQuestionClosed();
     // The user chose this handheld and it is now assigned to the profile.
@@ -103,6 +115,10 @@ class DeviceConnection : public QObject {
     void pollUsb();
     bool pumpUsb();
     void endUsb();
+    void endPocketPc();
+#ifdef FRONDLY_POCKET_PC
+    void startPocketPc(PocketPcOpen open);
+#endif
     void closeLink();
     void keepLink();
     void finishStop();
@@ -119,7 +135,13 @@ class DeviceConnection : public QObject {
     QUdpSocket wakeup;
     QTimer timer;
     PalmEndpoint palm;
-    std::unique_ptr<frondSync::ActiveSyncSession> active;
+    std::shared_ptr<frondSync::ActiveSyncSession> active;  // shared with the older Pocket PC's link
+#ifdef FRONDLY_POCKET_PC
+    PocketPcOpen pocketPcOpen;
+    PocketPcOpen pocketPcReopen;  // for another try with the open connection
+    int unreadyLinks{0};          // in a row that ended because port 990 didn't answer
+    std::unique_ptr<PocketPcLink> pocketPc;
+#endif
     std::shared_ptr<frondSync::RapiAccess> access;  // only while the link is to be kept
     bool keepOpen{false}, linkKept{false};
     std::vector<Channel> channels;
