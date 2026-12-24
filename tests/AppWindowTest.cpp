@@ -133,6 +133,20 @@ void closeWithoutSync() {
     CHECK(setup.window->close() && !setup.question->isVisible());
 }
 
+#ifdef FRONDLY_PALM_USB
+void usbCable() {
+    Setup setup(Mode::palmUsb);
+    setup.open();
+    auto& window = *setup.window;
+    CHECK(shows(window, "USB cable  ·  Home") && !shows(window, "USB cable ("));
+    button(window, "Listen for HotSync")->click();
+    CHECK(shows(window, "Press HotSync on the handheld"));
+    button(window, "Disconnect")->click();
+    CHECK(until([&] { return button(window, "Listen for HotSync")->isVisible(); }, 1000));
+    CHECK(window.close());
+}
+#endif
+
 void closeDuringHotSync() {
     Setup setup;
     setup.open();
@@ -493,6 +507,9 @@ int main(int argc, char** argv) {
     app.setQuitOnLastWindowClosed(false);
     partialSync();
     closeWithoutSync();
+#ifdef FRONDLY_PALM_USB
+    usbCable();
+#endif
     closeDuringHotSync();
     partnershipFirst();
     filesFolder();

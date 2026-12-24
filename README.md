@@ -27,16 +27,18 @@ On Linux you can also sync your records with [Evolution, Thunderbird, Kontact or
 
 | Handheld | How it connects |
 |---|---|
-| Palm OS | Serial cradle, an adapter that shows up as a serial port, or Network HotSync |
+| Palm OS | USB cable on Linux, serial cradle, an adapter that shows up as a serial port, or Network HotSync |
 | Windows Mobile 5, and others with the same kind of ActiveSync | IPv4 network, including USB when the computer sees the handheld as a network connection |
 
 Older Pocket PCs, like Pocket PC 2003, connect in a different way that Frondly doesn't have.
 
 I've tested Windows Mobile on one real handheld, an HP iPAQ rx5915, with Frondly on Linux. Its connection was PPP over USB serial, set up by hand.
 
+I've also synced one real Palm, a TX, over its USB cable on Linux: contacts, memos, backups and installing an app. Over Wi-Fi it connected but the TX froze before the sync finished, and I don't know why yet.
+
 These still need testing, so let me know how it goes if you try one:
 
-- Palm hardware. HotSync has only run with a simulated Palm, including the faster serial speeds, up to 115200.
+- Other Palms, and a Palm on a serial cradle. The serial speeds up to 115200 have only run with a simulated Palm.
 - Frondly on Windows and macOS.
 - Google sync with a real account.
 
@@ -66,7 +68,7 @@ sudo dnf install ./frondly-0.5.0-1.fc45.x86_64.rpm
 
 1. Open Frondly and click **Add device…** on the **Devices** page.
 2. Under **Handheld**, pick **Palm** or **Windows Mobile**, and give it a name.
-3. Fill in the connection. A serial cradle needs its **Serial port**. A network connection needs the IPv4 addresses of the computer and the handheld.
+3. Fill in the connection. A USB cable needs nothing else. A serial cradle needs its **Serial port**. A network connection needs the IPv4 addresses of the computer and the handheld.
 4. Pick **New profile…** under **Sync profile**, name it and click **Save**. The profile is where Frondly keeps your records, backups and queued apps on this computer.
 
 Then sync it.
@@ -126,7 +128,7 @@ On Linux, Frondly can sync plain-text notes between OneNote Mobile and OneNote 2
 
 ## Build from source
 
-You need CMake 3.20 or later, Git, a C++17 compiler and Qt 6.5 or later with Widgets, Network and XML. Add Qt Serial Port for serial cradles.
+You need CMake 3.20 or later, Git, a C++17 compiler and Qt 6.5 or later with Widgets, Network and XML. Add Qt Serial Port for serial cradles and USB cables.
 
 ```sh
 tools/fetch-frond.sh

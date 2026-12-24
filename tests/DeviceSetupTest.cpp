@@ -78,6 +78,28 @@ bool savedDevices(const QString& root) {
     return QFile::remove(file.fileName());
 }
 
+// A USB cable is a serial cradle to 0.5.0, which reads the list and writes back the port's name.
+bool usbDevice(const QString& root) {
+    SavedDevice device;
+    device.id = "usb";
+    device.name = "TX";
+    device.mode = Mode::palmUsb;
+    device.profileId = 1;
+    CHECK(changeDevices(root, device, DeviceChange::add));
+    QFile file(root + "/devices.json");
+    CHECK(file.open(QIODevice::ReadOnly));
+    const auto data = QJsonDocument::fromJson(file.readAll()).object();
+    file.close();
+    const auto row = data.value("devices")[0].toObject();
+    CHECK(data.value("version").toInt() == 1 && row.value("mode") == "palm-serial" && row.value("serialPort") == "usb:");
+    CHECK(loadDevices(root)[0].mode == Mode::palmUsb && loadDevices(root)[0].serialPort.isEmpty());
+    device.lastSync = QDateTime::currentDateTimeUtc();
+    device.handheld = dan;
+    CHECK(changeDevices(root, device, DeviceChange::rememberSync));
+    CHECK(loadDevices(root)[0].lastSync.isValid() && loadDevices(root)[0].handheld.key == dan.key);
+    return QFile::remove(file.fileName());
+}
+
 bool damagedDevices(const QString& root) {
     CHECK(setAsideDamagedDevices(root).isEmpty());
     const auto write = [&](const QByteArray& text) {
@@ -281,6 +303,31 @@ bool savedPort(const QString& root) {
     return true;
 }
 
+#ifdef FRONDLY_PALM_USB
+// Nothing but a name and a profile is needed.
+bool usbChoice(const QString& root) {
+    bool passed = false;
+    const auto steps = [&] {
+        auto* dialog = QApplication::activeModalWidget();
+        dialog->findChild<QLineEdit*>("deviceName")->setText("TX");
+        auto* connection = dialog->findChild<QComboBox*>("deviceConnection");
+        CHECK(connection->findText("USB cable") >= 0);
+        connection->setCurrentIndex(connection->findText("USB cable"));
+        CHECK(!dialog->findChild<QComboBox*>("deviceSerialPort")->isVisible());
+        CHECK(!dialog->findChild<QLineEdit*>("deviceHost")->isVisible() && !dialog->findChild<QLineEdit*>("devicePeer")->isVisible());
+        dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+        return true;
+    };
+    QTimer::singleShot(0, [&] {
+        passed = steps();
+        if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) dialog->reject();
+    });
+    const auto saved = configureDevice(nullptr, root, nullptr);
+    CHECK(passed && saved && saved->mode == Mode::palmUsb && saved->serialPort.isEmpty() && saved->host.isEmpty());
+    return true;
+}
+#endif
+
 bool question() {
     CHECK(handheldQuestionText("My Palm", "Home", dan, {"palm:00005678:Sam", "Sam"})
               .startsWith("My Palm syncs with “Dan”, but “Sam” connected."));
@@ -296,10 +343,13 @@ bool question() {
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     QTemporaryDir data;
-    if (!data.isValid() || !savedDevices(data.path()) || !damagedDevices(data.path()) || !changes(data.path()) || !serialPorts()) return 1;
+    if (!data.isValid() || !savedDevices(data.path()) || !usbDevice(data.path()) || !damagedDevices(data.path()) || !changes(data.path()) || !serialPorts()) return 1;
     if (!expected(data.path()) || !question() || !dialogErrors(data.path())) return 1;
 #ifdef FRONDLY_SERIAL
     if (!savedPort(data.path())) return 1;
+#endif
+#ifdef FRONDLY_PALM_USB
+    if (!usbChoice(data.path())) return 1;
 #endif
     return 0;
 }

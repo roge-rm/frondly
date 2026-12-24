@@ -2,9 +2,25 @@
 
 [Back to the README](../README.md)
 
-[Palm with a serial cradle](#palm-with-a-serial-cradle) · [Palm over a network](#palm-over-a-network) · [Windows Mobile](#windows-mobile) · [Allow port 990 on Linux](#allow-port-990-on-linux) · [When Frondly asks something](#when-frondly-asks-something) · [Move your profiles](#move-your-profiles)
+[Palm with a USB cable](#palm-with-a-usb-cable) · [Palm with a serial cradle](#palm-with-a-serial-cradle) · [Palm over a network](#palm-over-a-network) · [Windows Mobile](#windows-mobile) · [Allow port 990 on Linux](#allow-port-990-on-linux) · [When Frondly asks something](#when-frondly-asks-something) · [Move your profiles](#move-your-profiles)
 
 Add the handheld with **Add device…** on the **Devices** page. **Edit…** changes its settings later.
+
+## Palm with a USB cable
+
+This only works on Linux. I've tested it with a Palm TX.
+
+1. Set **Connection** to **USB cable**. You don't have to pick a port.
+2. Click **Listen for HotSync**.
+3. Plug in the Palm and start HotSync on it, or press the button on its USB cradle.
+
+Frondly keeps waiting for the next HotSync until you click **Disconnect**. Connect one Palm at a time.
+
+If Frondly says it isn't allowed to use the port, add yourself to the group it names, then log out and back in. That's `dialout` on Debian and Fedora.
+
+```sh
+sudo usermod -aG dialout "$USER"
+```
 
 ## Palm with a serial cradle
 

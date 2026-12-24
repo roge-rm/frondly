@@ -22,7 +22,7 @@ CMake builds these if it finds what they need, and leaves them out if it doesn't
 
 | Part | Needs |
 |---|---|
-| Serial cradles | Qt Serial Port |
+| Serial cradles and USB cables | Qt Serial Port |
 | Windows installer helpers | GNU make and MinGW-w64. The 32-bit tools build the Palm conduit host and support older installers |
 | Desktop sync, on Linux | `pkg-config` and the libical development package |
 | Evolution, on Linux | The development packages for libebook, libecal and libedataserver, as well as the ones for desktop sync |

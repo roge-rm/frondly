@@ -78,6 +78,7 @@ qt_add_executable(frondly WIN32 MACOSX_BUNDLE
     src/Theme.cpp
     src/DeviceSetup.cpp
     src/DeviceConnection.cpp
+    src/PalmUsb.cpp
     src/DeviceConnection.h
     src/pim/PimSourcesPage.cpp
     src/onenote/ConnectedHandheld.cpp
@@ -156,7 +157,7 @@ install(FILES
 option(FRONDLY_TEST_CONNECTION "Build the focused connection regression test" OFF)
 if(FRONDLY_TEST_CONNECTION)
     enable_testing()
-    add_executable(test-connection tests/DeviceConnectionTest.cpp src/DeviceConnection.cpp src/DeviceConnection.h)
+    add_executable(test-connection tests/DeviceConnectionTest.cpp src/DeviceConnection.cpp src/PalmUsb.cpp src/DeviceConnection.h)
     set_target_properties(test-connection PROPERTIES AUTOMOC ON)
     target_include_directories(test-connection PRIVATE src)
     target_link_libraries(test-connection PRIVATE frond-sync Qt6::Core Qt6::Network)
@@ -170,7 +171,7 @@ if(FRONDLY_TEST_CONNECTION)
     add_test(NAME device-connection COMMAND test-connection)
     # Both HotSync tests listen on the same port.
     set_property(TEST device-connection APPEND PROPERTY RESOURCE_LOCK hotsync-port)
-    add_executable(test-devices tests/DeviceSetupTest.cpp src/DeviceSetup.cpp src/DeviceConnection.cpp src/DeviceConnection.h)
+    add_executable(test-devices tests/DeviceSetupTest.cpp src/DeviceSetup.cpp src/DeviceConnection.cpp src/PalmUsb.cpp src/DeviceConnection.h)
     set_target_properties(test-devices PROPERTIES AUTOMOC ON)
     target_include_directories(test-devices PRIVATE src)
     target_link_libraries(test-devices PRIVATE frond-sync Qt6::Widgets Qt6::Network)
@@ -185,7 +186,7 @@ if(FRONDLY_TEST_CONNECTION)
     set_tests_properties(device-setup PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen TIMEOUT 60)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         # In a folder of its own, away from the built helpers.
-        add_executable(test-conduits tests/PalmConduitTest.cpp src/DeviceConnection.cpp src/DeviceConnection.h)
+        add_executable(test-conduits tests/PalmConduitTest.cpp src/DeviceConnection.cpp src/PalmUsb.cpp src/DeviceConnection.h)
         set_target_properties(test-conduits PROPERTIES AUTOMOC ON
             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/conduit-test")
         target_include_directories(test-conduits PRIVATE src "${adapted}")
@@ -240,7 +241,7 @@ if(FRONDLY_TEST_PIM)
         add_test(NAME sources-page COMMAND test-sources-page)
         set_tests_properties(sources-page PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen TIMEOUT 60)
         add_executable(test-app-window tests/AppWindowTest.cpp src/AppWindow.cpp src/Theme.cpp src/DeviceSetup.cpp
-            src/DeviceConnection.cpp src/DeviceConnection.h src/pim/PimSourcesPage.cpp
+            src/DeviceConnection.cpp src/PalmUsb.cpp src/DeviceConnection.h src/pim/PimSourcesPage.cpp
             src/onenote/ConnectedHandheld.cpp src/onenote/OneNoteCodec.cpp src/onenote/OneNotePage.cpp
             src/onenote/OneNoteSync.cpp "${adapted}/InstallerRunner.cpp"
             "${adapted}/SyncWindow.cpp" "${adapted}/SyncWindow.h" "${frond_desktop}/SyncFiles.cpp")

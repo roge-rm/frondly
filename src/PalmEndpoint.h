@@ -13,6 +13,31 @@
 
 class QSerialPort;
 
+// Leaves each NetSync header in the pipe by itself until the port takes it, as Palm Desktop sends it in a USB
+// packet of its own.
+class UsbPalmStream final : public frondSync::SyncStream {
+ public:
+    UsbPalmStream(frondSync::SyncStream& stream, const frondSync::SyncPipe& pipe) : stream(stream), pipe(pipe) {}
+    long Read(uint8_t* out, size_t max, int timeoutMs) override { return stream.Read(out, max, timeoutMs); }
+    bool Write(const uint8_t* data, size_t size) override {
+        constexpr size_t header = 6;
+        if (size <= header || data[0] != 1) return stream.Write(data, size);  // SLP starts with BE
+        if (!stream.Write(data, header)) return false;
+        while (!stream.Drained()) {
+            if (pipe.Closed()) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return stream.Write(data + header, size - header);
+    }
+    bool Drained() override { return stream.Drained(); }
+    void Flush() override { stream.Flush(); }
+    void Abort() override { stream.Abort(); }
+
+ private:
+    frondSync::SyncStream& stream;
+    const frondSync::SyncPipe& pipe;
+};
+
 // Frond's SyncEndpoint, with a serial port that follows the rate the handheld agrees to.
 // Everything but the callbacks in rate is for the port's thread, and Stop for any one thread.
 class PalmEndpoint {
@@ -40,7 +65,9 @@ class PalmEndpoint {
         thread = std::thread([this] {
             auto& manager = SyncManager::Get();
             try {
-                manager.Serve(*end, transport, stop, transport == Transport::serial ? &rate : nullptr);
+                UsbPalmStream usb(*end, *pipe);
+                manager.Serve(transport == Transport::usb ? static_cast<SyncStream&>(usb) : *end, transport, stop,
+                              transport == Transport::serial ? &rate : nullptr);
             } catch (const std::exception& error) {
                 manager.Update([&](SyncStatus& status) {
                     status.state = SyncStatus::State::failed;

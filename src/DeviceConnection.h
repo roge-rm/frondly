@@ -8,6 +8,7 @@
 #include <vector>
 
 #include <QHostAddress>
+#include <QList>
 #include <QObject>
 #include <QTcpServer>
 #include <QTimer>
@@ -18,6 +19,11 @@
 
 class QIODevice;
 class QThread;
+#if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
+#define FRONDLY_PALM_USB
+class PalmUsb;
+struct PalmUsbPort;
+#endif
 namespace frondSync { struct ConnectedHandheld; }
 
 // The library's device key, "palm:ID:NAME" or "winmo:GUID", and the name to show.
@@ -39,13 +45,19 @@ class DeviceConnection : public QObject {
     Q_OBJECT
 
  public:
-    enum class Mode { palmNetwork, palmSerial, activeSync };
+    enum class Mode { palmNetwork, palmSerial, activeSync, palmUsb };
 
     explicit DeviceConnection(quint16 activeSyncPort = 990, QObject* parent = nullptr);
     ~DeviceConnection() override;
 
     QString start(Mode mode, const SyncTarget& target, const QString& serialPort,
                   const QHostAddress& host, const QHostAddress& device);
+#ifdef FRONDLY_PALM_USB
+    // Where palmUsb looks for a Palm's ports instead of asking Linux. For the next start.
+    void setUsbPorts(std::function<QList<PalmUsbPort>()> ports);
+#endif
+    // Why a Palm on the USB cable can't sync yet, or nothing.
+    QString usbProblem() const;
     // Keeps the ActiveSync link open after a sync that worked, until stop or until the handheld goes. For the next start.
     void setKeepOpen(bool keep) { keepOpen = keep; }
     // Whether the link is being kept open after its sync.
@@ -59,7 +71,7 @@ class DeviceConnection : public QObject {
     // Whether a handheld is syncing. Not while it connects or waits for the answer to handheldQuestion.
     bool syncing() const;
     // Whether the handheld has connected since start.
-    bool answered() const { return !channels.empty(); }
+    bool answered() const { return !channels.empty() || (mode == Mode::palmUsb && palm.Running()); }
     // Answers the open handheldQuestion.
     void answerHandheld(bool use);
     // The last handheld assigned to the profile since start.
@@ -88,6 +100,9 @@ class DeviceConnection : public QObject {
     };
 
     void poll();
+    void pollUsb();
+    bool pumpUsb();
+    void endUsb();
     void closeLink();
     void keepLink();
     void finishStop();
@@ -109,6 +124,11 @@ class DeviceConnection : public QObject {
     bool keepOpen{false}, linkKept{false};
     std::vector<Channel> channels;
     size_t activeChannels{0};
+#ifdef FRONDLY_PALM_USB
+    std::function<QList<PalmUsbPort>()> usbPorts;
+    std::unique_ptr<PalmUsb> usb;
+    QString shownUsbProblem;
+#endif
     std::unique_ptr<QThread> stopper;  // ends the engine for requestStop, which owns palm and active until then
     bool asked{false};
 

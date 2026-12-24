@@ -40,8 +40,12 @@ QString deviceFile(const QString& syncRoot) {
     return QDir(syncRoot).filePath("devices.json");
 }
 
+// A USB cable is saved as a serial cradle on this port. Frondly 0.5.0 drops the whole list over a mode it doesn't know.
+const QString usbPort = QStringLiteral("usb:");
+
 QString modeKey(Mode mode) {
     switch (mode) {
+        case Mode::palmUsb:
         case Mode::palmSerial: return "palm-serial";
         case Mode::activeSync: return "active-sync";
         case Mode::palmNetwork: return "palm-network";
@@ -86,6 +90,10 @@ std::optional<QList<SavedDevice>> readDevices(const QString& syncRoot, bool* dam
             return std::nullopt;
         device.mode = *mode;
         device.serialPort = row.value("serialPort").toString();
+        if (device.mode == Mode::palmSerial && device.serialPort == usbPort) {
+            device.mode = Mode::palmUsb;
+            device.serialPort.clear();
+        }
         device.host = row.value("host").toString();
         device.peer = row.value("peer").toString();
         device.lastSync = QDateTime::fromString(row.value("lastSync").toString(), Qt::ISODate);
@@ -147,6 +155,7 @@ QString chosenSerialPort(const QComboBox* box) {
 QString deviceConnectionName(DeviceConnection::Mode mode) {
     switch (mode) {
         case Mode::palmSerial: return QObject::tr("Serial cradle");
+        case Mode::palmUsb: return QObject::tr("USB cable");
         case Mode::activeSync: return QObject::tr("ActiveSync over IP");
         case Mode::palmNetwork: return QObject::tr("Network HotSync");
     }
@@ -215,7 +224,8 @@ std::optional<QList<SavedDevice>> changeDevices(const QString& syncRoot, const S
     for (const auto& device : *devices) {
         QJsonObject saved{
             {"id", device.id}, {"name", device.name}, {"mode", modeKey(device.mode)},
-            {"profileId", device.profileId}, {"profilePcId", qint64(device.profilePcId)}, {"serialPort", device.serialPort},
+            {"profileId", device.profileId}, {"profilePcId", qint64(device.profilePcId)},
+            {"serialPort", device.mode == Mode::palmUsb ? usbPort : device.serialPort},
             {"host", device.host}, {"peer", device.peer}, {"lastSync", device.lastSync.toUTC().toString(Qt::ISODate)}
         };
         if (!device.handheld.key.isEmpty()) {
@@ -337,10 +347,11 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
 
     const auto updateProfile = [=] { form->setRowVisible(newProfile, profile->currentData().toLongLong() == 0); };
     const auto updateConnection = [=] {
-        const bool serial = Mode(connection->currentData().toInt()) == Mode::palmSerial;
-        form->setRowVisible(portRow, serial);
-        form->setRowVisible(host, !serial);
-        form->setRowVisible(peer, !serial);
+        const auto mode = Mode(connection->currentData().toInt());
+        const bool network = mode != Mode::palmSerial && mode != Mode::palmUsb;
+        form->setRowVisible(portRow, mode == Mode::palmSerial);
+        form->setRowVisible(host, network);
+        form->setRowVisible(peer, network);
     };
     const auto fillConnections = [=] {
         connection->clear();
@@ -350,6 +361,9 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
 #ifdef FRONDLY_SERIAL
             connection->addItem(deviceConnectionName(Mode::palmSerial), int(Mode::palmSerial));
 #endif
+#ifdef FRONDLY_PALM_USB
+            connection->addItem(deviceConnectionName(Mode::palmUsb), int(Mode::palmUsb));
+#endif
             connection->addItem(deviceConnectionName(Mode::palmNetwork), int(Mode::palmNetwork));
         }
         updateConnection();
@@ -358,12 +372,11 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
     if (existing) {
         const int index = connection->findData(int(existing->mode));
         if (index >= 0) connection->setCurrentIndex(index);
-#ifndef FRONDLY_SERIAL
-        else if (existing->mode == Mode::palmSerial) {
-            connection->addItem(deviceConnectionName(Mode::palmSerial), int(Mode::palmSerial));
+        else {
+            // This build doesn't have it.
+            connection->addItem(deviceConnectionName(existing->mode), int(existing->mode));
             connection->setCurrentIndex(connection->count() - 1);
         }
-#endif
     }
     updateConnection();
     updateProfile();
@@ -389,6 +402,11 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
 #else
             if (device.serialPort.isEmpty()) return fail(tr("Select a serial port."), port);
 #endif
+        } else if (device.mode == Mode::palmUsb) {
+#ifndef FRONDLY_PALM_USB
+            return fail(tr("Choose another connection. This build can't use the USB cable."), connection);
+#endif
+            device.serialPort.clear();
         } else {
             const QHostAddress computer(host->text().trimmed()), handheld(peer->text().trimmed());
             if (!validAddress(computer)) return fail(tr("Enter the computer’s IPv4 address."), host);

@@ -4,6 +4,7 @@
 #include <optional>
 
 #include <QCoreApplication>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QTcpSocket>
@@ -14,6 +15,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -23,6 +25,9 @@
 #include "DeviceConnection.h"
 #include "MobileSimulator.h"
 #include "PalmSimulator.h"
+#if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
+#include "PalmUsb.h"
+#endif
 #include "sync/RapiAccess.h"
 #include "sync/SyncStore.h"
 #include "sync/Wbxml.h"
@@ -834,6 +839,261 @@ bool runPalmSerial(bool (*test)(int, const QString&)) {
     close(master);
     return passed;
 }
+
+// A Palm on a USB cable, with a pseudoterminal for each of its ports.
+struct UsbCable {
+    struct Port {
+        int master{-1};
+        QString path;
+        QByteArray heard;
+    };
+    std::vector<Port> ports;
+    QString device;
+
+    explicit UsbCable(int count = 2, mode_t access = 0600) {
+        static int connected = 0;
+        device = QStringLiteral("palm#%1").arg(++connected);
+        for (int i = 0; i < count; ++i) {
+            const int master = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
+            if (master < 0 || grantpt(master) || unlockpt(master)) qFatal("pseudoterminal");
+            // What the Palm sends before the port is open stays as it is.
+            termios settings{};
+            tcgetattr(master, &settings);
+            cfmakeraw(&settings);
+            tcsetattr(master, TCSANOW, &settings);
+            ports.push_back({master, QString::fromLocal8Bit(ptsname(master)), {}});
+        }
+        allow(access);
+    }
+    ~UsbCable() { unplug(); }
+    UsbCable(const UsbCable&) = delete;
+    UsbCable& operator=(const UsbCable&) = delete;
+    void allow(mode_t access) {
+        for (const auto& port : ports) chmod(port.path.toLocal8Bit().constData(), access);
+    }
+    void unplug() {
+        for (const auto& port : ports) close(port.master);
+        ports.clear();
+    }
+    QList<PalmUsbPort> list() const {
+        QList<PalmUsbPort> found;
+        for (size_t i = 0; i < ports.size(); ++i) found.append({device, int(i), ports[i].path});
+        return found;
+    }
+    // Keeps what the desktop sends to each port.
+    void listen() {
+        for (auto& port : ports) {
+            char chunk[256];
+            const auto count = read(port.master, chunk, sizeof(chunk));
+            if (count > 0) port.heard.append(chunk, count);
+        }
+    }
+};
+
+struct UsbSession : Session {
+    std::vector<UsbCable*> cables;
+    int looks{};
+    UsbSession() {
+        connection.setUsbPorts([this] {
+            ++looks;
+            QList<PalmUsbPort> found;
+            for (const auto* cable : cables) found += cable->list();
+            return found;
+        });
+    }
+    bool listen(const TestProfile& profile) {
+        stopped = false;
+        return connection.start(DeviceConnection::Mode::palmUsb, profile.target(), {}, {}, {}).isEmpty();
+    }
+    // Runs a HotSync on one of the cable's ports until done. Each NetSync header has to come by itself.
+    bool hotSync(PalmSimulator& palm, UsbCable& cable, size_t port, const std::function<bool()>& done) {
+        const int master = cable.ports.at(port).master;
+        bool split = true;
+        qsizetype body = 0;
+        palm.send = [&](const QByteArray& bytes) { if (write(master, bytes.data(), size_t(bytes.size())) < 0) qCritical("write"); };
+        palm.start();
+        return until([&] {
+            char chunk[4096];
+            const auto count = read(master, chunk, sizeof(chunk));
+            if (count > 0) {
+                const QByteArray bytes(chunk, count);
+                if (body) {
+                    body -= bytes.size();
+                } else if (bytes[0] == 1) {
+                    split &= bytes.size() == 6;
+                    body = uint8_t(bytes[4]) << 8 | uint8_t(bytes[5]);
+                }
+                palm.receive(bytes);
+            }
+            return done();
+        }) && split;
+    }
+    // A whole HotSync. The Palm starts before its port is opened, and the port goes away at the end.
+    bool works(bool padp, size_t port, int count = 2) {
+        UsbCable cable(count);
+        cables = {&cable};
+        PalmSimulator palm(0x1234, "Dan", padp);
+        palm.topRate = 115200;
+        const auto syncs = status().syncs;
+        CHECK(hotSync(palm, cable, port, [&] { return status().syncs == syncs + 1; }));
+        CHECK(succeeded() && palm.ended && palm.lineRate == 9600);
+        cable.unplug();
+        cables.clear();
+        until([] { return false; }, 400);
+        // The result stays and it waits for the next one.
+        CHECK(succeeded() && status().syncs == syncs + 1 && !stopped && connection.isOpen() && !connection.syncing());
+        CHECK(!connection.answered() && connection.usbProblem().isEmpty());
+        return true;
+    }
+};
+
+bool usbCable() {
+    TestProfile profile("Usb");
+    UsbSession session;
+    CHECK(session.listen(profile) && !session.connection.answered());
+    until([] { return false; }, 1000);
+    CHECK(session.looks >= 2 && session.looks <= 8);
+    CHECK(session.works(false, 0) && session.works(false, 1) && session.works(true, 1) && session.works(true, 0, 1));
+    session.connection.stop();
+    CHECK(session.stopped && status().state == frondSync::SyncStatus::State::off);
+    return true;
+}
+
+bool usbUnplugged() {
+    TestProfile profile("Unplugged");
+    UsbSession session;
+    CHECK(session.listen(profile));
+    for (const bool padp : {false, true}) {
+        // Linux can report it on the port or only drop the port from its list.
+        for (const bool hangUp : {true, false}) {
+            UsbCable cable;
+            session.cables = {&cable};
+            PalmSimulator palm(0x1234, "Dan", padp);
+            palm.holdAt = frondSync::dlpReadDBList;
+            const auto syncs = status().syncs;
+            CHECK(session.hotSync(palm, cable, 0, [&] { return palm.held; }) && session.connection.syncing());
+            if (hangUp) cable.unplug();
+            else session.cables.clear();
+            CHECK(until([&] { return status().syncs == syncs + 1; }) && failed());
+            session.cables.clear();
+            until([] { return false; }, 300);
+            CHECK(failed() && !session.stopped && !session.connection.syncing());
+        }
+    }
+    CHECK(session.works(false, 0));
+    return true;
+}
+
+bool usbPermission() {
+    if (!geteuid()) return true;
+    TestProfile profile("Permission");
+    UsbSession session;
+    CHECK(session.listen(profile));
+    // udev sets it a moment after the port shows up.
+    for (const int wait : {300, 0}) {
+        UsbCable cable(2, 0);
+        session.cables = {&cable};
+        if (wait) until([] { return false; }, wait);
+        else CHECK(until([&] { return !session.connection.usbProblem().isEmpty(); }, 5000));
+        const auto problem = session.connection.usbProblem();
+        CHECK(wait ? problem.isEmpty() : problem.contains(cable.ports[0].path) || problem.contains(cable.ports[1].path));
+        CHECK(wait || problem.contains("group"));
+        cable.allow(0600);
+        PalmSimulator palm(0x1234, "Dan", false);
+        const auto syncs = status().syncs;
+        CHECK(session.hotSync(palm, cable, 0, [&] { return status().syncs == syncs + 1; }) && succeeded());
+        CHECK(session.connection.usbProblem().isEmpty());
+        cable.unplug();
+        session.cables.clear();
+        until([] { return false; }, 300);
+    }
+    // One port stays shut, and the other one still syncs.
+    UsbCable cable;
+    chmod(cable.ports[1].path.toLocal8Bit().constData(), 0);
+    session.cables = {&cable};
+    PalmSimulator palm(0x1234, "Dan", false);
+    const auto syncs = status().syncs;
+    CHECK(session.hotSync(palm, cable, 0, [&] { return status().syncs == syncs + 1; }) && succeeded());
+    return true;
+}
+
+bool twoUsbPalms() {
+    TestProfile profile("Two");
+    UsbSession session;
+    CHECK(session.listen(profile));
+    UsbCable first, second;
+    session.cables = {&first, &second};
+    CHECK(until([&] { return session.connection.usbProblem().contains("More than one Palm"); }));
+    session.cables = {&second};
+    CHECK(until([&] { return session.connection.usbProblem().isEmpty(); }));
+    PalmSimulator palm(0x1234, "Dan", false);
+    const auto syncs = status().syncs;
+    CHECK(session.hotSync(palm, second, 0, [&] { return status().syncs == syncs + 1; }) && succeeded());
+    return true;
+}
+
+// Nothing is sent to a Palm that is connected but quiet, and it can still start later.
+bool quietUsbPalm() {
+    TestProfile profile("Quiet");
+    UsbSession session;
+    CHECK(session.listen(profile));
+    UsbCable cable;
+    session.cables = {&cable};
+    until([&] { cable.listen(); return false; }, 3000);
+    CHECK(cable.ports[0].heard.isEmpty() && cable.ports[1].heard.isEmpty() && !session.connection.answered());
+    // Noise before the start is dropped.
+    CHECK(write(cable.ports[1].master, "\x00\xbe\x01", 3) == 3);
+    PalmSimulator palm(0x1234, "Dan", false);
+    const auto syncs = status().syncs;
+    CHECK(session.hotSync(palm, cable, 1, [&] { return status().syncs == syncs + 1; }) && succeeded());
+    return true;
+}
+
+bool stopUsbWait() {
+    TestProfile profile("Wait");
+    UsbSession session;
+    UsbCable cable;
+    for (const bool plugged : {false, true}) {
+        for (const bool wait : {true, false}) {
+            if (plugged) session.cables = {&cable};
+            CHECK(session.listen(profile));
+            until([] { return false; }, 300);
+            QElapsedTimer timer;
+            timer.start();
+            if (wait) session.connection.stop();
+            else session.connection.requestStop();
+            CHECK(until([&] { return session.stopped; }) && timer.elapsed() < 200 && !session.connection.isOpen());
+        }
+    }
+    return true;
+}
+
+// The folder Linux lists USB serial ports in.
+bool usbPortList() {
+    QTemporaryDir data;
+    const QDir root(data.path());
+    const auto add = [&](const QString& usb, const QString& vendor, int devnum, const QString& driver, int number, const QString& name) {
+        const auto port = root.filePath(usb + '/' + usb + ":1.0/" + name);
+        const auto put = [](const QString& path, const QString& text) {
+            QFile file(path);
+            return file.open(QIODevice::WriteOnly) && file.write(text.toLatin1() + '\n') > 0;
+        };
+        return root.mkpath(port) && root.mkpath("drivers/" + driver) && root.mkpath("ports") &&
+               put(root.filePath(usb + "/idVendor"), vendor) && put(root.filePath(usb + "/devnum"), QString::number(devnum)) &&
+               put(port + "/port_number", QString::number(number)) &&
+               QFile::link(root.filePath("drivers/" + driver), port + "/driver") &&
+               QFile::link(port, root.filePath("ports/" + name));
+    };
+    CHECK(palmUsbPorts(root.filePath("ports")).isEmpty());
+    CHECK(add("1-1", "03f0", 8, "ipaq", 0, "ttyUSB0") && add("1-2", "0830", 9, "visor", 1, "ttyUSB1") &&
+          add("1-2", "0830", 9, "visor", 0, "ttyUSB2") && add("1-3", "0830", 10, "ftdi_sio", 0, "ttyUSB3") &&
+          add("1-4", "054c", 11, "clie_3.5", 0, "ttyUSB4"));
+    CHECK(QFile::link(root.filePath("nothing"), root.filePath("ports/ttyUSB5")));
+    const auto ports = palmUsbPorts(root.filePath("ports"));
+    CHECK(ports.size() == 3 && ports[0].path == "/dev/ttyUSB2" && ports[1].path == "/dev/ttyUSB1" && ports[2].path == "/dev/ttyUSB4");
+    CHECK(ports[0].device == ports[1].device && ports[0].device.endsWith("1-2#9") && ports[1].device != ports[2].device);
+    return true;
+}
 #endif
 
 }  // namespace
@@ -883,6 +1143,13 @@ int main(int argc, char** argv) {
 #if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
     run("shared cradle", runPalmSerial(sharedCradle));
     run("cradle rate", runPalmSerial(cradleRate));
+    run("USB port list", usbPortList());
+    run("USB cable", usbCable());
+    run("USB cable unplugged", usbUnplugged());
+    run("USB port permission", usbPermission());
+    run("two USB Palms", twoUsbPalms());
+    run("quiet USB Palm", quietUsbPalm());
+    run("stop while waiting for USB", stopUsbWait());
 #endif
     return failures ? 1 : 0;
 }

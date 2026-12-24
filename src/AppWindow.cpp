@@ -636,7 +636,8 @@ void AppWindow::showDevice() {
     }
     deviceName->setText(device->name);
     const auto address = device->mode == Mode::palmSerial ? device->serialPort : device->peer;
-    deviceDetails->setText(tr("%1 (%2)  ·  %3").arg(deviceConnectionName(device->mode), address,
+    const auto kind = deviceConnectionName(device->mode);
+    deviceDetails->setText(tr("%1  ·  %2").arg(device->mode == Mode::palmUsb ? kind : tr("%1 (%2)").arg(kind, address),
                             profile.isEmpty() ? tr("Profile needed") : profile));
     lastSync->setText(device->lastSync.isValid()
         ? tr("Last sync %1").arg(QLocale().toString(device->lastSync.toLocalTime(), QLocale::ShortFormat))
@@ -725,6 +726,8 @@ void AppWindow::updateStatus(const QString& text) {
     QString message;
     if (disconnecting && oneNoteUsesLink()) {
         message = tr("Stopping the OneNote sync…");
+    } else if (const auto problem = connection.usbProblem(); !problem.isEmpty()) {
+        message = problem;
     } else if (status.syncs > lastSyncCount && (status.state == State::done || status.state == State::failed)) {
         rememberSync();
         message = syncResult(status, connection.leftOut());

@@ -18,6 +18,9 @@
 #ifdef FRONDLY_SERIAL
 #include "SerialPortRate.h"
 #endif
+#ifdef FRONDLY_PALM_USB
+#include "PalmUsb.h"
+#endif
 
 using namespace frondSync;
 
@@ -27,6 +30,7 @@ constexpr quint16 palmPort = 14238;
 constexpr quint16 activeSyncWakeupPort = 5679;
 constexpr quint16 airSyncPort = 26675;
 constexpr int airSyncChannels = 6;
+constexpr int pollMs = 10;
 
 Handheld toHandheld(const ConnectedHandheld& connected) {
     return {QString::fromStdString(connected.deviceKey), handheldName(connected.name)};
@@ -42,7 +46,7 @@ DeviceConnection::DeviceConnection(quint16 activeSyncPort, QObject* parent)
     : QObject(parent), activeSyncPort(activeSyncPort) {
     listener.setMaxPendingConnections(4);
     airListener.setMaxPendingConnections(airSyncChannels);
-    timer.setInterval(10);
+    timer.setInterval(pollMs);
     connect(&timer, &QTimer::timeout, this, &DeviceConnection::poll);
 }
 
@@ -93,6 +97,16 @@ QString DeviceConnection::start(Mode next, const SyncTarget& target, const QStri
         Q_UNUSED(serialPort);
         return tr("Serial support requires Qt Serial Port.");
 #endif
+    } else if (mode == Mode::palmUsb) {
+#ifdef FRONDLY_PALM_USB
+        usb = std::make_unique<PalmUsb>(usbPorts ? usbPorts : [] { return palmUsbPorts(); });
+        shownUsbProblem.clear();
+        // Held until stop, so a result stays in the status after its port is gone.
+        SyncManager::Get().EndpointOpened(Transport::usb);
+        timer.setInterval(0);
+#else
+        return tr("HotSync over a USB cable needs Linux and Qt Serial Port.");
+#endif
     } else {
         if (host.protocol() != QAbstractSocket::IPv4Protocol || host == QHostAddress::AnyIPv4 ||
             peer.protocol() != QAbstractSocket::IPv4Protocol || peer == QHostAddress::AnyIPv4 ||
@@ -129,6 +143,7 @@ QString DeviceConnection::start(Mode next, const SyncTarget& target, const QStri
             active->Start();
         }
     }
+    if (mode != Mode::palmUsb) timer.setInterval(pollMs);
     timer.start();
     emit statusChanged(tr("Waiting for the handheld…"));
     return {};
@@ -142,6 +157,7 @@ void DeviceConnection::stop() {
     const bool running = timer.isActive();
     closeLink();
     palm.Stop();
+    endUsb();
     active.reset();
     SetHandheldCheck({});
     if (!running) return;
@@ -165,10 +181,31 @@ void DeviceConnection::requestStop() {
 void DeviceConnection::finishStop() {
     stopper->wait();
     stopper.reset();
+    endUsb();
     active.reset();
     SetHandheldCheck({});
     reportHandheld();
     emit stopped();
+}
+
+void DeviceConnection::endUsb() {
+#ifdef FRONDLY_PALM_USB
+    if (usb) SyncManager::Get().EndpointClosed(Transport::usb);
+    usb.reset();
+#endif
+}
+
+#ifdef FRONDLY_PALM_USB
+void DeviceConnection::setUsbPorts(PalmUsbPorts ports) {
+    usbPorts = std::move(ports);
+}
+#endif
+
+QString DeviceConnection::usbProblem() const {
+#ifdef FRONDLY_PALM_USB
+    if (usb) return usb->problem();
+#endif
+    return {};
 }
 
 bool DeviceConnection::isOpen() const {
@@ -204,6 +241,12 @@ void DeviceConnection::closeLink() {
         channel.pipe->Close();
         delete channel.io;
     }
+#ifdef FRONDLY_PALM_USB
+    if (usb) {
+        if (palm.Running()) palm.Pipe()->Close();
+        usb->close();
+    }
+#endif
     channels.clear();
     activeChannels = 0;
     asked = false;
@@ -355,7 +398,52 @@ bool DeviceConnection::pump(Channel& channel) {
     return !pipe.Closed() || pipe.PendingToDevice() || io.bytesToWrite();
 }
 
+#ifdef FRONDLY_PALM_USB
+// Moves what is waiting each way. False once the Palm is gone.
+bool DeviceConnection::pumpUsb() {
+    auto& pipe = *palm.Pipe();
+    while (const auto room = pipe.RoomFromDevice()) {
+        const auto bytes = usb->read(room);
+        if (bytes.isEmpty()) break;
+        pipe.DeviceToHost(reinterpret_cast<const uint8_t*>(bytes.constData()), size_t(bytes.size()));
+    }
+    if (usb->gone()) return false;
+    if (usb->sending()) return true;
+    std::array<uint8_t, 4096> bytes;
+    if (const auto count = pipe.HostToDevice(bytes.data(), bytes.size()))
+        usb->write({reinterpret_cast<const char*>(bytes.data()), qsizetype(count)});
+    return true;
+}
+#endif
+
+// A Palm on the USB cable gets a new port for each HotSync. The port going away ends that HotSync, and the engine
+// says whether it had finished.
+void DeviceConnection::pollUsb() {
+#ifdef FRONDLY_PALM_USB
+    if (!palm.Running()) {
+        if (usb->look()) {
+            palm.Start(Transport::usb);
+            usb->notify([this] { pumpUsb(); });
+        }
+        if (const auto problem = usb->problem(); problem != std::exchange(shownUsbProblem, problem))
+            emit statusChanged(problem.isEmpty() ? tr("Waiting for the handheld…") : problem);
+    } else {
+        const bool finished = palm.Finished();
+        if (!palm.Pipe()->Closed() && (finished || !pumpUsb())) {
+            palm.Pipe()->Close();
+            usb->close();
+        }
+        reportHandheld();
+        emit statusChanged(QString::fromStdString(SyncManager::Get().Status().Describe()));
+        // A slot can have stopped it.
+        if (finished && timer.isActive()) palm.Stop();
+    }
+    if (usb) timer.setInterval(palm.Running() ? pollMs : usb->interval());
+#endif
+}
+
 void DeviceConnection::poll() {
+    if (mode == Mode::palmUsb) return pollUsb();
     while (wakeup.hasPendingDatagrams()) {
         const auto datagram = wakeup.receiveDatagram(1024);
         auto payload = datagram.data();
