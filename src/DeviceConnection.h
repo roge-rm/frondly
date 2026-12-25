@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include <QHostAddress>
@@ -85,6 +86,10 @@ class DeviceConnection : public QObject {
     bool answered() const { return !channels.empty() || (mode == Mode::palmUsb && palm.Running()) || (mode == Mode::pocketPc && active && active->connections); }
     // Answers the open handheldQuestion.
     void answerHandheld(bool use);
+    // Answers the open passwordQuestion. An empty one cancels. The text is wiped.
+    void answerPassword(QString& password);
+    // Whether the last connection ended because the password question was cancelled.
+    bool passwordCancelled() const;
     // The last handheld assigned to the profile since start.
     Handheld handheld() const;
     // What the last sync left out while the rest of it went on, or nothing if all of it worked.
@@ -101,6 +106,10 @@ class DeviceConnection : public QObject {
     // asked about too, with nothing expected.
     void handheldQuestion(const Handheld& expected, const Handheld& connected);
     void handheldQuestionClosed();
+    // An older Pocket PC has a password. name is the handheld's, or its model, or empty. wrongTries counts the wrong
+    // answers so far. A new question replaces the open one.
+    void passwordQuestion(const QString& name, int wrongTries);
+    void passwordQuestionClosed();
     // The user chose this handheld and it is now assigned to the profile.
     void handheldReplaced(const Handheld& handheld);
 
@@ -118,7 +127,10 @@ class DeviceConnection : public QObject {
     void endPocketPc();
 #ifdef FRONDLY_POCKET_PC
     void startPocketPc(PocketPcOpen open);
+    std::optional<std::u16string> askPassword(const frondSync::ActiveSyncSession::PasswordQuestion& asked,
+                                              const std::function<bool()>& ended);
 #endif
+    void forgetPassword();  // needs handheldMutex
     void closeLink();
     void keepLink();
     void finishStop();
@@ -164,4 +176,15 @@ class DeviceConnection : public QObject {
     quint64 question{0};  // counts questions, so an answer can't reach a later one
     bool questionOpen{false}, stopping{false}, accepted{false}, replaced{false};
     quint64 shownQuestion{0};  // zero when none is shown, UI thread only
+
+    // The password question, also under handheldMutex.
+    std::optional<std::u16string> password;  // the answer, kept for the automatic tries of one connection
+    bool passwordReusable{false};            // the next question of this session can take it without asking
+    bool passwordOpen{false}, passwordAnswered{false};
+    bool admitted{false};                    // the session got past every password check
+    quint64 passwordNumber{0};
+    QString passwordName;
+    int passwordTries{0};
+    quint64 shownPassword{0};                // zero when none is shown, UI thread only
+    bool cancelledPassword{false};           // the same
 };

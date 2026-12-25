@@ -420,16 +420,7 @@
  
  #include <algorithm>
  #include <cstdio>
-@@ -107,7 +108,7 @@
-     for (unsigned empty = 0; !size && empty < 8; ++empty)
-         size = Read32(control, "Windows Mobile did not send its ActiveSync information.");
-     // A bigger number is the key a password is sent with.
--    if (size >= 512) throw std::runtime_error("Unlock the handheld, then connect it again.");
-+    if (size >= 512) throw std::runtime_error("Turn off the password on the handheld, then connect again.");
-     constexpr size_t numbers = 36;
-     if (size < numbers + 2) throw std::runtime_error("Invalid ActiveSync device information.");
-     Bytes data(size);
-@@ -425,7 +426,11 @@
+@@ -438,7 +439,11 @@
      server.Stop();
      for (auto& pipe : open) pipe->Close();
      for (auto& thread : threads) thread.join();
@@ -442,7 +433,7 @@
      if (!failure.empty()) throw std::runtime_error(failure);
      std::string error;
      if (!server.FinishActions(error)) throw std::runtime_error(error);
-@@ -436,9 +441,12 @@
+@@ -449,9 +454,12 @@
      auto summary = "Pocket Outlook synced: " + std::to_string(counts.toDevice) + " to the device, " +
                     std::to_string(counts.fromDevice) + " from it, " + std::to_string(counts.deleted) + " deleted";
      if (counts.conflicts) summary += ", " + std::to_string(counts.conflicts) + " conflicts kept as copies";
@@ -458,7 +449,7 @@
      return summary + ".";
  }
  
-@@ -450,7 +458,7 @@
+@@ -463,7 +471,7 @@
          status = {};
          status.syncs = count;
          status.state = SyncStatus::State::syncing;
@@ -467,7 +458,7 @@
          status.stage = "connecting";
      });
      rapiPort = RapiPort::idle;
-@@ -547,8 +555,11 @@
+@@ -639,8 +647,11 @@
          // machine cannot send files into an arbitrary profile.
          const auto machine = options.machineKey.empty() ? std::string() : MachineDeviceKey(options.machineKey);
          const auto assigned = library.FindAssignment(machine);
@@ -481,7 +472,7 @@
          if (!chosen) throw std::runtime_error("Assign a sync profile to this device first.");
          ProfileSyncLock lock;
          if (!lock.Acquire(library.Root(), chosen->id, error)) throw std::runtime_error(error);
-@@ -557,6 +568,8 @@
+@@ -649,6 +660,8 @@
              throw std::runtime_error("The sync profile changed.");
          SyncProfile profile;
          if (!profile.Open(library.ProfilePath(*confirmed), error)) throw std::runtime_error(error);
@@ -490,7 +481,7 @@
          DeviceInfo info;
          try {
              if (legacy) {
-@@ -567,7 +580,8 @@
+@@ -665,7 +678,8 @@
                  info.guid = ReadNetworkGuid(client.get());
              } else info = Connect(control, rapi);
          } catch (const std::exception& failure) {
@@ -500,7 +491,7 @@
                                       ", connections taken: " + std::to_string(connections) + ", refused: " + std::to_string(refused) + ".");
              throw;
          }
-@@ -575,6 +589,21 @@
+@@ -673,6 +687,21 @@
  
          if (!legacy) client = OpenRapi(rapi);
          if (rapiAccess) rapiAccess->Set(RapiAccess::State::busy);
@@ -522,7 +513,7 @@
  
          const auto current = library.FindAssignment(key);
          if (assigned && (!current || current->profileId != assigned->profileId))
-@@ -593,11 +622,14 @@
+@@ -691,11 +720,14 @@
              connected.generation = made->generation;  // so FinishAssignment after pairing finds the new row
          }
          manager.Update([&](SyncStatus& status) { status.profile = confirmed->name; });
@@ -539,7 +530,7 @@
          auto pairing = profile.ActiveSyncPairing(key);
          if (legacy) pairing.clear();  // always a guest
          bool partnershipMissing = false, paired = false, guest = false;
-@@ -612,13 +644,16 @@
+@@ -710,13 +742,16 @@
                  pairing = profile.ActiveSyncPairing(key);
              }
          }
@@ -557,7 +548,7 @@
              }
          }
          if (pairing == "requested") {
-@@ -637,6 +672,7 @@
+@@ -735,6 +770,7 @@
                  if (!automatic || !FrondRapiConnected(client.get())) throw;
                  pairingNote = "Couldn't set up a desktop partnership: " + std::string(failure.what());
                  profile.Log(key, "ActiveSync: " + pairingNote);
@@ -565,7 +556,7 @@
              }
          }
  
-@@ -649,6 +685,7 @@
+@@ -747,6 +783,7 @@
              files = "File exchange failed: " + std::string(failure.what());
              profile.Log(key, "ActiveSync: " + files);
              if (!FrondRapiConnected(client.get())) throw std::runtime_error(files);
@@ -573,7 +564,7 @@
          }
  
          std::string outlook;
-@@ -664,6 +701,7 @@
+@@ -762,6 +799,7 @@
                      outlook = "Pocket Outlook sync failed: " + std::string(error.what());
                      profile.Log(key, "ActiveSync: " + outlook);
                      if (!FrondRapiConnected(client.get())) throw std::runtime_error(outlook);
@@ -581,7 +572,7 @@
                  }
              }
          }
-@@ -671,7 +709,7 @@
+@@ -769,7 +807,7 @@
          auto queue = profile.PendingInstalls(key);
          queue.erase(std::remove_if(queue.begin(), queue.end(), [](const auto& item) { return item.target != "cab"; }), queue.end());
          int sent = 0;
@@ -590,7 +581,7 @@
          // overlapping installs. The next queued CAB can be sent by the next sync.
          if (!queue.empty()) {
              const auto& item = queue.front();
-@@ -682,10 +720,12 @@
+@@ -780,11 +818,13 @@
                  profile.Log(key, "ActiveSync: " + item.fileName + ": " + error);
                  throw std::runtime_error(error);
              }
@@ -599,11 +590,12 @@
                  throw std::runtime_error("The CAB was sent, but its queue entry couldn't be updated.");
              sent = 1;
          }
--        message = sent ? "CAB sent. Finish installation on the device." : "Windows Mobile connected. No CABs queued.";
+-        message = sent ? "CAB sent. Check the device if it asks anything." : "Windows Mobile connected. No CABs queued.";
 +        message = !sent ? "Windows Mobile connected. No CABs queued."
 +                : legacy ? "CAB sent. Check the handheld if it asks anything." : "CAB sent. Finish installation on the device.";
          if (paired) message += partnershipMissing ? " Desktop partnership set up again." : " Desktop partnership verified.";
          else if (partnershipMissing) message += " Desktop partnership missing.";
+         if (guest) message += " Connected as a guest.";
 --- a/HotSync.cpp
 +++ b/HotSync.cpp
 @@ -1,7 +1,10 @@

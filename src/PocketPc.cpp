@@ -30,6 +30,7 @@
 #include <QElapsedTimer>
 #include <QFileInfo>
 
+#include "Wipe.h"
 #include "net/LegacySyncLink.h"
 #include "sync/ActiveSync.h"
 
@@ -108,13 +109,31 @@ bool rawPort(int file) {
     return !tcsetattr(file, TCSANOW, &settings);
 }
 
+// Bytes on their way to the handheld, which can hold its password.
+struct Waiting {
+    QByteArray bytes;
+    ~Waiting() { wipe(bytes); }
+    static void wipe(QByteArray& bytes) { Wipe(bytes.data(), size_t(bytes.size())); }
+    // Makes room for a whole write and its flag, so adding to it leaves no copy behind.
+    void reserve() {
+        if (bytes.capacity() > writeBytes) return;
+        QByteArray larger;
+        larger.reserve(writeBytes + 1);
+        larger.append(bytes);
+        wipe(bytes);
+        bytes.swap(larger);
+    }
+};
+
 uint64_t nowNs() {
     return uint64_t(std::chrono::nanoseconds(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
-// Every byte on the cable, for finding faults: seconds, H for the handheld or P for the computer, and hex.
+// The bytes on the cable, for finding faults: seconds, H for the handheld or P for the computer, and hex. Those that
+// may hold the handheld's password are left out.
 struct Log {
     QFile file;
+    bool leftOut{false};  // the last line said so
     Log() {
         const auto name = qEnvironmentVariable("FRONDLY_POCKET_PC_LOG");
         if (name.isEmpty()) return;
@@ -123,8 +142,18 @@ struct Log {
     }
     void add(char from, const char* data, qsizetype size) {
         if (!file.isOpen()) return;
+        write(from, QByteArray::fromRawData(data, size).toHex());
+        if (from == 'P') leftOut = false;
+    }
+    // One line for several writes in a row, as their number goes with the password's length.
+    void leaveOut() {
+        if (file.isOpen() && !std::exchange(leftOut, true)) write('P', "bytes left out, they may hold the password");
+    }
+
+ private:
+    void write(char from, const QByteArray& text) {
         const auto time = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
-        file.write(QByteArray::number(time, 'f', 3) + ' ' + from + ' ' + QByteArray::fromRawData(data, size).toHex() + '\n');
+        file.write(QByteArray::number(time, 'f', 3) + ' ' + from + ' ' + text + '\n');
         file.flush();
     }
 };
@@ -192,9 +221,11 @@ QByteArray nextPocketPcWrite(QByteArray& waiting) {
     if (waiting.isEmpty()) return {};
     constexpr char flag = 0x7e;
     if (waiting.size() % packetBytes) return std::exchange(waiting, {});
-    if (waiting.endsWith(flag)) return std::exchange(waiting, {}) + flag;
-    auto piece = waiting.first(waiting.size() - 1);
-    waiting.remove(0, piece.size());
+    if (waiting.endsWith(flag)) return std::exchange(waiting, {}).append(flag);
+    auto piece = std::exchange(waiting, waiting.last(1));
+    // That byte can be part of a password, and what is wiped later doesn't reach it.
+    piece.back() = 0;
+    piece.chop(1);
     return piece;
 }
 
@@ -360,7 +391,9 @@ QByteArray PocketPcLink::State::move(Link& link, const PocketPcFiles& files) {
         return QByteArray{};
     };
     Log log;
-    QByteArray waiting;
+    Waiting pending;
+    auto& waiting = pending.bytes;
+    qsizetype secret = 0;  // how much of waiting, from its start, may hold the password
     std::array<char, 4096> bytes;
     bool sending = false;
     // What came after the last PPP frame, where a handheld that starts over sends CLIENT.
@@ -395,18 +428,30 @@ QByteArray PocketPcLink::State::move(Link& link, const PocketPcFiles& files) {
         link.Service(nowNs());
         if (waiting.size() < writeBytes) {
             const auto count = link.ToDevice(reinterpret_cast<uint8_t*>(bytes.data()), size_t(writeBytes - waiting.size()), nowNs());
+            if (count) pending.reserve();
             waiting.append(bytes.data(), qsizetype(count));
+            if (count && link.PasswordOnWire()) {
+                secret = waiting.size();
+                Wipe(bytes.data(), count);
+            }
         }
         // Each write has to start a USB packet of its own, so the driver has to be done with the last one.
         int queued = 0;
         sending = !ioctl(port, TIOCOUTQ, &queued) && queued;
         if (sending || waiting.isEmpty()) continue;
-        const auto piece = nextPocketPcWrite(waiting);
+        auto piece = nextPocketPcWrite(waiting);
         const auto count = ::write(port, piece.constData(), size_t(piece.size()));
-        if (count < 0 && errno != EAGAIN && errno != EINTR) return lost();
+        const bool failed = count < 0 && errno != EAGAIN && errno != EINTR;
         const auto sent = std::max<qsizetype>(count, 0);
-        log.add('P', piece.constData(), sent);
-        waiting.prepend(piece.mid(sent));
+        if (secret && sent) log.leaveOut();
+        else if (sent) log.add('P', piece.constData(), sent);
+        if (sent < piece.size()) {
+            pending.reserve();
+            waiting.prepend(QByteArrayView(piece).sliced(sent));
+        }
+        if (secret) Waiting::wipe(piece);
+        if (failed) return lost();
+        secret = std::max<qsizetype>(secret - sent, 0);
         sending = true;
     }
     const auto greeting = framed ? tail.indexOf("CLIENT") : -1;

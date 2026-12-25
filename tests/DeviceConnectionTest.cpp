@@ -7,6 +7,7 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QRegularExpression>
 #include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QThread>
@@ -559,6 +560,171 @@ struct PocketPcSession : Session {
     }
     ~PocketPcSession() { connection.stop(); }
 };
+
+// With a password. The answers are given in turn, and an empty one cancels. With none left the question stays open.
+struct PasswordSession : PocketPcSession {
+    struct Asked {
+        QString name;
+        int wrongTries;
+        bool operator==(const Asked& other) const { return name == other.name && wrongTries == other.wrongTries; }
+    };
+    QList<Asked> asked;
+    QStringList answers;
+    int passwordsClosed{0};
+    explicit PasswordSession(const QStringList& answers) : answers(answers) {
+        device.setPassword("secret");
+        QObject::connect(&connection, &DeviceConnection::passwordQuestionClosed, [this] { ++passwordsClosed; });
+        QObject::connect(&connection, &DeviceConnection::passwordQuestion, [this](const QString& name, int wrongTries) {
+            asked.append({name, wrongTries});
+            if (!this->answers.isEmpty()) answer(this->answers.takeFirst());
+        });
+    }
+    // A copy of its own, as it's wiped.
+    void answer(const QString& given) {
+        QString text(given.constData(), given.size());
+        connection.answerPassword(text);
+    }
+    bool waitForStop(int time = hangMs) {
+        return until([&] { return stopped; }, time) && !connection.isOpen() && passwordsClosed;
+    }
+};
+
+// Port 990 gets the password too. It's asked for again in the next connection.
+bool pocketPcPassword() {
+    TestProfile profile("Pocket PC password");
+    PasswordSession session({"secret", "wrong", "secret", "secret"});
+    CHECK(session.open(profile) && session.waitForStop() && succeeded());
+    CHECK(session.asked == QList<PasswordSession::Asked>({{"Sam", 0}}));
+    CHECK(session.device.rightPasswords == 2 && !session.device.wrongPasswords && !session.connection.passwordCancelled());
+    CHECK(session.open(profile) && session.waitForStop() && succeeded());
+    CHECK(session.asked == QList<PasswordSession::Asked>({{"Sam", 0}, {"Sam", 0}, {"Sam", 1}}));
+    CHECK(session.device.rightPasswords == 4 && session.device.wrongPasswords == 1 && session.device.greetings == 2);
+    PasswordSession unnamed({"secret"});
+    unnamed.device.name = "";
+    CHECK(unnamed.open(profile) && unnamed.waitForStop() && succeeded() && unnamed.asked.value(0).name == "Made Up 1000");
+    // Hung up on after a wrong one, which isn't tried again.
+    PasswordSession closed({"wrong"});
+    closed.device.closesOnWrong = true;
+    CHECK(closed.open(profile) && closed.waitForStop() && failed() && !closed.connection.passwordCancelled());
+    CHECK(status().message == "The handheld didn't take the password and disconnected. Connect it again.");
+    CHECK(closed.device.wrongPasswords == 1 && closed.device.greetings == 1);
+    // One that's too long isn't sent, and is asked for again.
+    PasswordSession unsent({QString(256, 'x'), "secret"});
+    CHECK(unsent.open(profile) && unsent.waitForStop() && succeeded() && !unsent.device.wrongPasswords);
+    CHECK(unsent.asked == QList<PasswordSession::Asked>({{"Sam", 0}, {"Sam", 0}}));
+    return true;
+}
+
+// Cancelling ends the connection, also when the handheld starts over by itself.
+bool pocketPcPasswordCancel() {
+    TestProfile profile("Pocket PC password cancel");
+    for (const bool startsOver : {false, true}) {
+        PasswordSession session({""});
+        session.device.staysUp = startsOver;
+        CHECK(session.open(profile));
+        CHECK(until([&] { return session.connection.passwordCancelled(); }));
+        if (startsOver) session.device.recradle();
+        CHECK(session.waitForStop() && failed() && session.connection.passwordCancelled());
+        CHECK(session.asked.size() == 1 && session.device.greetings == 1 && !session.device.rightPasswords && !session.device.wrongPasswords);
+    }
+    return true;
+}
+
+// The question closes when the handheld goes, and with Disconnect, whether or not that waits.
+bool pocketPcPasswordEnds() {
+    TestProfile profile("Pocket PC password ends");
+    for (const int end : {0, 1, 2}) {  // unplugged, stop, stop without waiting
+        PasswordSession session({});
+        CHECK(session.open(profile) && until([&] { return session.asked.size() == 1; }));
+        CHECK(!session.connection.syncing() && !session.passwordsClosed);
+        QElapsedTimer time;
+        time.start();
+        if (end == 0) session.device.unplug();
+        else if (end == 1) session.connection.stop();
+        else session.connection.requestStop();
+        CHECK(!end || session.passwordsClosed == 1);
+        CHECK(session.waitForStop(stopMs) && time.elapsed() < stopMs && failed() && session.asked.size() == 1);
+        CHECK(!session.connection.passwordCancelled() && status().message == (end ? "Sync cancelled." : "Windows Mobile disconnected."));
+        // Too late for any session.
+        session.answer("secret");
+        CHECK(!session.device.rightPasswords);
+    }
+    return true;
+}
+
+// The automatic tries use the answer again, once each, and only one the handheld has taken.
+bool pocketPcPasswordReuse() {
+    TestProfile profile("Pocket PC password reuse");
+    {
+        PasswordSession session({"secret"});
+        session.device.refuse990 = true;
+        CHECK(session.open(profile) && until([&] { return session.stopped || session.device.rightPasswords == 2; }, pingMs));
+        session.device.refuse990 = false;
+        CHECK(session.waitForStop() && succeeded() && session.asked.size() == 1);
+        CHECK(session.device.greetings == 2 && session.device.rightPasswords == 3 && !session.device.wrongPasswords);
+    }
+    {
+        // Changed on the handheld in between.
+        PasswordSession session({"secret"});
+        session.device.refuse990 = true;
+        CHECK(session.open(profile) && until([&] { return session.stopped || session.device.rightPasswords == 1; }));
+        session.device.setPassword("changed");
+        CHECK(until([&] { return session.stopped || session.asked.size() == 2; }, pingMs) && !session.stopped);
+        CHECK(session.asked[1].wrongTries == 1 && session.device.wrongPasswords == 1 && session.device.greetings == 2);
+        session.device.refuse990 = false;
+        session.answer("changed");
+        CHECK(session.waitForStop() && succeeded() && session.device.wrongPasswords == 1);
+    }
+    // Started over before it said whether the password was right, on the first connection and on port 990.
+    for (const int password : {1, 2}) {
+        PasswordSession session({"secret"});
+        session.device.muteRestart = password;
+        CHECK(session.open(profile) && until([&] { return session.stopped || session.asked.size() == 2; }) && !session.stopped);
+        CHECK(session.asked[1].wrongTries == 0 && session.device.rightPasswords == password && session.device.greetings == 2);
+        session.answer("secret");
+        CHECK(session.waitForStop() && succeeded());
+    }
+    return true;
+}
+
+// The log has a note where the password was, and the bytes before and after it.
+bool pocketPcPasswordLog() {
+    TestProfile profile("Pocket PC password log");
+    QTemporaryDir folder;
+    const auto name = folder.path() + "/log";
+    qputenv("FRONDLY_POCKET_PC_LOG", QFile::encodeName(name));
+    PasswordSession session({"wrongone", "secret"});
+    const bool synced = session.open(profile) && session.waitForStop() && succeeded();
+    qunsetenv("FRONDLY_POCKET_PC_LOG");
+    CHECK(synced && session.device.rightPasswords == 2 && session.device.wrongPasswords == 1);
+    QFile file(name);
+    CHECK(file.open(QIODevice::ReadOnly));
+    const auto lines = file.readAll().split('\n');
+    QByteArray sent, logged;
+    int notes = 0;
+    bool lastNote = false;
+    for (const auto& line : lines) {
+        if (!line.contains(" P ")) {
+            logged += QByteArray::fromHex(line.mid(line.indexOf(" H ") + 3));
+            continue;
+        }
+        const auto text = line.mid(line.indexOf(" P ") + 3);
+        const bool note = text.contains("left out");
+        CHECK(!note || (!lastNote && !QString::fromLatin1(text).contains(QRegularExpression("[0-9]"))));
+        notes += lastNote = note;
+        if (!note) sent += QByteArray::fromHex(text);
+    }
+    logged += '|' + sent;
+    for (const QString password : {"wrongone", "secret"}) {
+        QByteArray wide(reinterpret_cast<const char*>(password.utf16()), password.size() * 2);
+        CHECK(!logged.contains(password.toLatin1()) && !logged.contains(wide));
+        // None of these letters is escaped on the cable. Two are enough to see part of it.
+        for (auto& byte : wide) byte = char(byte ^ PocketPcSimulator::passwordKey);
+        for (qsizetype at = 0; at + 4 <= wide.size(); at += 2) CHECK(!logged.contains(wide.mid(at, 4)));
+    }
+    CHECK(notes >= 2 && sent.contains("CLIENTSERVER") && sent.size() > 200);
+    return true;
+}
 
 // Files go both ways, then nothing does, each time over a link of its own.
 bool pocketPcFiles() {
@@ -1606,6 +1772,11 @@ int main(int argc, char** argv) {
     run("Pocket PC tries", pocketPcTries());
     run("Pocket PC opening", pocketPcOpening());
     run("Pocket PC restart", pocketPcRestart());
+    run("Pocket PC password", pocketPcPassword());
+    run("Pocket PC password cancelled", pocketPcPasswordCancel());
+    run("Pocket PC password question ended", pocketPcPasswordEnds());
+    run("Pocket PC password reused", pocketPcPasswordReuse());
+    run("Pocket PC password log", pocketPcPasswordLog());
 #endif
 #if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
     run("serial port problems", runPalmSerial(serialProblems));

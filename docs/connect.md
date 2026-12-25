@@ -63,7 +63,7 @@ If it hasn't answered after about 10 seconds, Frondly shows the address it's try
 
 This only works on Linux, with a USB cable, and only does files and apps. Files need [names Windows Mobile can use](files-and-apps.md#copy-files-to-windows-mobile). Set **Handheld** to **Pocket PC 2003**, plug it in and click **Connect**. For a build from source, copy `packaging/70-frondly.rules` to `/etc/udev/rules.d/` first.
 
-A handheld with a password can't sync, so turn its password off first.
+If the handheld has a password, Frondly asks for it each time you connect. It isn't saved.
 
 ## Allow port 990 on Linux
 

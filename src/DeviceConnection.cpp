@@ -2,6 +2,7 @@
 #include "HandheldCheck.h"
 #include "PalmNetwork.h"
 #include "PortAccess.h"
+#include "Wipe.h"
 
 #include <algorithm>
 #include <array>
@@ -74,7 +75,9 @@ QString DeviceConnection::start(Mode next, const SyncTarget& target, const QStri
         problem.clear();
         behind = false;
         questionOpen = stopping = accepted = replaced = false;
+        forgetPassword();
     }
+    cancelledPassword = false;
     SetHandheldCheck({target.profileId, target.profilePcId,
         [this](const ConnectedHandheld& handheld, const std::function<bool()>& keepAlive) { return admit(handheld, keepAlive); },
         [this](const ConnectedHandheld& handheld) { assigned(handheld); },
@@ -229,7 +232,13 @@ void DeviceConnection::endUsb() {
 
 #ifdef FRONDLY_POCKET_PC
 void DeviceConnection::startPocketPc(PocketPcOpen open) {
+    {
+        std::lock_guard lock(handheldMutex);
+        passwordReusable = password.has_value();
+        admitted = false;
+    }
     active = std::make_shared<ActiveSyncSession>(ActiveSyncSession::Transport::legacy);
+    active->SetAskPassword([this](const auto& question, const auto& ended) { return askPassword(question, ended); });
     active->Start();
     pocketPc = std::make_unique<PocketPcLink>(active, std::move(open));
 }
@@ -241,6 +250,7 @@ void DeviceConnection::endPocketPc() {
         active->GiveUp("Sync cancelled.");
         // The link's thread can still have it.
         active->Stop();
+        cancelledPassword |= active->PasswordCancelled();
     }
     pocketPc.reset();
 #endif
@@ -293,8 +303,10 @@ void DeviceConnection::closeLink() {
     {
         std::lock_guard lock(handheldMutex);
         stopping = true;
+        forgetPassword();
     }
     handheldAnswered.notify_all();
+    if (std::exchange(shownPassword, 0)) emit passwordQuestionClosed();
     for (auto* server : {&listener, &airListener}) {
         server->close();
         while (server->hasPendingConnections()) delete server->nextPendingConnection();
@@ -338,6 +350,7 @@ void DeviceConnection::keepLink() {
 
 bool DeviceConnection::admit(const ConnectedHandheld& found, const std::function<bool()>& keepAlive) {
     std::unique_lock lock(handheldMutex);
+    admitted = true;
     accepted = false;
     const auto handheld = toHandheld(found);
     // Two handhelds with one ID can still be different models. The name can be changed on the handheld.
@@ -382,6 +395,60 @@ void DeviceConnection::answerHandheld(bool use) {
     handheldAnswered.notify_all();
 }
 
+void DeviceConnection::forgetPassword() {
+    if (password) Wipe(password->data(), password->size() * sizeof(char16_t));
+    password.reset();
+}
+
+#ifdef FRONDLY_POCKET_PC
+// On the session's thread. Returns nothing before the session has ended only if the user cancelled.
+std::optional<std::u16string> DeviceConnection::askPassword(const ActiveSyncSession::PasswordQuestion& asked,
+                                                            const std::function<bool()>& ended) {
+    const auto text = [](const std::vector<uint16_t>& letters) {
+        return QString::fromUtf16(reinterpret_cast<const char16_t*>(letters.data()),
+                                  std::find(letters.begin(), letters.end(), 0) - letters.begin());
+    };
+    std::unique_lock lock(handheldMutex);
+    // Once a session, so a wrong answer is never sent twice.
+    if (std::exchange(passwordReusable, false) && !asked.wrongTries && password) return password;
+    forgetPassword();
+    passwordName = text(asked.name).trimmed();
+    if (passwordName.isEmpty()) passwordName = text(asked.model).trimmed();
+    passwordTries = asked.wrongTries;
+    passwordAnswered = false;
+    passwordOpen = true;
+    ++passwordNumber;
+    // A stop ends the session a moment later, so its own message stands.
+    const auto answered = [this] { return passwordAnswered && !stopping; };
+    while (!answered()) {
+        lock.unlock();
+        const bool over = ended();
+        lock.lock();
+        if (over) break;
+        handheldAnswered.wait_for(lock, std::chrono::milliseconds(100), answered);
+    }
+    passwordOpen = false;
+    return password;
+}
+#endif
+
+void DeviceConnection::answerPassword(QString& text) {
+    {
+        std::lock_guard lock(handheldMutex);
+        if (passwordOpen && passwordNumber == shownPassword && !passwordAnswered && !stopping) {
+            if (!text.isEmpty()) password.emplace(reinterpret_cast<const char16_t*>(text.utf16()), size_t(text.size()));
+            passwordAnswered = true;
+        }
+    }
+    Wipe(text.data(), size_t(text.size()) * sizeof(QChar));
+    text.clear();
+    handheldAnswered.notify_all();
+}
+
+bool DeviceConnection::passwordCancelled() const {
+    return cancelledPassword || (active && active->PasswordCancelled());
+}
+
 Handheld DeviceConnection::handheld() const {
     std::lock_guard lock(handheldMutex);
     return current;
@@ -405,10 +472,17 @@ void DeviceConnection::reportHandheld() {
     shownQuestion = open;
     const auto wanted = expected, found = connected, chosen = current;
     const bool chose = std::exchange(replaced, false);
+    const auto openPassword = passwordOpen && !passwordAnswered && !stopping ? passwordNumber : 0;
+    const bool passwordChanged = openPassword != shownPassword;
+    shownPassword = openPassword;
+    const auto name = passwordName;
+    const auto wrongTries = passwordTries;
     lock.unlock();
     if (changed && wasShown) emit handheldQuestionClosed();
     if (chose) emit handheldReplaced(chosen);
     if (changed && open) emit handheldQuestion(wanted, found);
+    if (passwordChanged && !openPassword) emit passwordQuestionClosed();
+    if (passwordChanged && openPassword) emit passwordQuestion(name, wrongTries);
 }
 
 void DeviceConnection::accept(QTcpServer& server, bool airSync) {
@@ -548,7 +622,7 @@ void DeviceConnection::poll() {
     }
     reportHandheld();
 #ifdef FRONDLY_POCKET_PC
-    if (pocketPc && status.state == SyncStatus::State::failed) {
+    if (pocketPc && status.state == SyncStatus::State::failed && !active->PasswordCancelled()) {
         // It may be starting over, which the link knows once it has closed.
         if (hangsUp() || active->Running()) return;
         // Port 990 stays away for the rest of a link, and usually answers on the next one.
@@ -556,12 +630,24 @@ void DeviceConnection::poll() {
         unreadyLinks = unready ? unreadyLinks + 1 : 0;
         if (unready ? unreadyLinks < pocketPcTries : restarted) {
             active->Stop();
+            {
+                // Only an answer the handheld took is used again. After port 990 has connected it's sent there too,
+                // and admitted says that went well.
+                const auto port = active->rapiPort.load();
+                std::lock_guard lock(handheldMutex);
+                if (port == ActiveSyncSession::RapiPort::idle || (port == ActiveSyncSession::RapiPort::connected && !admitted))
+                    forgetPassword();
+            }
             if (restarted) startPocketPc([files = pocketPc->takePort()](const PocketPcStop&) { return files; });
             else startPocketPc(pocketPcReopen);
             return;
         }
     }
 #endif
+    if (active && status.state != SyncStatus::State::syncing) {
+        std::lock_guard lock(handheldMutex);
+        forgetPassword();
+    }
     // The stage stays in the status when a session ends at the question.
     if (active && status.state == SyncStatus::State::syncing && status.stage == "partnership-question" && !asked) {
         asked = true;

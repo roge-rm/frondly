@@ -14,6 +14,8 @@ class QStackedWidget;
 class QTabBar;
 class QToolButton;
 class SyncWindow;
+class QDialog;
+class QLineEdit;
 class QMessageBox;
 class OneNotePage;
 namespace frondly::pim { class SourcesPage; }
@@ -55,7 +57,9 @@ class AppWindow : public QWidget {
     void rememberSync();
     void rememberHandheld(const Handheld& handheld);
     void askHandheld(const Handheld& expected, const Handheld& connected);
-    void showHandheldQuestion();
+    void showQuestion(QDialog* question);
+    void buildPasswordQuestion();
+    void askPassword(const QString& name, int wrongTries);
     void updateSources();
     bool busy() const;
     bool profileInUse() const;
@@ -86,4 +90,7 @@ class AppWindow : public QWidget {
     QPushButton *add, *edit, *remove, *connectDevice, *disconnect, *openFolder;
     QToolButton* profileTools;
     QMessageBox *partnership, *handheldQuestion, *closeQuestion;
+    QDialog* passwordQuestion;
+    QLabel* passwordText;
+    QLineEdit* passwordField;
 };

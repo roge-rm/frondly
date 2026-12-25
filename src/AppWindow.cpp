@@ -10,6 +10,7 @@
 #include <QFrame>
 #include <QHeaderView>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListWidget>
 #include <QLocale>
 #include <QMargins>
@@ -352,6 +353,8 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     connect(&connection, &DeviceConnection::handheldQuestionClosed, handheldQuestion, &QWidget::hide);
     connect(&connection, &DeviceConnection::handheldReplaced, this, &AppWindow::rememberHandheld);
 
+    buildPasswordQuestion();
+
     closeQuestion = new QMessageBox(QMessageBox::Question, tr("Close Frondly"),
         tr("A sync is still running. Stop it and close Frondly?"), QMessageBox::NoButton, this);
     closeQuestion->setObjectName("closeQuestion");
@@ -387,9 +390,10 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
         if (!synced || status.syncs != shownSyncCount) {
             const bool done = synced && status.state == frondSync::SyncStatus::State::done;
             if (done) shownSyncCount = status.syncs;
-            const auto text = synced ? syncResult(status, connection.leftOut())
+            const auto text = connection.passwordCancelled() ? tr("Cancelled") : synced ? syncResult(status, connection.leftOut())
                 : disconnecting ? tr("Disconnected") : tr("The handheld disconnected.");
-            showResult(text, done ? connection.leftOut() : disconnecting ? QString{} : text);
+            const bool cancelled = disconnecting || connection.passwordCancelled();
+            showResult(text, done ? connection.leftOut() : cancelled ? QString{} : text);
         }
         if (std::exchange(linkWasKept, false) && !disconnecting) {
             const auto lost = tr("The handheld disconnected.");
@@ -764,8 +768,9 @@ void AppWindow::updateStatus(const QString& text) {
         rememberSync();
         if (shownSyncCount != status.syncs) {
             shownSyncCount = status.syncs;
-            const auto text = syncResult(status, connection.leftOut());
-            showResult(text, status.state == State::failed ? text : connection.leftOut());
+            const bool cancelled = connection.passwordCancelled();
+            const auto text = cancelled ? tr("Cancelled") : syncResult(status, connection.leftOut());
+            showResult(text, cancelled ? QString{} : status.state == State::failed ? text : connection.leftOut());
             // A cradle or cable stays open after a sync, so an open Backups or Sync log needs the new entries.
             if (navigation->currentRow() == devicesPage) showDeviceTab(deviceTabs->currentIndex());
         }
@@ -776,8 +781,8 @@ void AppWindow::updateStatus(const QString& text) {
     } else if (const auto problem = connection.usbProblem(); !problem.isEmpty()) {
         message = problem;
     } else if (ended) {
-        message = syncResult(status, connection.leftOut());
-    } else if (handheldQuestion->isVisible()) {
+        message = connection.passwordCancelled() ? tr("Cancelled") : syncResult(status, connection.leftOut());
+    } else if (handheldQuestion->isVisible() || passwordQuestion->isVisible()) {
         message = tr("Waiting for your answer");
     } else if (device->mode == Mode::pocketPc && status.state == State::syncing && status.stage == "waiting") {
         message = tr("%1 isn't ready to sync yet. Trying again…").arg(device->name);
@@ -829,33 +834,87 @@ void AppWindow::askHandheld(const Handheld& expected, const Handheld& connected)
                                      : expected.key.isEmpty() ? tr("New handheld") : tr("Different handheld"));
     handheldQuestion->setText(handheldQuestionText(device->name, deviceProfileName(library, *device), expected, connected,
                                                    device->mode == Mode::pocketPc));
-    showHandheldQuestion();
+    showQuestion(handheldQuestion);
+}
+
+void AppWindow::buildPasswordQuestion() {
+    // Not modal, like handheldQuestion.
+    passwordQuestion = new QDialog(this);
+    passwordQuestion->installEventFilter(this);
+    passwordQuestion->setObjectName("passwordQuestion");
+    passwordQuestion->setWindowTitle(tr("Handheld password"));
+    passwordQuestion->setMinimumWidth(360);
+    auto* layout = new QVBoxLayout(passwordQuestion);
+    passwordText = new QLabel(passwordQuestion);
+    // The name comes from the handheld.
+    passwordText->setTextFormat(Qt::PlainText);
+    passwordText->setWordWrap(true);
+    layout->addWidget(passwordText);
+    passwordField = new QLineEdit(passwordQuestion);
+    passwordField->setAccessibleName(tr("Password"));
+    passwordField->setEchoMode(QLineEdit::Password);
+    passwordField->setMaxLength(255);  // the longest Frond sends
+    layout->addWidget(passwordField);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, passwordQuestion);
+    layout->addWidget(buttons);
+    auto* ok = buttons->button(QDialogButtonBox::Ok);
+    ok->setEnabled(false);
+    connect(passwordField, &QLineEdit::textChanged, ok, [ok](const QString& text) { ok->setEnabled(!text.isEmpty() && !text.contains(QChar(0))); });
+    connect(buttons, &QDialogButtonBox::accepted, passwordQuestion, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, passwordQuestion, &QDialog::reject);
+    connect(passwordQuestion, &QDialog::finished, this, [this](int result) {
+        auto text = result == QDialog::Accepted ? passwordField->text() : QString{};
+        // Cleared first, so the text is the only copy when it's wiped.
+        passwordField->setText({});
+        connection.answerPassword(text);
+    });
+    connect(&connection, &DeviceConnection::passwordQuestion, this, &AppWindow::askPassword);
+    // Hiding it doesn't answer.
+    connect(&connection, &DeviceConnection::passwordQuestionClosed, this, [this] {
+        passwordQuestion->hide();
+        passwordField->setText({});
+    });
+}
+
+void AppWindow::askPassword(const QString& name, int wrongTries) {
+    closeQuestion->hide();
+    const auto handheld = name.isEmpty() ? tr("the handheld") : tr("“%1”").arg(name);
+    passwordText->setText(wrongTries ? tr("That password was wrong. Enter the password for %1 again.").arg(handheld)
+                                     : tr("Enter the password for %1.").arg(handheld));
+    passwordField->setText({});
+    showQuestion(passwordQuestion);
 }
 
 // An open dialog blocks every window that doesn't belong to it, so the question goes with the top one.
-void AppWindow::showHandheldQuestion() {
+void AppWindow::showQuestion(QDialog* question) {
     const auto* dialog = QApplication::activeModalWidget();
     auto* owner = dialog && dialog->windowHandle() ? dialog->windowHandle() : windowHandle();
-    handheldQuestion->winId();
-    auto* question = handheldQuestion->windowHandle();
-    if (handheldQuestion->isVisible() && question->transientParent() == owner) return;
+    question->winId();
+    auto* handle = question->windowHandle();
+    if (question->isVisible() && handle->transientParent() == owner) return;
     // Qt only looks at the owner when the window is shown.
-    handheldQuestion->hide();
-    question->setTransientParent(owner);
+    question->hide();
+    handle->setTransientParent(owner);
     if (dialog) dialog->window()->installEventFilter(this);
-    // The buttons keep their focus from the last question.
-    handheldQuestion->setDefaultButton(QMessageBox::Cancel);
-    handheldQuestion->button(QMessageBox::Cancel)->setFocus();
-    handheldQuestion->show();
-    handheldQuestion->raise();
-    handheldQuestion->activateWindow();
+    if (question == handheldQuestion) {
+        // The buttons keep their focus from the last question.
+        handheldQuestion->setDefaultButton(QMessageBox::Cancel);
+        handheldQuestion->button(QMessageBox::Cancel)->setFocus();
+    } else {
+        passwordField->setFocus();
+    }
+    question->show();
+    question->raise();
+    question->activateWindow();
 }
 
 bool AppWindow::eventFilter(QObject* object, QEvent* event) {
     // Another dialog opened over the question, or the one it belongs to closed.
-    if (event->type() == (object == handheldQuestion ? QEvent::WindowBlocked : QEvent::Hide))
+    const bool question = object == handheldQuestion || object == passwordQuestion;
+    if (event->type() == (question ? QEvent::WindowBlocked : QEvent::Hide))
         QMetaObject::invokeMethod(this, [this] {
-            if (handheldQuestion->isVisible()) showHandheldQuestion();
+            for (auto* open : {static_cast<QDialog*>(handheldQuestion), passwordQuestion})
+                if (open->isVisible()) showQuestion(open);
         }, Qt::QueuedConnection);
     return QWidget::eventFilter(object, event);
 }
@@ -881,6 +940,7 @@ void AppWindow::closeEvent(QCloseEvent* event) {
     // One question at a time.
     auto* open = QApplication::activeModalWidget();
     if (!open && handheldQuestion->isVisible()) open = handheldQuestion;
+    if (!open && passwordQuestion->isVisible()) open = passwordQuestion;
     if (!open) return closeQuestion->open();
     open->raise();
     open->activateWindow();

@@ -1,6 +1,7 @@
 #include <QAbstractItemView>
 #include <QApplication>
 #include <QComboBox>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -15,6 +16,7 @@
 #include <QTabBar>
 #include <QTableWidget>
 #include <QTimer>
+#include <QWindow>
 
 #include <algorithm>
 #include <memory>
@@ -365,6 +367,66 @@ void olderPocketPc() {
     if (setup.question->isVisible()) button(*setup.question, "Stop and close")->click();
     CHECK(until([&] { return !window.isVisible(); }) && device.hangUps == 2);
 }
+
+// Asked again after a wrong one, cancelled, and closed with the connection.
+void passwordQuestion() {
+    PocketPcSimulator device;
+    device.setPassword("secret");
+    Setup setup(Mode::pocketPc);
+    setup.open();
+    auto& window = *setup.window;
+    window.setPocketPcOpen(device.opener());
+    auto* question = window.findChild<QDialog*>("passwordQuestion");
+    CHECK(question && !question->isVisible());
+    auto* field = question->findChild<QLineEdit*>();
+    auto* buttons = question->findChild<QDialogButtonBox*>();
+    auto* ok = buttons->button(QDialogButtonBox::Ok);
+    const auto connect = [&] {
+        button(window, "Connect")->click();
+        CHECK(until([&] { return question->isVisible(); }));
+        CHECK(field->text().isEmpty() && !ok->isEnabled());
+    };
+    const auto ended = [&] { return button(window, "Connect")->isVisible(); };
+
+    connect();
+    // Disconnect and closing the window still work.
+    CHECK(!question->isModal() && !QApplication::activeModalWidget() && question->focusWidget() == field);
+    CHECK(field->echoMode() == QLineEdit::Password && field->maxLength() == 255);
+    CHECK(shows(*question, "Enter the password for “Sam”.") && shows(window, "Waiting for your answer"));
+    field->setText("wrong");
+    {
+        // A dialog that opens over it doesn't block it or empty the field.
+        QDialog over(&window);
+        const auto belongsTo = [&](QWidget& owner) { return question->isVisible() && question->windowHandle()->transientParent() == owner.windowHandle(); };
+        over.open();
+        CHECK(until([&] { return belongsTo(over); }));
+        over.close();
+        CHECK(until([&] { return belongsTo(window); }) && field->text() == "wrong" && question->focusWidget() == field);
+    }
+    CHECK(ok->isEnabled());
+    ok->click();
+    CHECK(until([&] { return shows(*question, "That password was wrong."); }));
+    CHECK(field->text().isEmpty() && !ok->isEnabled() && device.wrongPasswords == 1);
+    buttons->button(QDialogButtonBox::Cancel)->click();
+    CHECK(until(ended) && shows(window, "Cancelled") && !shows(window, "wasn't entered") && device.greetings == 1);
+    setup.showPage(1);
+    CHECK(!shows(window, "Cancelled"));
+    setup.showPage(0);
+
+    // The handheld goes, Disconnect is clicked, or the window closes.
+    connect();
+    field->setText("half");
+    device.unplug();
+    CHECK(until([&] { return !question->isVisible(); }) && field->text().isEmpty());
+    CHECK(until(ended) && shows(window, "disconnected"));
+    connect();
+    button(window, "Disconnect")->click();
+    CHECK(!question->isVisible() && until(ended));
+    connect();
+    window.close();
+    CHECK(!question->isVisible() && until([&] { return !window.isVisible(); }));
+    CHECK(!device.rightPasswords);
+}
 #endif
 
 // The write being sent finishes and is recorded. The one after it is left for the next sync.
@@ -666,6 +728,7 @@ int main(int argc, char** argv) {
     filesFolder();
 #ifdef FRONDLY_POCKET_PC
     olderPocketPc();
+    passwordQuestion();
 #endif
     closeDuringDesktopSync();
     oneNoteOnLink();

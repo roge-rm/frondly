@@ -28,11 +28,15 @@ class PocketPcSimulator {
     std::atomic<bool> refuse990{false};  // as after a link that was cut
     std::atomic<bool> silent{false};     // never sends CLIENT
     std::atomic<bool> staysUp{false};    // doesn't hang up after a session
+    std::atomic<bool> closesOnWrong{false};  // the connection, after a wrong password
+    std::atomic<int> muteRestart{0};  // starts over by itself when this password comes, counted from 1, with no reply
     std::atomic<int> cutAfter{-1};       // unplugged once this many bytes of files have been written to it
 
     std::atomic<int> greetings{0}, refusals{0}, pings{0}, versions{0}, reads{0}, writes{0}, hangUps{0};
     std::atomic<int> turnedAway{0};  // its connection for internet sharing
     std::atomic<int> unknown{0};  // calls it has no answer for
+    std::atomic<int> rightPasswords{0}, wrongPasswords{0};  // on either connection
+    static constexpr uint8_t passwordKey = 0x3e;
 
     PocketPcSimulator() { worker = std::thread([this] { run(); }); }
     ~PocketPcSimulator() {
@@ -63,6 +67,11 @@ class PocketPcSimulator {
     void recradle() {
         std::lock_guard lock(mutex);
         reset();
+    }
+    // An empty one is no password.
+    void setPassword(const QString& text) {
+        std::lock_guard lock(mutex);
+        password = text;
     }
     void unplug() {
         std::lock_guard lock(mutex);
@@ -102,6 +111,7 @@ class PocketPcSimulator {
         greeted = 0;
         nextGreeting = Clock::now();
         control = rapi = {};
+        controlLocked = rapiLocked = !password.isEmpty();
         hungUp = false;
         written = 0;
     }
@@ -323,7 +333,9 @@ class PocketPcSimulator {
             to.received = sequence + 1;
             to.open = true;
             sendTcp(to, ack, {});
-            to.out += QByteArray(4, '\0') + information();
+            to.out += QByteArray(4, '\0');
+            if (controlLocked) to.out += words({0x00040000u | passwordKey});
+            to.out += information();
             return;
         }
         const auto wanted = sequence == to.received;
@@ -336,6 +348,10 @@ class PocketPcSimulator {
             }
         }
         if (!data.isEmpty() || (flags & fin)) sendTcp(to, ack, {});
+        if (&to == &control ? controlLocked : rapiLocked) {
+            takePassword(to, &to == &control ? controlLocked : rapiLocked, &to == &control ? 2 : 1);
+            return;
+        }
         if (&to == &control) answerPings();
         else answerCalls();
     }
@@ -358,6 +374,22 @@ class PocketPcSimulator {
         const auto record = QByteArray::fromHex("0100000004140000") + words({0, 2577, 0, 0, start, start + uint32_t(label.size()),
                                 start + uint32_t(label.size() + platform.size())}) + label + platform + model;
         return words({uint32_t(record.size())}) + record;
+    }
+    // A 16 bit size and the letters with their ending zero, each byte XORed with the key. The reply isn't zero for
+    // the right one.
+    void takePassword(Tcp& from, bool& locked, int replySize) {
+        if (from.in.size() < 2) return;
+        const auto size = qsizetype(uint8_t(from.in[0]) | uint8_t(from.in[1]) << 8);
+        if (from.in.size() < 2 + size) return;
+        auto letters = from.in.mid(2, size);
+        from.in.remove(0, 2 + size);
+        for (auto& letter : letters) letter = char(letter ^ passwordKey);
+        const bool right = size >= 2 && text(letters, 0, size / 2) == password;
+        ++(right ? rightPasswords : wrongPasswords);
+        if (muteRestart && !--muteRestart) return reset();
+        if (right) locked = false;
+        else if (closesOnWrong) from.ending = true;
+        from.out += QByteArray(1, char(right)) + QByteArray(replySize - 1, '\0');
     }
     void answerPings() {
         while (control.in.size() >= 4) {
@@ -447,6 +479,8 @@ class PocketPcSimulator {
     std::mutex mutex;
     std::atomic<bool> ending{false};
     int master{-1};
+    QString password;
+    bool controlLocked{false}, rapiLocked{false};
     QByteArray toCable, fromCable;
     bool answered{false}, up{false}, ourLcp{false}, theirLcp{false}, ourIpcp{false}, theirIpcp{false}, hungUp{false};
     uint32_t address{0};
