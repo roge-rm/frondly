@@ -1,5 +1,5 @@
 Name:           frondly
-Version:        0.6.0
+Version:        0.7.0
 Release:        1%{?dist}
 Summary:        Sync Palm and Windows Mobile handhelds
 
@@ -84,6 +84,9 @@ appstreamcli validate --no-net %{buildroot}%{_datadir}/metainfo/com.rm.frondly.m
 %license %{_licensedir}/%{name}/
 
 %changelog
+* Sat Dec 26 2026 Dan <roge-rm@users.noreply.github.com> - 0.7.0-1
+- Add the USB rule and libslirp for Pocket PC and Windows Mobile
+
 * Thu Dec 24 2026 Dan <roge-rm@users.noreply.github.com> - 0.6.0-1
 - Let Frondly listen on port 990 for Windows Mobile
 - Strip the Windows helpers and include the guides

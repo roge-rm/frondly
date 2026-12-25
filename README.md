@@ -64,14 +64,15 @@ OneNote may need a few fixes to run in Wine, those are on [the OneNote page](doc
 |---|---|---|
 | Palm OS | USB cable on Linux, serial cradle, or Network HotSync | Palm TX, over USB |
 | Windows Mobile 5, and others with the same kind of ActiveSync | USB cable on Linux, or a network connection, which can run over USB | HP iPAQ rx5915, with a USB cable and with PPP over USB |
+| Pocket PC 2003 | USB cable on Linux | HP iPAQ h4350 |
 
-I have both of these myself and tested them on Linux. Older Pocket PCs, like Pocket PC 2003, connect in a different way, on Linux with a USB cable. They sync contacts, calendar, tasks, memos, files and apps. [Some details stay on the handheld](docs/connect.md#pocket-pc-2003).
+I have all three of these myself and tested them on Linux. The USB cable only works with HP iPAQs so far. On Pocket PC 2003, [some details stay on the handheld](docs/connect.md#pocket-pc-2003).
 
 My TX freezes partway through a HotSync over Wi-Fi and I don't know why yet, so use the USB cable if you have one.
 
 I haven't been able to test these, so let me know how it goes if you try one:
 
-- Other Palms
+- Other Palms and Pocket PCs
 - A Palm on a serial cradle
 - Frondly on Windows or macOS
 - Google with a real account
@@ -99,13 +100,13 @@ Get the RPM for your version and `frondly-release-key.asc` from [Releases](https
 
 ```sh
 sudo rpmkeys --import frondly-release-key.asc
-sudo dnf install ./frondly-0.6.0-1.fc45.x86_64.rpm
+sudo dnf install ./frondly-0.7.0-1.fc45.x86_64.rpm
 ```
 
 ## First sync
 
 1. Open Frondly and click **Add device…** on the **Devices** page.
-2. Under **Handheld**, pick **Palm** or **Windows Mobile**, and give it a name.
+2. Under **Handheld**, pick **Palm**, **Windows Mobile** or **Pocket PC 2003**, and give it a name.
 3. Pick the connection. A serial cradle needs its **Serial port**, and a network connection needs the IPv4 addresses of the computer and the handheld.
 4. Pick **New profile…** under **Sync profile**, name it and click **Save**. Your records and backups are kept in the profile.
 

@@ -1,3 +1,9 @@
+frondly (0.7.0-1) trixie; urgency=medium
+
+  * Add the USB rule and libslirp for Pocket PC and Windows Mobile.
+
+ -- Dan <14335001+roge-rm@users.noreply.github.com>  Sat, 26 Dec 2026 06:30:00 +0000
+
 frondly (0.6.0-1) trixie; urgency=medium
 
   * Let Frondly listen on port 990 for Windows Mobile.
