@@ -15,7 +15,7 @@ The records in the pictures are made up and the handhelds are simulated.
 | | Palm | Windows Mobile |
 |---|---|---|
 | Contacts, calendar and tasks | Yes | Yes, through Pocket Outlook |
-| Memos | Yes | Plain-text notes in the [sync folder](docs/files-and-apps.md#copy-files-to-windows-mobile) |
+| Memos | Yes | Plain-text notes in the [sync folder](docs/files-and-apps.md#copy-files-to-windows-mobile). On [Pocket PC 2003](docs/connect.md#pocket-pc-2003), typed notes in any folder |
 | [Files](docs/files-and-apps.md) | PRC and PDB databases | A folder that syncs both ways |
 | [App installs](docs/files-and-apps.md#install-apps) | PRC and PDB | CAB |
 | [Backups](docs/files-and-apps.md#back-up-and-restore-a-palm) | Every HotSync | No |
@@ -63,9 +63,9 @@ OneNote may need a few fixes to run in Wine, those are on [the OneNote page](doc
 | Handheld | How it connects | What I've tested |
 |---|---|---|
 | Palm OS | USB cable on Linux, serial cradle, or Network HotSync | Palm TX, over USB |
-| Windows Mobile 5, and others with the same kind of ActiveSync | A network connection, which can run over USB | HP iPAQ rx5915, with PPP over USB |
+| Windows Mobile 5, and others with the same kind of ActiveSync | USB cable on Linux, or a network connection, which can run over USB | HP iPAQ rx5915, with a USB cable and with PPP over USB |
 
-I have both of these myself and tested them on Linux. Older Pocket PCs, like Pocket PC 2003, connect in a different way and only do files and apps, on Linux with a USB cable.
+I have both of these myself and tested them on Linux. Older Pocket PCs, like Pocket PC 2003, connect in a different way, on Linux with a USB cable. They sync contacts, calendar, tasks, memos, files and apps. [Some details stay on the handheld](docs/connect.md#pocket-pc-2003).
 
 My TX freezes partway through a HotSync over Wi-Fi and I don't know why yet, so use the USB cable if you have one.
 

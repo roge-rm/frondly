@@ -39,6 +39,11 @@ tar -xf "$stage/frondly.tar" -C "$stage"
 
 git -C "$frond" archive --format=tar --output="$stage/frond.tar" "$revision" -- \
     LICENSE Makefile core/src/Makefile.host core/src/uarm/maemo-codecs.mk \
+    core/src/common/Wipe.h core/src/common/modem/HayesModem.h \
+    core/src/common/modem/PppServer.cpp core/src/common/modem/PppServer.h \
+    core/src/common/net/CableLink.h core/src/common/net/SerialSyncLink.cpp core/src/common/net/SerialSyncLink.h \
+    core/src/common/net/IpNetwork.h core/src/common/net/LegacySyncLink.cpp core/src/common/net/LegacySyncLink.h \
+    core/src/common/net/NetSyncWakeup.h core/src/common/net/SlirpPoll.h core/src/common/net/TcpRefusal.h \
     core/src/common/sync core/src/common/storage/NoReplace.h core/src/common/winshim \
     core/src/common/zip installer-shims \
     desktop/InstallerRunner.cpp desktop/InstallerRunner.h desktop/SyncFiles.cpp desktop/SyncFiles.h \

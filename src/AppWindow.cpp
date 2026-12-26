@@ -319,8 +319,7 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
             if (stopping) return;
             // The page may have been all that kept the link open.
             if (!disconnecting) return closeUnusedLink();
-            connection.stop();
-            disconnecting = false;
+            endConnection();
         };
         oneNotePage->deviceChanged = [this] { closeUnusedLink(); };
     }
@@ -354,6 +353,7 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     connect(&connection, &DeviceConnection::handheldReplaced, this, &AppWindow::rememberHandheld);
 
     buildPasswordQuestion();
+    buildUnlockMessage();
 
     closeQuestion = new QMessageBox(QMessageBox::Question, tr("Close Frondly"),
         tr("A sync is still running. Stop it and close Frondly?"), QMessageBox::NoButton, this);
@@ -431,14 +431,7 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
         const bool wait = oneNoteUsesLink() && !disconnecting;
         disconnecting = true;
         if (wait) return oneNotePage->stop();
-        // An older Pocket PC takes a few seconds to hang up. The rest follows in stopped.
-        if (connection.hangsUp()) {
-            disconnect->setEnabled(false);
-            deviceStatus->setText(tr("Disconnecting…"));
-            return connection.requestStop();
-        }
-        connection.stop();
-        disconnecting = false;
+        endConnection();
     });
     connect(openFolder, &QPushButton::clicked, this, [this] {
         if (const auto* device = selectedDevice(); !profileInUse() && device && DeviceConnection::usesActiveSync(device->mode) &&
@@ -494,9 +487,6 @@ void AppWindow::updateNotice() {
     else if (!unseenProblem.isEmpty()) text = tr("%1: %2").arg(device->name, unseenProblem);
     else if (profileInUse() && navigation->currentRow() == personalPage)
         text = DeviceConnection::usesActiveSync(device->mode) ? tr("Unavailable while ActiveSync is open.") : tr("Unavailable while HotSync is open.");
-    else if (device && device->mode == Mode::pocketPc && (navigation->currentRow() == personalPage || navigation->currentRow() == sourcesPage) &&
-             profiles->selectedProfileId() == device->profileId)
-        text = tr("%1 doesn't sync contacts, calendar or tasks.").arg(device->name);
     notice->setText(text);
 }
 
@@ -595,9 +585,7 @@ void AppWindow::updateSources() {
         bool windowsMobile = false;
         for (const auto& device : loadDevices(syncRoot)) {
             if (device.profileId != id || device.profilePcId != pcId) continue;
-            // An older Pocket PC doesn't get these records.
-            if (device.mode == Mode::pocketPc) continue;
-            if (device.mode != Mode::activeSync) return false;
+            if (!DeviceConnection::usesActiveSync(device.mode)) return false;
             windowsMobile = true;
         }
         return windowsMobile;
@@ -672,7 +660,7 @@ void AppWindow::showDevice() {
     }
     deviceName->setText(device->name);
     const auto address = device->mode == Mode::palmSerial ? device->serialPort
-        : device->mode != Mode::pocketPc ? device->peer
+        : !DeviceConnection::usesPocketPcCable(device->mode) ? device->peer
         : device->serialPort.isEmpty() ? QString{} : tr("port %1").arg(device->serialPort);
     const auto kind = deviceConnectionName(device->mode);
     deviceDetails->setText(tr("%1  ·  %2").arg(device->mode == Mode::palmUsb || address.isEmpty() ? kind : tr("%1 (%2)").arg(kind, address),
@@ -725,12 +713,13 @@ void AppWindow::startConnection() {
     const auto* device = selectedDevice();
     if (!device) return;
     shownSyncCount = savedSyncCount = lastSyncCount = frondSync::SyncManager::Get().Status().syncs;
-    const bool keepOpen = oneNotePage && oneNotePage->usesHandheld() && device->mode == Mode::activeSync;
+    const bool keepOpen = oneNotePage && oneNotePage->usesHandheld() &&
+                          (device->mode == Mode::activeSync || device->mode == Mode::windowsMobileUsb);
     connection.setKeepOpen(keepOpen);
     deviceTabs->setCurrentIndex(0);
     const auto error = connection.start(device->mode,
                                         {deviceProfileName(library, *device), device->profileId, device->profilePcId,
-                                         expectedHandheld(library, root, *device)}, device->serialPort,
+                                         expectedHandheld(library, root, *device), device->sendMemos}, device->serialPort,
                                         QHostAddress(device->host), QHostAddress(device->peer));
     if (!error.isEmpty()) {
         showResult(error, error);
@@ -744,10 +733,23 @@ void AppWindow::startConnection() {
     updateStatus({});
 }
 
+// Ends the connection for Disconnect, which has set disconnecting.
+void AppWindow::endConnection() {
+    // A Pocket PC on a USB cable takes a few seconds to hang up. The rest follows in stopped.
+    if (connection.hangsUp()) {
+        disconnect->setEnabled(false);
+        deviceStatus->setText(tr("Disconnecting…"));
+        return connection.requestStop();
+    }
+    connection.stop();
+    disconnecting = false;
+}
+
 // Only OneNote needs the link after a sync, and only while its page is set to the connected handheld.
 void AppWindow::closeUnusedLink() {
     if (!connection.kept() || !oneNotePage || oneNotePage->busy() || stopping || !oneNotePage->usesEmulator()) return;
     disconnecting = true;
+    if (connection.hangsUp()) return connection.requestStop();
     connection.stop();
     disconnecting = false;
 }
@@ -784,6 +786,10 @@ void AppWindow::updateStatus(const QString& text) {
         message = connection.passwordCancelled() ? tr("Cancelled") : syncResult(status, connection.leftOut());
     } else if (handheldQuestion->isVisible() || passwordQuestion->isVisible()) {
         message = tr("Waiting for your answer");
+    } else if (status.state == State::syncing && status.stage == "unlock") {
+        message = tr("Waiting for the handheld to be unlocked");
+    } else if (status.state == State::syncing && connection.checkingPassword()) {
+        message = tr("Waiting for the handheld to check the password…");
     } else if (device->mode == Mode::pocketPc && status.state == State::syncing && status.stage == "waiting") {
         message = tr("%1 isn't ready to sync yet. Trying again…").arg(device->name);
         // The next try gets its own time to connect.
@@ -795,7 +801,7 @@ void AppWindow::updateStatus(const QString& text) {
     } else if (DeviceConnection::usesActiveSync(device->mode)) {
         message = tr("Connecting to %1…").arg(device->name);
         if (!connection.answered() && connectingFor.hasExpired(slowConnectionMs))
-            message = device->mode == Mode::pocketPc
+            message = DeviceConnection::usesPocketPcCable(device->mode)
                 ? tr("%1 hasn't answered yet. Check that it's on, or unplug it and plug it in again.").arg(device->name)
                 : tr("%1 hasn't answered yet. Check that it's connected and its address is %2.").arg(device->name, device->peer);
     } else {
@@ -832,8 +838,7 @@ void AppWindow::askHandheld(const Handheld& expected, const Handheld& connected)
     closeQuestion->hide();
     handheldQuestion->setWindowTitle(connected.key.isEmpty() ? tr("New or reset Palm")
                                      : expected.key.isEmpty() ? tr("New handheld") : tr("Different handheld"));
-    handheldQuestion->setText(handheldQuestionText(device->name, deviceProfileName(library, *device), expected, connected,
-                                                   device->mode == Mode::pocketPc));
+    handheldQuestion->setText(handheldQuestionText(device->name, deviceProfileName(library, *device), expected, connected));
     showQuestion(handheldQuestion);
 }
 
@@ -885,6 +890,25 @@ void AppWindow::askPassword(const QString& name, int wrongTries) {
     showQuestion(passwordQuestion);
 }
 
+void AppWindow::buildUnlockMessage() {
+    // Not modal, like handheldQuestion.
+    unlockMessage = new QMessageBox(QMessageBox::Information, tr("Handheld locked"), tr("Unlock the handheld to continue."),
+                                    QMessageBox::Cancel, this);
+    unlockMessage->setObjectName("unlockMessage");
+    unlockMessage->setWindowModality(Qt::NonModal);
+    unlockMessage->installEventFilter(this);
+    connect(unlockMessage, &QDialog::finished, this, [this] {
+        disconnect->setEnabled(false);
+        deviceStatus->setText(tr("Disconnecting…"));
+        connection.cancelUnlock();
+    });
+    connect(&connection, &DeviceConnection::unlockWaitStarted, this, [this] {
+        closeQuestion->hide();
+        showQuestion(unlockMessage);
+    });
+    connect(&connection, &DeviceConnection::unlockWaitEnded, unlockMessage, &QWidget::hide);
+}
+
 // An open dialog blocks every window that doesn't belong to it, so the question goes with the top one.
 void AppWindow::showQuestion(QDialog* question) {
     const auto* dialog = QApplication::activeModalWidget();
@@ -900,7 +924,7 @@ void AppWindow::showQuestion(QDialog* question) {
         // The buttons keep their focus from the last question.
         handheldQuestion->setDefaultButton(QMessageBox::Cancel);
         handheldQuestion->button(QMessageBox::Cancel)->setFocus();
-    } else {
+    } else if (question == passwordQuestion) {
         passwordField->setFocus();
     }
     question->show();
@@ -910,10 +934,10 @@ void AppWindow::showQuestion(QDialog* question) {
 
 bool AppWindow::eventFilter(QObject* object, QEvent* event) {
     // Another dialog opened over the question, or the one it belongs to closed.
-    const bool question = object == handheldQuestion || object == passwordQuestion;
+    const bool question = object == handheldQuestion || object == passwordQuestion || object == unlockMessage;
     if (event->type() == (question ? QEvent::WindowBlocked : QEvent::Hide))
         QMetaObject::invokeMethod(this, [this] {
-            for (auto* open : {static_cast<QDialog*>(handheldQuestion), passwordQuestion})
+            for (auto* open : {static_cast<QDialog*>(handheldQuestion), passwordQuestion, static_cast<QDialog*>(unlockMessage)})
                 if (open->isVisible()) showQuestion(open);
         }, Qt::QueuedConnection);
     return QWidget::eventFilter(object, event);
@@ -941,6 +965,7 @@ void AppWindow::closeEvent(QCloseEvent* event) {
     auto* open = QApplication::activeModalWidget();
     if (!open && handheldQuestion->isVisible()) open = handheldQuestion;
     if (!open && passwordQuestion->isVisible()) open = passwordQuestion;
+    if (!open && unlockMessage->isVisible()) open = unlockMessage;
     if (!open) return closeQuestion->open();
     open->raise();
     open->activateWindow();

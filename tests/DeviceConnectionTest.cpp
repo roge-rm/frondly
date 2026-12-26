@@ -2,6 +2,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include <QCoreApplication>
 #include <QDir>
@@ -10,6 +11,7 @@
 #include <QRegularExpression>
 #include <QTcpSocket>
 #include <QTemporaryDir>
+#include <QTemporaryFile>
 #include <QThread>
 
 #if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
@@ -30,6 +32,7 @@
 #ifdef FRONDLY_POCKET_PC
 #include "PocketPcSimulator.h"
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #endif
 #if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
@@ -39,6 +42,9 @@
 #include "UsbCable.h"
 #endif
 #endif
+#include "sync/AirSync.h"
+#include "sync/PocketOutlookNote.h"
+#include "sync/PocketOutlookRecord.h"
 #include "sync/RapiAccess.h"
 #include "sync/SyncStore.h"
 #include "sync/Wbxml.h"
@@ -445,6 +451,166 @@ bool mobileSession() {
     return true;
 }
 
+// Over IP with a password. The answers are given in turn, and an empty one cancels. With none left the question stays open.
+struct LockedSession : Session {
+    QStringList answers;
+    QList<QPair<QString, int>> asked;  // the name and the wrong tries
+    int passwordsClosed{0}, unlocks{0}, unlocksEnded{0}, partnerships{0};
+    bool partnership{true};  // whether the partnership question gets an answer
+    QString lastStatus;
+    std::unique_ptr<MobileSimulator> mobile;
+    static constexpr uint32_t key = 0x5a;
+
+    LockedSession(uint32_t lockState, const QStringList& answers, const QString& password = "secret") : answers(answers) {
+        QObject::connect(&connection, &DeviceConnection::statusChanged, [this](const QString& text) { lastStatus = text; });
+        QObject::connect(&connection, &DeviceConnection::passwordQuestionClosed, [this] { ++passwordsClosed; });
+        QObject::connect(&connection, &DeviceConnection::unlockWaitStarted, [this] { ++unlocks; });
+        QObject::connect(&connection, &DeviceConnection::unlockWaitEnded, [this] { ++unlocksEnded; });
+        QObject::connect(&connection, &DeviceConnection::partnershipRequested, [this] {
+            ++partnerships;
+            if (partnership) frondSync::SyncManager::Get().AnswerPartnership(false);
+        });
+        QObject::connect(&connection, &DeviceConnection::passwordQuestion, [this](const QString& name, int wrongTries) {
+            asked.append({name, wrongTries});
+            if (!this->answers.isEmpty()) answer(this->answers.takeFirst());
+        });
+        this->lockState = lockState;
+        this->password = password;
+    }
+    // A copy of its own, as it's wiped.
+    void answer(const QString& given) {
+        QString text(given.constData(), given.size());
+        connection.answerPassword(text);
+    }
+    bool open(const TestProfile& profile) {
+        const auto error = connection.start(DeviceConnection::Mode::activeSync, profile.target(mobileHandheld), {}, local, local);
+        if (!error.isEmpty()) qCritical().noquote() << error;
+        mobile = std::make_unique<MobileSimulator>(19990);
+        mobile->lockState = lockState;
+        mobile->password = password;
+        return error.isEmpty();
+    }
+    bool waitForStop(int time = hangMs) { return until([&] { return stopped; }, time) && !connection.isOpen(); }
+
+ private:
+    uint32_t lockState;
+    QString password;
+};
+
+// Windows Mobile 5 takes the password from the computer, and the sync goes on after it.
+bool mobilePassword() {
+    using Asked = QList<QPair<QString, int>>;
+    TestProfile profile("Mobile password");
+    CHECK(!frondSync::ActiveSyncFilesFolder(profile.folder.toStdString(), true).empty());
+    {
+        LockedSession session(LockedSession::key, {"secret"});
+        CHECK(session.open(profile) && session.waitForStop() && succeeded());
+        CHECK(session.asked == Asked({{"Sam", 0}}) && session.passwordsClosed == 1 && !session.unlocks);
+        CHECK(session.mobile->rightPasswords == 1 && !session.mobile->wrongPasswords && session.mobile->folders == 1 && session.mobile->lists == 1);
+        CHECK(!session.connection.passwordCancelled() && session.partnerships == 1);
+    }
+    {
+        LockedSession session(LockedSession::key, {"wrong", "secret"});
+        CHECK(session.open(profile) && session.waitForStop() && succeeded());
+        CHECK(session.asked == Asked({{"Sam", 0}, {"Sam", 1}}));
+        CHECK(session.mobile->rightPasswords == 1 && session.mobile->wrongPasswords == 1 && session.mobile->folders == 1);
+    }
+    {
+        // One that's too long isn't sent, and is asked for again.
+        const QString longest(39, 'y');
+        LockedSession session(LockedSession::key, {longest + 'y', longest}, longest);
+        CHECK(session.open(profile) && session.waitForStop() && succeeded());
+        CHECK(session.asked == Asked({{"Sam", 0}, {"Sam", 0}}) && session.mobile->rightPasswords == 1 && !session.mobile->wrongPasswords);
+    }
+    for (const bool afterWrong : {false, true}) {
+        LockedSession session(LockedSession::key, afterWrong ? QStringList{"wrong", ""} : QStringList{""});
+        CHECK(session.open(profile) && session.waitForStop() && failed() && session.connection.passwordCancelled());
+        CHECK(session.asked.size() == 1 + afterWrong && !session.mobile->rightPasswords && session.mobile->wrongPasswords == afterWrong);
+        CHECK(session.mobile->unread().isEmpty() && !session.mobile->versions);
+    }
+    // Disconnect while the question is open, and while the handheld checks an answer.
+    for (const bool sent : {false, true}) {
+        LockedSession session(LockedSession::key, sent ? QStringList{"secret"} : QStringList{});
+        CHECK(session.open(profile));
+        session.mobile->muteReply = true;
+        CHECK(until([&] { return session.stopped || (sent ? session.mobile->rightPasswords : session.asked.size()) == 1; }) && !session.stopped);
+        CHECK(!session.connection.syncing() && session.connection.checkingPassword() == sent);
+        session.connection.requestStop();
+        CHECK(session.waitForStop(stopMs) && failed() && !session.connection.passwordCancelled() && session.passwordsClosed == 1);
+        session.answer("secret");
+        CHECK(session.mobile->rightPasswords == sent && session.mobile->unread().isEmpty());
+    }
+    return true;
+}
+
+// Windows Mobile 6 only takes it on its own screen.
+bool mobileUnlock() {
+    TestProfile profile("Mobile unlock");
+    CHECK(!frondSync::ActiveSyncFilesFolder(profile.folder.toStdString(), true).empty());
+    enum { unlocked, refused, cancelled, stopping };
+    for (const int how : {unlocked, refused, cancelled, stopping}) {
+        LockedSession session(UINT32_MAX, {});
+        CHECK(session.open(profile) && until([&] { return session.stopped || (session.unlocks && session.mobile->unlockScreens); }) && !session.stopped);
+        CHECK(!until([&] { return session.stopped || session.unlocksEnded; }, 300) && !session.connection.syncing());
+        if (how == unlocked) session.mobile->unlock();
+        else if (how == refused) session.mobile->unlock(false);
+        else if (how == cancelled) session.connection.cancelUnlock();
+        else session.connection.stop();
+        CHECK(session.waitForStop(how == unlocked ? hangMs : stopMs) && session.unlocks == 1 && session.unlocksEnded == 1);
+        CHECK(succeeded() == (how == unlocked) && session.connection.passwordCancelled() == (how == cancelled));
+        CHECK(session.mobile->unlockScreens == 1 && session.asked.isEmpty() && session.mobile->folders == (how == unlocked));
+        if (how == refused) CHECK(status().message == "The handheld wasn't unlocked. Connect it again.");
+        if (how == cancelled) CHECK(status().message == "Sync cancelled." && session.mobile->unread().isEmpty());
+        // Too late, and the next connection starts clean.
+        session.connection.cancelUnlock();
+        CHECK(session.connection.passwordCancelled() == (how == cancelled));
+    }
+    return true;
+}
+
+// A handheld that starts over leaves its old connections open. Its new one ends the session and gets nothing from it.
+bool mobileRestart() {
+    TestProfile profile("Mobile restart");
+    {
+        // Before the first one has said anything.
+        LockedSession session(0, {});
+        CHECK(session.connection.start(DeviceConnection::Mode::activeSync, profile.target(mobileHandheld), {}, local, local).isEmpty());
+        QTcpSocket first, second;
+        first.connectToHost(local, 19990);
+        CHECK(until([&] { return session.connection.answered(); }));
+        second.connectToHost(local, 19990);
+        CHECK(session.waitForStop(stopMs) && failed() && session.lastStatus == "The handheld disconnected.");
+        CHECK(until([&] { return second.state() == QAbstractSocket::UnconnectedState; }, stopMs) && second.readAll().isEmpty());
+    }
+    enum { question, answering, checking, unlocking, syncing };
+    for (const int when : {question, answering, checking, unlocking, syncing}) {
+        LockedSession session(when == unlocking ? UINT32_MAX : when == syncing ? 0 : LockedSession::key,
+                              when == checking ? QStringList{"secret"} : QStringList{});
+        session.partnership = false;
+        CHECK(session.open(profile));
+        session.mobile->muteReply = true;
+        CHECK(until([&] {
+            return session.stopped || (when == checking ? session.mobile->rightPasswords : when == unlocking ? session.unlocks
+                                       : when == syncing ? session.partnerships : int(session.asked.size()));
+        }) && !session.stopped);
+        QTcpSocket fresh;
+        fresh.connectToHost(local, 19990);
+        if (when == answering) {
+            // The answer comes before the new connection has been looked at.
+            CHECK(fresh.waitForConnected(stopMs));
+            session.answer("secret");
+        }
+        CHECK(session.waitForStop(stopMs) && failed() && session.lastStatus == "The handheld disconnected.");
+        CHECK(until([&] { return fresh.state() == QAbstractSocket::UnconnectedState; }, stopMs) && fresh.readAll().isEmpty());
+        CHECK(session.passwordsClosed == (when <= checking) && session.unlocksEnded == (when == unlocking));
+        CHECK(!session.connection.passwordCancelled() && session.asked.size() == (when <= checking));
+        session.answer("secret");
+        if (when == question) CHECK(!session.mobile->rightPasswords);
+        CHECK(!session.connection.isOpen() && session.mobile->control.state() != QAbstractSocket::ConnectingState);
+    }
+    return true;
+}
+
 #ifdef FRONDLY_POCKET_PC
 // A write of a multiple of 64 bytes never goes out, nothing is lost and only flags are added.
 bool pocketPcWrites() {
@@ -493,21 +659,31 @@ bool pocketPcChoice() {
         CHECK(usb.add("3-4", {}, "ttyUSB2", "2016"));
         const auto ports = pocketPcPorts(usb.folder.path());
         CHECK(ports.size() == 2);
-        const auto found = choosePocketPc(ports, {}, problem);
+        const auto found = choosePocketPc(ports, {}, false, problem);
         CHECK(found && !found->newer && found->socket == "3-3.2" && found->path == (swapped ? "/dev/ttyUSB0" : "/dev/ttyUSB1"));
-        CHECK(choosePocketPc(ports, "3-3.2", problem));
+        CHECK(choosePocketPc(ports, "3-3.2", false, problem));
         // The newer one is never taken, even in the saved port.
-        CHECK(!choosePocketPc(ports, "3-1", problem) && !problem.isEmpty());
+        CHECK(!choosePocketPc(ports, "3-1", false, problem) && problem.contains("newer Windows Mobile"));
+        // And the other way round.
+        const auto mobile = choosePocketPc(ports, {}, true, problem);
+        CHECK(mobile && mobile->newer && mobile->socket == "3-1" && mobile->path == (swapped ? "/dev/ttyUSB1" : "/dev/ttyUSB0"));
+        CHECK(choosePocketPc(ports, "3-1", true, problem) && problem.isEmpty());
+        CHECK(!choosePocketPc(ports, "3-3.2", true, problem) && problem.endsWith("Add it as Pocket PC 2003."));
+        CHECK(!choosePocketPc(ports, "3-9", true, problem) && problem.startsWith("The handheld isn't in USB port 3-9."));
     }
     UsbTree newer;
     CHECK(newer.add("3-1", serial, "ttyUSB0"));
-    CHECK(!choosePocketPc(pocketPcPorts(newer.folder.path()), {}, problem) && problem.contains("newer Windows Mobile"));
+    CHECK(!choosePocketPc(pocketPcPorts(newer.folder.path()), {}, false, problem) && problem.contains("newer Windows Mobile"));
     UsbTree two;
     CHECK(two.add("3-1", {}, "ttyUSB0") && two.add("3-2", {}, "ttyUSB1"));
     const auto ports = pocketPcPorts(two.folder.path());
-    CHECK(!choosePocketPc(ports, {}, problem) && problem.startsWith("More than one"));
-    CHECK(choosePocketPc(ports, "3-2", problem) && choosePocketPc(ports, "3-2", problem)->path == "/dev/ttyUSB1");
-    CHECK(!choosePocketPc({}, {}, problem) && problem.startsWith("No older Pocket PC"));
+    CHECK(!choosePocketPc(ports, {}, false, problem) && problem.startsWith("More than one"));
+    CHECK(choosePocketPc(ports, "3-2", false, problem) && choosePocketPc(ports, "3-2", false, problem)->path == "/dev/ttyUSB1");
+    CHECK(!choosePocketPc({}, {}, false, problem) && problem.startsWith("No older Pocket PC"));
+    CHECK(!choosePocketPc({}, {}, true, problem) && problem.startsWith("No Windows Mobile handheld"));
+    UsbTree both;
+    CHECK(both.add("3-1", serial, "ttyUSB0") && both.add("3-2", serial, "ttyUSB1"));
+    CHECK(!choosePocketPc(pocketPcPorts(both.folder.path()), {}, true, problem) && problem.startsWith("More than one Windows Mobile handheld"));
     return true;
 }
 
@@ -551,10 +727,24 @@ constexpr int pingMs = 60000;
 
 struct PocketPcSession : Session {
     PocketPcSimulator device;
+    DeviceConnection::Mode mode{DeviceConnection::Mode::pocketPc};
+    bool sendMemos{false};
+    int partnerships{0};                    // times the partnership question came
+    int unasked{0};                         // changes on the handheld before it came
+    std::optional<bool> partnership{false};  // the answer to it, or none to leave it open
+    PocketPcSession() {
+        QObject::connect(&connection, &DeviceConnection::partnershipRequested, [this] {
+            ++partnerships;
+            unasked = device.changes;
+            if (partnership) frondSync::SyncManager::Get().AnswerPartnership(*partnership);
+        });
+    }
     bool open(const TestProfile& profile, const Handheld& expected = pocketPc) {
         stopped = false;
         connection.setPocketPcOpen(device.opener());
-        const auto error = connection.start(DeviceConnection::Mode::pocketPc, profile.target(expected), {}, {}, {});
+        auto target = profile.target(expected);
+        target.sendMemos = sendMemos;
+        const auto error = connection.start(mode, target, {}, {}, {});
         if (!error.isEmpty()) qCritical().noquote() << error;
         return error.isEmpty();
     }
@@ -675,6 +865,18 @@ bool pocketPcPasswordReuse() {
         session.answer("changed");
         CHECK(session.waitForStop() && succeeded() && session.device.wrongPasswords == 1);
     }
+    {
+        // A newer handheld never gets the answer again by itself. The older one stands in for it.
+        PasswordSession session({"secret"});
+        session.mode = DeviceConnection::Mode::windowsMobileUsb;
+        session.connection.setHandheldKind(handheldKind(false));
+        session.device.refuse990 = true;
+        CHECK(session.open(profile) && until([&] { return session.stopped || session.asked.size() == 2; }, pingMs) && !session.stopped);
+        CHECK(session.asked[1].wrongTries == 0 && session.device.rightPasswords == 1 && session.device.greetings == 2);
+        session.device.refuse990 = false;
+        session.answer("secret");
+        CHECK(session.waitForStop() && succeeded() && !session.device.wrongPasswords);
+    }
     // Started over before it said whether the password was right, on the first connection and on port 990.
     for (const int password : {1, 2}) {
         PasswordSession session({"secret"});
@@ -737,14 +939,13 @@ bool pocketPcFiles() {
     PocketPcSession session;
     const QString there = "\\My Documents\\Frond Sync\\";
     session.device.store(there + "from handheld.txt", "Hello");
-    int partnership = 0;
-    QObject::connect(&session.connection, &DeviceConnection::partnershipRequested, [&] { ++partnership; });
     for (const int link : {1, 2}) {
         session.device.writes = 0;
         CHECK(session.open(profile) && !session.connection.syncing());
         CHECK(until([&] { return session.stopped; }));
         if (!succeeded()) qCritical("%s", status().message.c_str());
-        CHECK(succeeded() && !partnership && !session.questions && session.connection.leftOut().isEmpty());
+        CHECK(succeeded() && session.partnerships == link && !session.questions && session.connection.leftOut().isEmpty());
+        CHECK(QString::fromStdString(status().message).contains("Connected as a guest.") && session.device.storedRegistry().isEmpty());
         CHECK(session.device.greetings == link && session.device.hangUps == link && session.device.turnedAway == link);
         CHECK((link == 1) == (session.device.writes > 0) && !session.device.unknown);
         const auto stored = session.device.stored();
@@ -753,6 +954,394 @@ bool pocketPcFiles() {
         QFile got(folder + "/from handheld.txt");
         CHECK(got.open(QIODevice::ReadOnly) && got.readAll() == "Hello");
     }
+    return true;
+}
+
+// Nothing is written before the answer. A guest gets no partnership, and one that is set up isn't asked about again.
+bool pocketPcPartnership() {
+    TestProfile profile("Pocket PC partnership");
+    // Files are synced after the question.
+    CHECK(!frondSync::ActiveSyncFilesFolder(profile.folder.toStdString(), true).empty());
+    {
+        // Records have tests of their own.
+        std::string error;
+        frondSync::SyncProfile store;
+        CHECK(store.Open(profile.folder.toStdString(), error));
+        for (const auto kind : {frondSync::PimKind::contacts, frondSync::PimKind::calendar, frondSync::PimKind::tasks, frondSync::PimKind::memos})
+            CHECK(store.SetPimAction(pocketPc.key.toStdString(), kind, frondSync::PimAction::skip, error));
+    }
+    const auto words = PocketPcSimulator::words;
+    const auto slot = [](int number) { return PocketPcSimulator::partners + QString("\\P%1\\").arg(number); };
+    const auto message = [] { return QString::fromStdString(status().message); };
+    // Another computer has the first slot.
+    QMap<QString, QByteArray> registry{{slot(1) + "PId", words({4, 77})}};
+    {
+        PocketPcSession session;
+        session.device.setRegistry(registry);
+        session.partnership.reset();
+        CHECK(session.open(profile) && until([&] { return session.partnerships || session.stopped; }));
+        CHECK(!until([&] { return session.stopped || session.device.changes; }, 500) && session.partnerships == 1);
+        session.connection.stop();
+        CHECK(failed() && !session.device.changes);
+    }
+    {
+        // The handheld starts over after the answer, which isn't kept for the new session.
+        PocketPcSession session;
+        session.device.setRegistry(registry);
+        const auto restart = QObject::connect(&session.connection, &DeviceConnection::partnershipRequested, [&] { session.device.recradle(); });
+        CHECK(session.open(profile) && until([&] { return session.partnerships == 1 || session.stopped; }));
+        QObject::disconnect(restart);
+        CHECK(until([&] { return session.stopped; }) && succeeded() && message().contains("Connected as a guest."));
+        CHECK(session.partnerships == 2 && session.device.greetings == 2 && session.device.storedRegistry() == registry);
+    }
+    PocketPcSession session;
+    session.device.setRegistry(registry);
+    session.partnership = true;
+    CHECK(session.open(profile) && until([&] { return session.stopped; }) && succeeded());
+    CHECK(session.partnerships == 1 && !session.unasked && message().contains("Desktop partnership verified."));
+    const auto paired = session.device.storedRegistry();
+    CHECK(paired.size() == 4 && paired.contains(slot(2) + "PId") && paired.contains(slot(2) + "PName"));
+    CHECK(paired.value(slot(1) + "PId") == words({4, 77}) && paired.value(PocketPcSimulator::partners + "\\PCur") == words({4, 2}));
+    CHECK(session.open(profile) && until([&] { return session.stopped; }) && succeeded());
+    CHECK(session.partnerships == 1 && message().contains("Desktop partnership verified.") && session.device.storedRegistry() == paired);
+    CHECK(session.connection.leftOut().isEmpty() && session.connection.upToDate());
+    // Both slots belong to others, so there's nothing to ask.
+    registry[slot(2) + "PId"] = words({4, 78});
+    session.device.setRegistry(registry);
+    CHECK(session.open(profile) && until([&] { return session.stopped; }) && succeeded());
+    CHECK(session.partnerships == 1 && message().count("Both partnerships") == 1 && session.device.storedRegistry() == registry);
+    CHECK(session.connection.leftOut() == "Both partnerships on the handheld belong to other computers. Delete one there to sync Pocket Outlook.");
+    CHECK(!session.connection.upToDate());
+    return true;
+}
+
+// The TIME_ZONE_INFORMATION of a handheld 5 hours behind UTC all year.
+const QByteArray handheldZone = PocketPcSimulator::words({300}) + QByteArray(168, '\0');
+
+// The handheld's zone, which an appointment is read and made with and which isn't sent.
+frondSync::RraValue appointmentZone() {
+    return *frondSync::RraZone(frondSync::AirSyncBase64({handheldZone.begin(), handheldZone.end()}));
+}
+
+// A record as the handheld has it, over what it had before.
+QByteArray handheldRecord(frondSync::PimKind kind, const std::map<std::string, std::string>& fields, const QByteArray& before = {}) {
+    using frondSync::PimKind;
+    frondSync::RraRecord record;
+    std::string error;
+    if (!before.isEmpty()) frondSync::DecodeRraRecord({before.begin(), before.end()}, record, error);
+    frondSync::PimRecord from;
+    from.kind = kind;
+    from.fields = fields;
+    if (kind == PimKind::calendar) record.values.push_back(appointmentZone());
+    (kind == PimKind::contacts ? frondSync::EditRraContact : kind == PimKind::tasks ? frondSync::EditRraTask : frondSync::EditRraAppointment)(record, from);
+    record.values.erase(std::remove_if(record.values.begin(), record.values.end(), [](const auto& value) { return value.id == frondSync::rraZoneId; }), record.values.end());
+    const auto bytes = frondSync::EncodeRraRecord(record);
+    return {reinterpret_cast<const char*>(bytes.data()), qsizetype(bytes.size())};
+}
+QByteArray handheldContact(const std::map<std::string, std::string>& fields, const QByteArray& before = {}) {
+    return handheldRecord(frondSync::PimKind::contacts, fields, before);
+}
+
+// "First Last, company" of each, sorted.
+QStringList names(const std::vector<frondSync::PimRecord>& contacts) {
+    QStringList all;
+    for (const auto& contact : contacts) {
+        const auto field = [&](const char* name) {
+            const auto at = contact.fields.find(name);
+            return at == contact.fields.end() ? QString{} : QString::fromStdString(at->second);
+        };
+        all += field("firstName") + ' ' + field("lastName") + ", " + field("company");
+    }
+    all.sort();
+    return all;
+}
+QStringList names(PocketPcSimulator& device) {
+    std::vector<frondSync::PimRecord> contacts;
+    for (const auto& data : device.storedRecords(PocketPcSimulator::contacts)) {
+        frondSync::RraRecord record;
+        std::string error;
+        contacts.emplace_back();
+        if (!frondSync::DecodeRraRecord({data.begin(), data.end()}, record, error)) return {QString::fromStdString(error)};
+        frondSync::ApplyRraContact(record, contacts.back());
+    }
+    return names(contacts);
+}
+
+// "Summary date start end" of appointments and "Summary due" of tasks, sorted.
+QStringList plans(const std::vector<frondSync::PimRecord>& records) {
+    QStringList all;
+    for (const auto& record : records) {
+        QStringList parts;
+        for (const auto* name : {"summary", "date", "startTime", "endTime", "dueDate"})
+            if (const auto at = record.fields.find(name); at != record.fields.end() && !at->second.empty()) parts += QString::fromStdString(at->second);
+        all += parts.join(' ');
+    }
+    all.sort();
+    return all;
+}
+QStringList plans(PocketPcSimulator& device, PocketPcSimulator::Type type) {
+    std::vector<frondSync::PimRecord> records;
+    for (const auto& data : device.storedRecords(type)) {
+        frondSync::RraRecord record;
+        std::string error;
+        records.emplace_back();
+        if (!frondSync::DecodeRraRecord({data.begin(), data.end()}, record, error)) return {QString::fromStdString(error)};
+        if (type == PocketPcSimulator::appointments) record.values.push_back(appointmentZone());
+        (type == PocketPcSimulator::tasks ? frondSync::ApplyRraTask : frondSync::ApplyRraAppointment)(record, records.back(), nullptr);
+    }
+    return plans(records);
+}
+
+struct OutlookSession : PocketPcSession {
+    TestProfile profile;
+    frondSync::SyncProfile store;
+    explicit OutlookSession(const std::string& name) : profile(name) {
+        std::string error;
+        if (!store.Open(profile.folder.toStdString(), error)) qFatal("%s", error.c_str());
+        partnership = true;
+    }
+    bool sync() {
+        const bool done = open(profile) && until([&] { return stopped; });
+        if (done && !succeeded()) qWarning("%s", status().message.c_str());
+        return done && succeeded();
+    }
+    frondSync::PimRecord save(frondSync::PimKind kind, const std::map<std::string, std::string>& fields, frondSync::PimRecord record = {}) {
+        std::string error;
+        record.kind = kind;
+        for (const auto& [name, value] : fields) record.fields[name] = value;
+        if (!store.SavePimRecord(record, error)) qFatal("%s", error.c_str());
+        return record;
+    }
+    std::vector<frondSync::PimRecord> contacts() { return store.PimRecords(frondSync::PimKind::contacts); }
+    std::optional<frondSync::PimRecord> contact(const std::string& lastName) {
+        for (const auto& each : contacts())
+            if (const auto at = each.fields.find("lastName"); at != each.fields.end() && at->second == lastName) return each;
+        return {};
+    }
+    static bool says(const char* text) { return status().message.find(text) != std::string::npos; }
+    bool logged(const QString& text) {
+        for (const auto& entry : store.LogEntries({}))
+            if (QString::fromStdString(entry.text).contains(text)) return true;
+        return false;
+    }
+};
+
+// Contacts go both ways with a partnership. A guest gets none, and the profile's own memos stay as they are.
+bool pocketPcContacts() {
+    using frondSync::PimKind;
+    OutlookSession session("Pocket PC contacts");
+    auto& device = session.device;
+    const auto rene = device.addRecord(PocketPcSimulator::contacts, handheldContact({{"firstName", "René"}, {"lastName", "Côté"}, {"company", "Garage"}}));
+    session.save(PimKind::contacts, {{"firstName", "Zoë"}, {"lastName", "Made"}, {"company", "Bakery"}});
+    const auto memo = session.save(PimKind::memos, {{"text", "Shovel"}});
+
+    session.partnership = false;
+    CHECK(session.sync() && !device.replications && session.contacts().size() == 1 && device.storedRecords(PocketPcSimulator::contacts).size() == 1);
+
+    session.partnership = true;
+    const QStringList both{"René Côté, Garage", "Zoë Made, Bakery"};
+    CHECK(session.sync() && session.says("1 to the device, 1 from it, 0 deleted"));
+    CHECK(names(session.contacts()) == both && names(device) == both && session.connection.leftOut().isEmpty());
+
+    // Nothing has changed since.
+    const auto writes = device.recordWrites.load();
+    const auto before = device.storedRecords(PocketPcSimulator::contacts);
+    const auto had = session.contacts();
+    CHECK(session.sync() && session.says("0 to the device, 0 from it, 0 deleted"));
+    CHECK(device.recordWrites == writes && device.storedRecords(PocketPcSimulator::contacts) == before);
+    const auto now = session.contacts();
+    CHECK(std::equal(now.begin(), now.end(), had.begin(), had.end(), [](const auto& a, const auto& b) {
+        return a.id == b.id && a.revision == b.revision && a.fields == b.fields;
+    }));
+
+    // Changed on each side.
+    device.changeRecord(PocketPcSimulator::contacts, rene, handheldContact({{"firstName", "René"}, {"lastName", "Côté"}, {"company", "Shipyard"}}, before.value(rene)));
+    session.save(PimKind::contacts, {{"company", "Library"}}, *session.contact("Made"));
+    const QStringList changed{"René Côté, Shipyard", "Zoë Made, Library"};
+    CHECK(session.sync() && session.says("1 to the device, 1 from it, 0 deleted"));
+    CHECK(names(session.contacts()) == changed && names(device) == changed);
+
+    // Deleted on each side.
+    std::string error;
+    const auto made = *session.contact("Made");
+    CHECK(session.store.DeletePimRecord(made.id, made.revision, error));
+    device.removeRecord(PocketPcSimulator::contacts, rene);
+    device.addRecord(PocketPcSimulator::contacts, handheldContact({{"firstName", "Ann"}, {"lastName", "Stays"}}));
+    CHECK(session.sync() && session.says("0 to the device, 1 from it, 2 deleted"));
+    CHECK(names(session.contacts()) == QStringList{"Ann Stays, "} && names(device) == names(session.contacts()) && device.recordDeletes == 1);
+
+    CHECK(!device.unknown && session.partnerships == 2);
+    const auto kept = session.store.FindPimRecord(memo.id);
+    CHECK(kept && !kept->deleted && kept->revision == memo.revision && kept->fields == memo.fields);
+    return true;
+}
+
+// The calendar and tasks go both ways with the contacts, over one pair of connections.
+bool pocketPcCalendarAndTasks() {
+    using frondSync::PimKind;
+    using Simulator = PocketPcSimulator;
+    OutlookSession session("Pocket PC calendar and tasks");
+    auto& device = session.device;
+    device.setRegistry({{"Time\\TimeZoneInformation", Simulator::words({3}) + handheldZone}});
+    const auto dentist = device.addRecord(Simulator::appointments, handheldRecord(PimKind::calendar,
+        {{"summary", "Dentist"}, {"date", "2027-01-15"}, {"startTime", "10:00"}, {"endTime", "11:00"}}));
+    const auto shovel = device.addRecord(Simulator::tasks, handheldRecord(PimKind::tasks, {{"summary", "Shovel"}, {"dueDate", "2027-01-16"}}));
+    device.addRecord(Simulator::contacts, handheldContact({{"lastName", "Côté"}}));
+    auto meeting = session.save(PimKind::calendar, {{"summary", "Meeting"}, {"date", "2027-01-18"}, {"startTime", "20:00"}, {"endTime", "21:30"}});
+    auto sweep = session.save(PimKind::tasks, {{"summary", "Sweep"}, {"dueDate", "2027-01-19"}});
+    const auto calendar = [&] { return plans(session.store.PimRecords(PimKind::calendar)); };
+    const auto tasks = [&] { return plans(session.store.PimRecords(PimKind::tasks)); };
+    const auto same = [&] { return calendar() == plans(device, Simulator::appointments) && tasks() == plans(device, Simulator::tasks); };
+
+    CHECK(session.sync() && session.says("2 to the device, 3 from it, 0 deleted") && device.replications == 1);
+    CHECK(session.connection.leftOut().isEmpty() && session.connection.upToDate());
+    CHECK(calendar() == QStringList({"Dentist 2027-01-15 10:00 11:00", "Meeting 2027-01-18 20:00 21:30"}));
+    CHECK(tasks() == QStringList({"Shovel 2027-01-16", "Sweep 2027-01-19"}) && same());
+
+    const auto writes = device.recordWrites.load();
+    CHECK(session.sync() && session.says("0 to the device, 0 from it, 0 deleted") && device.recordWrites == writes && same());
+
+    // Changed on each side, and one task on both.
+    device.changeRecord(Simulator::appointments, dentist, handheldRecord(PimKind::calendar,
+        {{"summary", "Dentist"}, {"date", "2027-01-15"}, {"startTime", "13:00"}, {"endTime", "14:00"}}, device.storedRecords(Simulator::appointments)[dentist]));
+    device.changeRecord(Simulator::tasks, shovel, handheldRecord(PimKind::tasks,
+        {{"summary", "Shovel there"}, {"dueDate", "2027-01-16"}}, device.storedRecords(Simulator::tasks)[shovel]));
+    meeting = session.save(PimKind::calendar, {{"startTime", "19:00"}}, *session.store.FindPimRecord(meeting.id));
+    sweep = session.save(PimKind::tasks, {{"dueDate", "2027-01-20"}}, *session.store.FindPimRecord(sweep.id));
+    for (const auto& each : session.store.PimRecords(PimKind::tasks))
+        if (each.id != sweep.id) session.save(PimKind::tasks, {{"summary", "Shovel here"}}, each);
+    CHECK(session.sync() && session.says("1 conflicts kept as copies") && session.connection.leftOut().isEmpty());
+    CHECK(calendar() == QStringList({"Dentist 2027-01-15 13:00 14:00", "Meeting 2027-01-18 19:00 21:30"}));
+    CHECK(tasks() == QStringList({"Shovel here 2027-01-16", "Shovel there 2027-01-16", "Sweep 2027-01-20"}) && same());
+
+    // Deleted on each side.
+    std::string error;
+    meeting = *session.store.FindPimRecord(meeting.id);
+    CHECK(session.store.DeletePimRecord(meeting.id, meeting.revision, error));
+    device.removeRecord(Simulator::tasks, shovel);
+    CHECK(session.sync() && session.says("0 to the device, 0 from it, 2 deleted") && device.recordDeletes == 1);
+    CHECK(calendar() == QStringList{"Dentist 2027-01-15 13:00 14:00"} && tasks() == QStringList({"Shovel there 2027-01-16", "Sweep 2027-01-20"}) && same());
+
+    // One kind the handheld doesn't have doesn't stop the others.
+    device.noTasks = true;
+    session.save(PimKind::calendar, {{"summary", "Holiday"}, {"date", "2027-02-15"}});
+    CHECK(session.sync() && session.connection.leftOut() == "Pocket Outlook sync failed: The handheld doesn't sync tasks.");
+    CHECK(!session.connection.upToDate() && session.logged("Pocket Outlook synced: 1 to the device, 0 from it, 0 deleted."));
+    CHECK(session.logged("Tasks: The handheld doesn't sync tasks.") && plans(device, Simulator::appointments) == calendar() && !device.unknown);
+    return true;
+}
+
+// A note as the handheld has it.
+QByteArray handheldNote(const std::string& text, const std::string& folder) {
+    frondSync::RraRecord note;
+    frondSync::PimRecord memo;
+    memo.kind = frondSync::PimKind::memos;
+    memo.fields = {{"text", text}};
+    memo.category = folder;
+    frondSync::EditRraNote(note, memo);
+    frondSync::NameRraNote(note, note, [](const std::string&) { return false; }, false);
+    std::string why;
+    const auto bytes = frondSync::WriteRraNote(note, why);
+    if (!bytes) qFatal("%s", why.c_str());
+    return PocketPcSimulator::storedNote({reinterpret_cast<const char*>(bytes->data()), qsizetype(bytes->size())});
+}
+// "folder: text" of each, sorted.
+QStringList memos(const std::vector<frondSync::PimRecord>& records) {
+    QStringList all;
+    for (const auto& memo : records) all += QString::fromStdString(memo.category + ": " + memo.fields.at("text"));
+    all.sort();
+    return all;
+}
+QStringList memos(PocketPcSimulator& device) {
+    std::vector<frondSync::PimRecord> all;
+    for (const auto& data : device.storedRecords(PocketPcSimulator::notes)) {
+        bool unknown = false;
+        const auto note = frondSync::ReadRraNote({1, {data.begin(), data.end()}}, unknown);
+        if (!note || unknown) return {"unreadable"};
+        all.emplace_back();
+        frondSync::ApplyRraNote(*note, all.back());
+    }
+    return memos(all);
+}
+
+// Notes from the handheld sync both ways. The profile's own memos go when they're chosen, and what stays isn't a failure.
+bool pocketPcMemos() {
+    using frondSync::PimKind;
+    OutlookSession session("Pocket PC memos");
+    auto& device = session.device;
+    const auto here = [&] { return memos(session.store.PimRecords(PimKind::memos)); };
+    device.addRecord(PocketPcSimulator::notes, handheldNote("Milk", "Business"));
+    session.save(PimKind::memos, {{"text", "Shovel"}});
+    const QStringList both{": Shovel", "Business: Milk"};
+    for (const char* counts : {"0 to the device, 1 from it, 0 deleted.", "0 to the device, 0 from it, 0 deleted."}) {
+        CHECK(session.sync() && session.says((std::string(counts) + " Memos that stay in the profile: 1.").c_str()));
+        CHECK(frondSync::SyncManager::Get().Options().sendMemos == false && here() == both && memos(device) == QStringList{"Business: Milk"});
+        CHECK(session.connection.leftOut().isEmpty() && session.connection.upToDate());
+    }
+    // Beside something that was skipped it's told once.
+    const auto large = session.save(PimKind::contacts, {{"lastName", "Large"}, {"note", std::string(70000, 'x')}});
+    CHECK(session.sync() && session.connection.leftOut() ==
+          "Pocket Outlook synced: 0 to the device, 0 from it, 0 deleted, 1 skipped. Memos that stay in the profile: 1.");
+    std::string error;
+    CHECK(session.store.DeletePimRecord(large.id, large.revision, error));
+
+    session.sendMemos = true;
+    CHECK(session.sync() && session.says("1 to the device, 0 from it, 0 deleted.") && !session.says("stay in the profile"));
+    CHECK(frondSync::SyncManager::Get().Options().sendMemos == true && here() == both && memos(device) == both);
+
+    // One with letters that Notes can't store stays here, and the sync is still complete.
+    const auto letters = session.save(PimKind::memos, {{"text", "\u041b\u043e\u043f\u0430\u0442\u0430"}});
+    CHECK(session.sync() && session.says("0 to the device, 0 from it, 0 deleted. Memos that stay in the profile: 1."));
+    CHECK(session.connection.leftOut().isEmpty() && session.connection.upToDate() && memos(device) == both);
+    CHECK(session.store.DeletePimRecord(letters.id, letters.revision, error));
+
+    // The one that went keeps syncing.
+    session.sendMemos = false;
+    for (const auto& each : session.store.PimRecords(PimKind::memos))
+        session.save(PimKind::memos, {{"text", each.fields.at("text") + " here"}}, each);
+    CHECK(session.sync() && session.says("2 to the device, 0 from it, 0 deleted.") && !session.says("stay in the profile"));
+    CHECK(here() == QStringList({": Shovel here", "Business: Milk here"}) && memos(device) == here() && !device.unknown);
+
+    // Other kinds of handheld aren't told either way.
+    session.connection.start(DeviceConnection::Mode::activeSync, session.profile.target(mobileHandheld), {}, local, local);
+    CHECK(!frondSync::SyncManager::Get().Options().sendMemos);
+    session.connection.stop();
+    return true;
+}
+
+// What a sync left for later or couldn't send is told whole, in the result and the log.
+bool pocketPcContactProblems() {
+    using frondSync::PimKind;
+    OutlookSession session("Pocket PC contact problems");
+    auto& device = session.device;
+    session.save(PimKind::contacts, {{"lastName", "Made"}});
+    CHECK(session.sync() && device.storedRecords(PocketPcSimulator::contacts).size() == 1);
+
+    std::string error;
+    const auto made = *session.contact("Made");
+    CHECK(session.store.DeletePimRecord(made.id, made.revision, error));
+    device.cutOnDelete = true;
+    CHECK(session.open(session.profile) && until([&] { return session.stopped; }) && failed() && device.storedRecords(PocketPcSimulator::contacts).size() == 1);
+    device.cutOnDelete = false;
+    const QString cut = "Pocket Outlook synced: 0 to the device, 0 from it, 0 deleted. "
+                        "The last sync was cut off, so deletes wait for the next one, sync again to finish.";
+    CHECK(session.sync() && session.connection.leftOut() == cut && !session.connection.upToDate() && session.logged(cut));
+    CHECK(session.says(cut.toUtf8().constData()) && device.storedRecords(PocketPcSimulator::contacts).size() == 1);
+    CHECK(session.sync() && session.connection.leftOut().isEmpty() && session.connection.upToDate() && device.storedRecords(PocketPcSimulator::contacts).isEmpty());
+
+    session.save(PimKind::contacts, {{"firstName", "Large"}, {"lastName", "Note"}, {"note", std::string(70000, 'x')}});
+    const QString skipped = "Pocket Outlook synced: 0 to the device, 0 from it, 0 deleted, 1 skipped.";
+    CHECK(session.sync() && session.connection.leftOut() == skipped && session.logged(skipped) && device.storedRecords(PocketPcSimulator::contacts).isEmpty());
+    CHECK(session.logged("\"Large\" can't go to the handheld.") && session.contact("Note"));
+
+    // A partner slot that can't be read: files still sync, as a guest.
+    auto registry = device.storedRegistry();
+    const auto id = PocketPcSimulator::partners + "\\P1\\PId";
+    CHECK(registry.contains(id));
+    registry[id] = PocketPcSimulator::words({4}) + "ab";
+    device.setRegistry(registry);
+    const QString unread = "Couldn't read the handheld's partnerships (P1\\PId, 2 bytes).";
+    CHECK(session.sync() && session.connection.leftOut() == unread && session.logged(unread) && device.storedRegistry() == registry);
     return true;
 }
 
@@ -937,6 +1526,278 @@ bool pocketPcRestart() {
     CHECK(!session.stopped && session.closed == 1 && session.device.greetings == 2 && !opened);
     session.connection.answerHandheld(true);
     CHECK(until([&] { return session.stopped; }) && succeeded() && session.device.hangUps == 1);
+    return true;
+}
+
+// Stands in for Frond's link. It stays in one state until it's lost.
+struct StillLink : HandheldLink {
+    State state;
+    explicit StillLink(State state) : state(state) {}
+    void FromDevice(const uint8_t*, size_t, uint64_t) override {}
+    size_t ToDevice(uint8_t*, size_t, uint64_t) override { return 0; }
+    bool PasswordOnWire() const override { return false; }
+    void Service(uint64_t) override {}
+    void Lost() override { state = State::closed; }
+    State GetState() const override { return state; }
+};
+
+// A newer handheld on a cable that doesn't answer gets its port opened once more with a new session and link.
+bool windowsMobileGreeting() {
+    CHECK(handheldKind(true).greetingMs == 15000 && handheldKind(true).cutGreetingMs == 60000 && !handheldKind(false).greetingMs);
+    CHECK(handheldKind(true).wokenGreetingMs == 75000 && !handheldKind(false).wokenGreetingMs);
+    TestProfile profile("Windows Mobile greeting");
+    const auto mode = DeviceConnection::Mode::windowsMobileUsb;
+    using State = HandheldLink::State;
+    const QString unplug = "The handheld didn't answer. Unplug the cable, plug it back in and connect again.";
+    std::atomic<int> opened{0}, links{0};
+    std::vector<std::shared_ptr<frondSync::ActiveSyncSession>> sessions;
+    std::atomic<int> port{-1};
+    std::atomic<bool> closedBefore{true};
+    PocketPcSimulator device;
+    device.silent = true;
+    const auto kind = [&](State state, int time) {
+        HandheldKind kind = handheldKind(true);
+        kind.session = [&, make = kind.session] { return sessions.emplace_back(make()); };
+        kind.link = [&, state](const auto& session) {
+            if (session == sessions.back()) ++links;
+            return std::make_unique<StillLink>(state);
+        };
+        kind.greetingMs = time;
+        return kind;
+    };
+    const auto start = [&](DeviceConnection& connection, const HandheldKind& kind) {
+        opened = links = 0;
+        sessions.clear();
+        connection.setHandheldKind(kind);
+        connection.setPocketPcOpen([&](const PocketPcStop& stop) {
+            if (++opened > 1) closedBefore = closedBefore && fcntl(port, F_GETFD) < 0;
+            const auto files = device.open(stop);
+            port = files.port;
+            return files;
+        });
+        return connection.start(mode, profile.target(mobileHandheld), {}, {}, {}).isEmpty();
+    };
+    {
+        Session session;
+        QElapsedTimer time;
+        time.start();
+        CHECK(start(session.connection, kind(State::waiting, 300)) && until([&] { return session.stopped; }));
+        CHECK(failed() && QString::fromStdString(status().message) == unplug && !session.connection.isOpen());
+        CHECK(opened == 2 && links == 2 && sessions.size() == 2 && sessions[0] != sessions[1] && closedBefore);
+        CHECK(time.elapsed() >= 600 && !session.connection.answered());
+        // Each start gets its own second try.
+        session.stopped = false;
+        CHECK(start(session.connection, kind(State::waiting, 50)) && until([&] { return session.stopped; }) && opened == 2 && closedBefore);
+    }
+    {
+        // Only a missing greeting counts.
+        Session session;
+        CHECK(start(session.connection, kind(State::negotiating, 50)));
+        CHECK(!until([&] { return session.stopped; }, 500) && opened == 1 && session.connection.isOpen());
+        session.connection.requestStop();
+        CHECK(until([&] { return session.stopped; }, stopMs) && status().message == "Sync cancelled.");
+    }
+    {
+        // Stopped during the second try.
+        Session session;
+        CHECK(start(session.connection, kind(State::waiting, 1000)) && until([&] { return session.stopped || links == 2; }) && !session.stopped);
+        session.connection.requestStop();
+        CHECK(until([&] { return session.stopped; }, stopMs) && status().message == "Sync cancelled." && opened == 2);
+    }
+    // An older one can take as long as it likes.
+    PocketPcSession older;
+    older.device.silent = true;
+    CHECK(older.open(profile) && !until([&] { return older.stopped; }, 500));
+    return true;
+}
+
+// The simulator is an older handheld, so its session and link stand in for the newer ones.
+bool windowsMobileCable() {
+    TestProfile profile("Windows Mobile cable");
+    {
+        // Frond's link for the newer ones takes CLIENT and PPP, and turns the older one's connection away.
+        PocketPcSession session;
+        session.mode = DeviceConnection::Mode::windowsMobileUsb;
+        CHECK(session.open(profile) && until([&] { return session.stopped; }) && failed());
+        CHECK(session.device.greetings == 1 && session.device.turnedAway == 1 && session.device.hangUps == 1 && !session.connection.answered());
+    }
+    {
+        // Only the connection after a cut one gets the longer time.
+        PocketPcSession session;
+        session.mode = DeviceConnection::Mode::windowsMobileUsb;
+        auto kind = handheldKind(false);
+        kind.greetingMs = 200;
+        kind.cutGreetingMs = 2000;
+        session.connection.setHandheldKind(kind);
+        const auto unanswered = [&] {
+            session.device.silent = true;
+            QElapsedTimer time;
+            time.start();
+            const bool ended = session.open(profile) && until([&] { return session.stopped; }) && failed();
+            session.device.silent = false;
+            return ended ? time.elapsed() : -1;
+        };
+        CHECK(session.open(profile) && until([&] { return session.stopped; }) && succeeded() && session.device.hangUps == 1);
+        const auto clean = unanswered();
+        CHECK(clean >= 400 && clean < 2000);
+        session.partnership.reset();
+        const int before = session.partnerships;
+        CHECK(session.open(profile) && until([&] { return session.stopped || session.partnerships > before; }) && !session.stopped);
+        session.device.unplug();
+        CHECK(until([&] { return session.stopped; }));
+        CHECK(unanswered() >= 2200);
+        const auto after = unanswered();
+        CHECK(after >= 400 && after < 2000);
+    }
+    {
+        // It answers the second time. The first handheld is asked about.
+        PocketPcSession session;
+        session.mode = DeviceConnection::Mode::windowsMobileUsb;
+        auto kind = handheldKind(false);
+        kind.greetingMs = 500;
+        session.connection.setHandheldKind(kind);
+        std::atomic<int> opened{0};
+        session.connection.setPocketPcOpen([&](const PocketPcStop& stop) {
+            session.device.silent = ++opened == 1;
+            return session.device.open(stop);
+        });
+        CHECK(session.connection.start(session.mode, profile.target({}), {}, {}, {}).isEmpty());
+        CHECK(until([&] { return session.stopped || session.questions == 1; }) && !session.stopped && opened == 2);
+        CHECK(session.expected.key.isEmpty() && session.connected.key == pocketPc.key && session.connection.answered());
+        session.connection.answerHandheld(true);
+        CHECK(until([&] { return session.stopped; }) && succeeded() && session.partnerships == 1 && opened == 2);
+    }
+    // The link stays open for OneNote, until it's stopped or the handheld goes.
+    for (const bool unplug : {false, true}) {
+        PocketPcSession session;
+        session.mode = DeviceConnection::Mode::windowsMobileUsb;
+        session.connection.setHandheldKind(handheldKind(false));
+        session.connection.setKeepOpen(true);
+        CHECK(session.open(profile) && until([&] { return session.stopped || session.connection.kept(); }) && !session.stopped && succeeded());
+        CHECK(session.connection.keptHandheld() && !until([&] { return session.stopped; }, 300) && !session.connection.syncing());
+        if (unplug) session.device.unplug();
+        else session.connection.requestStop();
+        CHECK(until([&] { return session.stopped; }) && succeeded() && !session.connection.kept() && !session.connection.isOpen());
+        CHECK(session.device.hangUps == !unplug && session.device.greetings == 1);
+    }
+    return true;
+}
+// The computer's side of openPocketPc() for one newer handheld in USB port 3-1, with a simulated handheld behind it.
+struct SimulatedComputer {
+    PocketPcSimulator& device;
+    QTemporaryFile usb;      // stands in for the USB device, so it can be locked
+    int usbError{0};         // what opening it fails with, or zero
+    std::atomic<int> restarts{0};
+    PocketPcFiles held;      // the handheld's serial port, or none while the driver is off
+
+    explicit SimulatedComputer(PocketPcSimulator& device) : device(device) {
+        if (!usb.open()) qFatal("temporary file");
+    }
+    ~SimulatedComputer() { drop(); }
+    void drop() {
+        if (held.port >= 0) ::close(held.port);
+        held = {};
+    }
+    QString path() const {
+        std::array<char, 64> name{};
+        return held.port >= 0 && !ttyname_r(held.port, name.data(), name.size()) ? QString::fromLatin1(name.data()) : QString{};
+    }
+    PocketPcSystem system() {
+        return {[this] {
+                    // Linux forgets this on the last close, and here one stays open.
+                    if (held.port >= 0) ioctl(held.port, TIOCNXCL);
+                    return QList<PocketPcPort>{{"3-1", true, usb.fileName(), 0, path()}};
+                },
+                [this](const QString& name) {
+                    if (!usbError) return ::open(QFile::encodeName(name).constData(), O_RDWR | O_CLOEXEC);
+                    errno = usbError;
+                    return -1;
+                },
+                [this](int, int, const PocketPcStop& stop) {
+                    drop();
+                    ++restarts;
+                    held = device.open(stop);
+                    return QString{};
+                },
+                [this](const QString& socket, const QString& name, int) { return socket == "3-1" && name == path(); }};
+    }
+};
+
+// A newer handheld is restarted before its port opens. Without permission for that the port is just opened, with the
+// shorter time and a second try.
+bool windowsMobileRestart() {
+    TestProfile profile("Windows Mobile restart");
+    struct Cable : PocketPcSession {
+        SimulatedComputer computer{device};
+        std::atomic<int> opened{0};
+        explicit Cable(int greetingMs, int wokenGreetingMs = 60000) {
+            mode = DeviceConnection::Mode::windowsMobileUsb;
+            auto kind = handheldKind(false);
+            kind.greetingMs = greetingMs;
+            kind.wokenGreetingMs = wokenGreetingMs;
+            connection.setHandheldKind(kind);
+        }
+        bool sync(const TestProfile& profile) {
+            stopped = false;
+            connection.setPocketPcOpen([this](const PocketPcStop& stop) {
+                ++opened;
+                return openPocketPc({}, true, stop, computer.system());
+            });
+            return connection.start(mode, profile.target(pocketPc), {}, {}, {}).isEmpty() && until([this] { return stopped; }, pingMs);
+        }
+        QString message() const { return QString::fromStdString(status().message); }
+    };
+    {
+        // Each sync restarts it.
+        Cable cable(5000);
+        CHECK(cable.sync(profile) && succeeded() && cable.computer.restarts == 1 && cable.device.hangUps == 1);
+        CHECK(cable.sync(profile) && succeeded() && cable.computer.restarts == 2 && cable.device.hangUps == 2);
+    }
+    {
+        // A restarted one gets the longer time on the same port.
+        Cable cable(500, 10000);
+        cable.device.greetingDelayMs = 1500;
+        CHECK(cable.sync(profile) && succeeded() && cable.computer.restarts == 1 && cable.opened == 1);
+    }
+    {
+        // And no second restart when even that runs out.
+        Cable cable(300, 1500);
+        cable.device.silent = true;
+        QElapsedTimer time;
+        time.start();
+        CHECK(cable.sync(profile) && failed() && cable.computer.restarts == 1 && cable.opened == 1 && time.elapsed() >= 1500);
+        CHECK(cable.message() == "The handheld didn't answer. Unplug the cable, plug it back in and connect again.");
+    }
+    {
+        // Another copy of Frondly has it, and mustn't lose its driver.
+        Cable cable(5000);
+        const int other = ::open(QFile::encodeName(cable.computer.usb.fileName()).constData(), O_RDWR | O_CLOEXEC);
+        CHECK(other >= 0 && !flock(other, LOCK_EX | LOCK_NB));
+        const bool ended = cable.sync(profile);
+        ::close(other);
+        CHECK(ended && failed() && !cable.computer.restarts && cable.message().startsWith("Another program is using "));
+    }
+    for (const int error : {EACCES, EPERM}) {
+        {
+            // Just plugged in.
+            Cable cable(5000);
+            cable.computer.usbError = error;
+            cable.computer.held = cable.device.open({});
+            CHECK(cable.sync(profile) && succeeded() && !cable.computer.restarts && cable.device.greetings == 1);
+        }
+        Cable cable(300);
+        cable.computer.usbError = error;
+        cable.device.silent = true;
+        cable.computer.held = cable.device.open({});
+        CHECK(cable.sync(profile) && failed() && !cable.computer.restarts && cable.opened == 2);
+        CHECK(cable.message() == "The handheld didn't answer. " + restartDenied());
+    }
+    {
+        Cable cable(5000);
+        cable.computer.usbError = EIO;
+        cable.computer.held = cable.device.open({});
+        CHECK(cable.sync(profile) && failed() && cable.message().startsWith("Could not open " + cable.computer.usb.fileName()));
+    }
     return true;
 }
 #endif
@@ -1753,6 +2614,9 @@ int main(int argc, char** argv) {
     run("profile changed while listening", profileChanged());
     run("Windows Mobile", windowsMobile());
     run("Windows Mobile session", mobileSession());
+    run("Windows Mobile 5 password", mobilePassword());
+    run("Windows Mobile 6 unlock", mobileUnlock());
+    run("Windows Mobile restarted", mobileRestart());
     run("stop while the device is busy", stopWhileBusy());
     run("unconfirmed change", unconfirmedChange());
     run("partnership question once", stalePartnership());
@@ -1765,6 +2629,11 @@ int main(int argc, char** argv) {
     run("Pocket PC port choice", pocketPcChoice());
     run("Pocket PC access", pocketPcAccess());
     run("Pocket PC files", pocketPcFiles());
+    run("Pocket PC partnership", pocketPcPartnership());
+    run("Pocket PC contacts", pocketPcContacts());
+    run("Pocket PC calendar and tasks", pocketPcCalendarAndTasks());
+    run("Pocket PC memos", pocketPcMemos());
+    run("Pocket PC cut and skipped contacts", pocketPcContactProblems());
     run("Pocket PC question", pocketPcQuestion());
     run("Pocket PC model", pocketPcModel());
     run("Pocket PC unplugged", pocketPcUnplugged());
@@ -1772,6 +2641,9 @@ int main(int argc, char** argv) {
     run("Pocket PC tries", pocketPcTries());
     run("Pocket PC opening", pocketPcOpening());
     run("Pocket PC restart", pocketPcRestart());
+    run("Windows Mobile greeting", windowsMobileGreeting());
+    run("Windows Mobile on a USB cable", windowsMobileCable());
+    run("Windows Mobile restart on a USB cable", windowsMobileRestart());
     run("Pocket PC password", pocketPcPassword());
     run("Pocket PC password cancelled", pocketPcPasswordCancel());
     run("Pocket PC password question ended", pocketPcPasswordEnds());

@@ -2,6 +2,7 @@
 #include "sync/ActiveSyncFiles.h"
 
 #include <QCollator>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDialog>
@@ -45,12 +46,15 @@ const QString usbPort = QStringLiteral("usb:");
 
 // An older Pocket PC is saved as ActiveSync with this and its USB port, for the same reason. 0.6.0 then asks for addresses.
 const QString pocketPcPort = QStringLiteral("pocket-pc-usb:");
+// The same for Windows Mobile 5 and later on a USB cable.
+const QString windowsMobilePort = QStringLiteral("windows-mobile-usb:");
 
 QString modeKey(Mode mode) {
     switch (mode) {
         case Mode::palmUsb:
         case Mode::palmSerial: return "palm-serial";
         case Mode::pocketPc:
+        case Mode::windowsMobileUsb:
         case Mode::activeSync: return "active-sync";
         case Mode::palmNetwork: return "palm-network";
     }
@@ -101,11 +105,15 @@ std::optional<QList<SavedDevice>> readDevices(const QString& syncRoot, bool* dam
         if (device.mode == Mode::activeSync && device.serialPort.startsWith(pocketPcPort)) {
             device.mode = Mode::pocketPc;
             device.serialPort.remove(0, pocketPcPort.size());
+        } else if (device.mode == Mode::activeSync && device.serialPort.startsWith(windowsMobilePort)) {
+            device.mode = Mode::windowsMobileUsb;
+            device.serialPort.remove(0, windowsMobilePort.size());
         }
         device.host = row.value("host").toString();
         device.peer = row.value("peer").toString();
         device.lastSync = QDateTime::fromString(row.value("lastSync").toString(), Qt::ISODate);
         device.handheld = {row.value("handheld").toString(), row.value("handheldName").toString(), row.value("handheldModel").toString()};
+        device.sendMemos = device.mode == Mode::pocketPc && row.value("sendMemos").toBool();
         ids.insert(device.id);
         devices.append(device);
     }
@@ -154,12 +162,12 @@ void fillSerialPorts(QComboBox* box, QList<SerialPort> ports, const QString& cur
     else box->setCurrentText(current);
 }
 
-void fillPocketPcPorts(QComboBox* box, const QList<PocketPcPort>& ports, const QString& current) {
+void fillPocketPcPorts(QComboBox* box, const QList<PocketPcPort>& ports, bool newer, const QString& current) {
     const auto label = [](const QString& socket) { return QCoreApplication::translate("DeviceSetup", "USB port %1").arg(socket); };
     box->clear();
     box->addItem(QCoreApplication::translate("DeviceSetup", "Any"), QString{});
     for (const auto& port : ports)
-        if (!port.newer) box->addItem(label(port.socket), port.socket);
+        if (port.newer == newer) box->addItem(label(port.socket), port.socket);
     if (box->findData(current) < 0) box->addItem(label(current), current);
     box->setCurrentIndex(box->findData(current));
 }
@@ -174,6 +182,7 @@ QString deviceConnectionName(DeviceConnection::Mode mode) {
     switch (mode) {
         case Mode::palmSerial: return QObject::tr("Serial cradle");
         case Mode::pocketPc:
+        case Mode::windowsMobileUsb:
         case Mode::palmUsb: return QObject::tr("USB cable");
         case Mode::activeSync: return QObject::tr("ActiveSync over IP");
         case Mode::palmNetwork: return QObject::tr("Network HotSync");
@@ -245,7 +254,8 @@ std::optional<QList<SavedDevice>> changeDevices(const QString& syncRoot, const S
             {"id", device.id}, {"name", device.name}, {"mode", modeKey(device.mode)},
             {"profileId", device.profileId}, {"profilePcId", qint64(device.profilePcId)},
             {"serialPort", device.mode == Mode::palmUsb ? usbPort
-                : device.mode == Mode::pocketPc ? pocketPcPort + device.serialPort : device.serialPort},
+                : device.mode == Mode::pocketPc ? pocketPcPort + device.serialPort
+                : device.mode == Mode::windowsMobileUsb ? windowsMobilePort + device.serialPort : device.serialPort},
             {"host", device.host}, {"peer", device.peer}, {"lastSync", device.lastSync.toUTC().toString(Qt::ISODate)}
         };
         if (!device.handheld.key.isEmpty()) {
@@ -253,6 +263,7 @@ std::optional<QList<SavedDevice>> changeDevices(const QString& syncRoot, const S
             saved.insert("handheldName", device.handheld.name);
             if (!device.handheld.model.isEmpty()) saved.insert("handheldModel", device.handheld.model);
         }
+        if (device.mode == Mode::pocketPc) saved.insert("sendMemos", device.sendMemos);
         rows.append(saved);
     }
     QSaveFile file(deviceFile(syncRoot));
@@ -306,7 +317,7 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
     if (auto* label = qobject_cast<QLabel*>(form->labelForField(portRow))) label->setBuddy(port);
 
     // A port the user picked or saved. The first one in the list is only a suggestion.
-    bool portChosen = existing && existing->mode != Mode::pocketPc && !existing->serialPort.isEmpty();
+    bool portChosen = existing && !DeviceConnection::usesPocketPcCable(existing->mode) && !existing->serialPort.isEmpty();
     const auto fillPorts = [port](const QString& current) {
 #ifdef FRONDLY_SERIAL
         fillSerialPorts(port, serialPorts(), current);
@@ -329,14 +340,18 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
     cableLayout->addWidget(refreshCables);
     form->addRow(tr("&USB port"), cableRow);
     if (auto* label = qobject_cast<QLabel*>(form->labelForField(cableRow))) label->setBuddy(cable);
-    const auto fillCables = [cable](const QString& current) {
+    // The kind of handheld the list is for.
+    auto cableMode = existing && existing->mode == Mode::windowsMobileUsb ? Mode::windowsMobileUsb : Mode::pocketPc;
+    const auto fillCables = [cable, &cableMode](const QString& current) {
+        const bool newer = cableMode == Mode::windowsMobileUsb;
 #ifdef FRONDLY_POCKET_PC
-        fillPocketPcPorts(cable, pocketPcPorts(), current);
+        fillPocketPcPorts(cable, pocketPcPorts(), newer, current);
 #else
-        fillPocketPcPorts(cable, {}, current);
+        fillPocketPcPorts(cable, {}, newer, current);
 #endif
     };
-    fillCables(existing && existing->mode == Mode::pocketPc ? existing->serialPort : QString{});
+    const auto savedCable = [existing, &cableMode] { return existing && existing->mode == cableMode ? existing->serialPort : QString{}; };
+    fillCables(savedCable());
     QObject::connect(refreshCables, &QPushButton::clicked, &dialog, [=] { fillCables(cable->currentData().toString()); });
 
     auto* host = new QLineEdit(&dialog);
@@ -352,6 +367,9 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
     auto* newProfile = new QLineEdit(&dialog);
     newProfile->setObjectName("newDeviceProfile");
     form->addRow(tr("New profile &name"), newProfile);
+    auto* memos = new QCheckBox(tr("Send this profile's &memos to the handheld"), &dialog);
+    memos->setObjectName("deviceSendMemos");
+    form->addRow(QString{}, memos);
 
     auto* errorLabel = new QLabel(&dialog);
     errorLabel->setWordWrap(true);
@@ -382,7 +400,7 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
         name->setText(existing->name);
         host->setText(existing->host);
         peer->setText(existing->peer);
-        family->setCurrentIndex(existing->mode == Mode::activeSync ? 1 : existing->mode == Mode::pocketPc ? 2 : 0);
+        family->setCurrentIndex(existing->mode == Mode::pocketPc ? 2 : DeviceConnection::usesActiveSync(existing->mode) ? 1 : 0);
         const int index = profile->findData(qlonglong(existing->profileId));
         if (index >= 0 && !deviceProfileName(library, *existing).isEmpty()) profile->setCurrentIndex(index);
         else {
@@ -391,19 +409,48 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
         }
     }
 
-    const auto updateProfile = [=] { form->setRowVisible(newProfile, profile->currentData().toLongLong() == 0); };
-    const auto updateConnection = [=] {
+    // On, unless the profile has memos already or a Palm that brings them.
+    const auto suggestMemos = [&] {
+        const auto id = profile->currentData().toLongLong();
+        if (id <= 0) return id == 0;
+        const auto info = library.FindProfile(id);
+        frondSync::SyncProfile store;
+        std::vector<frondSync::PimRecord> records;
+        std::string problem;
+        if (!info || !store.Open(library.ProfilePath(*info), problem)) return false;
+        if (existing && existing->mode == Mode::pocketPc && existing->profileId == id && existing->profilePcId == store.PcId())
+            return existing->sendMemos;
+        for (const auto& saved : loadDevices(syncRoot))
+            if ((!existing || saved.id != existing->id) && saved.profileId == id && saved.profilePcId == store.PcId() &&
+                !DeviceConnection::usesActiveSync(saved.mode)) return false;
+        return store.ReadPimRecords(frondSync::PimKind::memos, false, records, problem) && records.empty();
+    };
+    bool memosChosen = false;  // in this dialog
+    QObject::connect(memos, &QCheckBox::clicked, &dialog, [&] { memosChosen = true; });
+    const auto updateProfile = [&] {
+        form->setRowVisible(newProfile, profile->currentData().toLongLong() == 0);
+        if (!memosChosen) memos->setChecked(suggestMemos());
+    };
+    const auto updateConnection = [=, &cableMode] {
         const auto mode = Mode(connection->currentData().toInt());
-        const bool network = mode != Mode::palmSerial && mode != Mode::palmUsb && mode != Mode::pocketPc;
+        const bool network = mode != Mode::palmSerial && mode != Mode::palmUsb && !DeviceConnection::usesPocketPcCable(mode);
+        if (DeviceConnection::usesPocketPcCable(mode) && mode != cableMode) {
+            cableMode = mode;
+            fillCables(savedCable());
+        }
         form->setRowVisible(portRow, mode == Mode::palmSerial);
-        form->setRowVisible(cableRow, mode == Mode::pocketPc);
+        form->setRowVisible(cableRow, DeviceConnection::usesPocketPcCable(mode));
         form->setRowVisible(host, network);
         form->setRowVisible(peer, network);
+        form->setRowVisible(memos, mode == Mode::pocketPc);
     };
     const auto fillConnections = [=] {
         connection->clear();
         if (family->currentIndex() == 1) {
             connection->addItem(deviceConnectionName(Mode::activeSync), int(Mode::activeSync));
+#ifdef FRONDLY_POCKET_PC
+            connection->addItem(deviceConnectionName(Mode::windowsMobileUsb), int(Mode::windowsMobileUsb));
+#endif
         } else if (family->currentIndex() == 2) {
             connection->addItem(deviceConnectionName(Mode::pocketPc), int(Mode::pocketPc));
         } else {
@@ -443,6 +490,7 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
         device.name = name->text().trimmed();
         device.mode = Mode(connection->currentData().toInt());
         device.serialPort = chosenSerialPort(port);
+        device.sendMemos = device.mode == Mode::pocketPc && memos->isChecked();
         device.profileId = profile->currentData().toLongLong();
         if (device.name.isEmpty()) return fail(tr("Enter a handheld name."), name);
         if (device.mode == Mode::palmSerial) {
@@ -456,7 +504,7 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
             return fail(tr("Choose another connection. This build can't use the USB cable."), connection);
 #endif
             device.serialPort.clear();
-        } else if (device.mode == Mode::pocketPc) {
+        } else if (DeviceConnection::usesPocketPcCable(device.mode)) {
             device.serialPort = cable->currentData().toString();
             device.host.clear();
             device.peer.clear();
@@ -508,7 +556,7 @@ Handheld expectedHandheld(frondSync::SyncLibrary& library, const QString& syncRo
     if (!device.handheld.key.isEmpty()) return device.handheld;
     // The first one is asked about.
     if (device.mode == Mode::pocketPc) return {};
-    const QString kind = device.mode == Mode::activeSync ? "winmo:" : "palm:";
+    const QString kind = DeviceConnection::usesActiveSync(device.mode) ? "winmo:" : "palm:";
     // An older Pocket PC has the same kind of key.
     QSet<QString> others;
     for (const auto& saved : loadDevices(syncRoot))
@@ -532,8 +580,7 @@ QString handheldFilesFolder(frondSync::SyncLibrary& library, const QString& sync
     return QString::fromStdString(frondSync::ActiveSyncGuestFolder(profile, key.toStdString()));
 }
 
-QString handheldQuestionText(const QString& device, const QString& profile, const Handheld& expected, const Handheld& connected,
-                             bool filesOnly) {
+QString handheldQuestionText(const QString& device, const QString& profile, const Handheld& expected, const Handheld& connected) {
     const auto tr = [](const char* text) { return QCoreApplication::translate("DeviceSetup", text); };
     const auto winmo = [](const Handheld& handheld) { return handheld.key.startsWith("winmo:"); };
     const auto name = [&](const Handheld& handheld) {
@@ -552,13 +599,11 @@ QString handheldQuestionText(const QString& device, const QString& profile, cons
             .arg(device, title(expected, false), profile);
     if (expected.key.isEmpty())
         return tr("“%2” connected for the first time.\n\n"
-                  "Use it as %1? Its files sync with the %3 profile.")
+                  "Use it as %1? Its records sync with the %3 profile.")
             .arg(device, title(connected, false), profile);
     // A handheld saved without its model can have the same name. With the same ID only the models differ.
     const bool withId = name(expected) == name(connected) && expected.key != connected.key;
-    return (filesOnly ? tr("%1 syncs with “%2”, but “%3” connected.\n\n"
-                           "Use “%3” from now on? Its files sync with the %4 profile.")
-                      : tr("%1 syncs with “%2”, but “%3” connected.\n\n"
-                           "Use “%3” from now on? Its records sync with the %4 profile."))
+    return tr("%1 syncs with “%2”, but “%3” connected.\n\n"
+              "Use “%3” from now on? Its records sync with the %4 profile.")
         .arg(device, title(expected, withId), title(connected, withId), profile);
 }

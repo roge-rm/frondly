@@ -43,7 +43,7 @@ Open **Files** and click **Open sync folder…**. From then on, that folder sync
 - Deleting a file on one side deletes it on the other. Replaced and deleted files are kept in `.frond-recovery` in the folder they were in.
 - If both sides change a file, each side keeps its own version.
 
-Notes made in the handheld's Notes app and saved in `Frond Sync` (`.pwi` files) also show up in **Memos** if they're plain text, in the `WM5 Notes` category. Give a memo that category to send it to the handheld as a note.
+Notes made in the handheld's Notes app and saved in `Frond Sync` (`.pwi` files) also show up in **Memos** if they're plain text, in the `WM5 Notes` category. Give a memo that category to send it to the handheld as a note. On Pocket PC 2003 this needs [**Send this profile's memos to the handheld**](connect.md#pocket-pc-2003) on. If it's off, a memo that isn't on the handheld yet stays in Frondly.
 
 ## Back up and restore a Palm
 

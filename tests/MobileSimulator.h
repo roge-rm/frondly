@@ -22,21 +22,33 @@ struct MobileSimulator {
     bool silent{};      // The device stops answering.
     QMap<QString, QByteArray> files;
     QString program;    // the last one started
+    // The last number of its information record. 0 is no password, 0xffffffff is for its own unlock screen, and the low
+    // byte of any other is the key for one the desktop sends.
+    uint32_t lockState{0};
+    QString password;
+    bool muteReply{};   // The device doesn't say whether a password was right.
+    int rightPasswords{0}, wrongPasswords{0};
+    int unlockScreens{0};  // times it was asked to show it
 
     explicit MobileSimulator(quint16 port) {
         const QHostAddress desktop(QStringLiteral("127.0.0.1"));
         QObject::connect(&control, &QTcpSocket::connected, [this] { control.write(words({0})); });
         QObject::connect(&control, &QTcpSocket::readyRead, [this, desktop, port] {
             fromDesktop += control.readAll();
-            if (fromDesktop == words({3})) {
-                fromDesktop.clear();
-                QByteArray info = QByteArray(16, '\xab') + words({0, 0, 3}) + QByteArray("S\0a\0m\0\0\0", 8) + QByteArray(20, '\0') +
-                                  words({0, 0}) + '\0' + words({0, 0});
-                info.resize(std::max<qsizetype>(info.size(), 70), '\0');
+            if (!known && take({3})) {
+                known = true;
+                const uint32_t minor = lockState == UINT32_MAX ? 2 : 1;
+                QByteArray info = QByteArray(16, '\xab') + words({5, minor, 3}) + QByteArray("S\0a\0m\0\0\0", 8) + QByteArray(20, '\0') +
+                                  words({0, 0}) + '\0' + words({0, lockState});
                 control.write(words({4, uint32_t(info.size())}) + info);
-            } else if (fromDesktop == words({5, 4, 1})) {
-                rapi.connectToHost(desktop, port);
             }
+            if (lockState == UINT32_MAX) {
+                if (take({8})) ++unlockScreens;
+                if (take({0, 12})) lockState = 0;
+            } else if (known && lockState) {
+                takePassword();
+            }
+            if (!lockState && take({5, 4, 1})) rapi.connectToHost(desktop, port);
         });
         QObject::connect(&rapi, &QTcpSocket::connected, [this] { rapi.write(words({1})); });
         QObject::connect(&rapi, &QTcpSocket::readyRead, [this] {
@@ -50,8 +62,34 @@ struct MobileSimulator {
         });
         control.connectToHost(desktop, port);
     }
+    // The person unlocks it, or it gives up on that.
+    void unlock(bool unlocked = true) { control.write(words({unlocked ? 0 : UINT32_MAX})); }
+    // What the desktop sent that it had no use for.
+    QByteArray unread() const { return fromDesktop; }
 
  private:
+    bool take(std::initializer_list<uint32_t> values) {
+        const auto message = words(values);
+        if (!fromDesktop.startsWith(message)) return false;
+        fromDesktop.remove(0, message.size());
+        return true;
+    }
+    // A 16 bit size, then the text with its ending zero, each byte XORed with the key.
+    void takePassword() {
+        if (fromDesktop.size() < 2) return;
+        const int size = uint8_t(fromDesktop[0]) | uint8_t(fromDesktop[1]) << 8;
+        if (fromDesktop.size() < 2 + size) return;
+        auto letters = fromDesktop.mid(2, size);
+        fromDesktop.remove(0, 2 + size);
+        for (auto& letter : letters) letter = char(letter ^ char(lockState));
+        QByteArray wanted;
+        for (const auto letter : password + QChar(0)) wanted += char(letter.unicode()), wanted += char(letter.unicode() >> 8);
+        const bool right = letters == wanted;
+        ++(right ? rightPasswords : wrongPasswords);
+        if (muteReply) return;
+        if (right) lockState = 0;
+        control.write(QByteArray(right ? "\1\0" : "\0\0", 2));
+    }
     static QByteArray words(std::initializer_list<uint32_t> values) {
         QByteArray out;
         for (const auto value : values)
@@ -150,5 +188,6 @@ struct MobileSimulator {
 
     QString open;
     qsizetype offset{0};
+    bool known{false};  // it has sent its information record
     QByteArray fromDesktop, calls, slot, source, sourceId, current{"0"};
 };

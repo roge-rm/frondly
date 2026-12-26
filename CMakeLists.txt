@@ -57,7 +57,11 @@ add_library(frond-sync STATIC
     "${frond_sync}/PalmDb.cpp"
     "${frond_sync}/PimRecord.cpp"
     "${frond_sync}/PimSync.cpp"
+    "${frond_sync}/PocketOutlookNote.cpp"
+    "${frond_sync}/PocketOutlookRecord.cpp"
+    "${frond_sync}/PocketOutlookSync.cpp"
     "${frond_sync}/PwiNote.cpp"
+    "${frond_sync}/Rra.cpp"
     "${frond_sync}/SqliteBuild.c"
     "${frond_sync}/SyncManager.cpp"
     "${frond_sync}/SyncStore.cpp"
@@ -67,18 +71,19 @@ add_library(frond-sync STATIC
 target_include_directories(frond-sync PUBLIC "${frond_common}" PRIVATE "${frond_sync}" src)
 target_link_libraries(frond-sync PRIVATE Threads::Threads)
 
-# Older Pocket PCs on a USB cable.
+# Pocket PCs and Windows Mobile on a USB cable.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(PkgConfig QUIET)
     if(PkgConfig_FOUND)
         pkg_check_modules(FRONDLY_SLIRP QUIET IMPORTED_TARGET slirp>=4.7)
     endif()
     if(TARGET PkgConfig::FRONDLY_SLIRP)
-        target_sources(frond-sync PRIVATE "${frond_common}/modem/PppServer.cpp" "${frond_common}/net/LegacySyncLink.cpp")
+        target_sources(frond-sync PRIVATE "${frond_common}/modem/PppServer.cpp" "${frond_common}/net/LegacySyncLink.cpp"
+            "${frond_common}/net/SerialSyncLink.cpp")
         target_link_libraries(frond-sync PRIVATE PkgConfig::FRONDLY_SLIRP)
         target_compile_definitions(frond-sync PUBLIC FRONDLY_POCKET_PC)
     else()
-        message(STATUS "libslirp is unavailable. Building without older Pocket PCs.")
+        message(STATUS "libslirp is unavailable. Building without Pocket PCs on a USB cable.")
     endif()
 endif()
 

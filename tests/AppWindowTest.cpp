@@ -32,6 +32,7 @@
 #include "UsbCable.h"
 #endif
 #include "onenote/OneNoteSync.h"
+#include "sync/PocketOutlookRecord.h"
 #include "pim/PimDesktopSync.h"
 #include "pim/dav/DavProvider.h"
 #include "sync/SyncManager.h"
@@ -92,6 +93,7 @@ struct Setup {
         device.profileId = info.id;
         device.profilePcId = store.PcId();
         device.lastSync = oldSync;
+        device.sendMemos = mode == Mode::pocketPc;
         CHECK(changeDevices(folder.path(), device, DeviceChange::add));
         profile = {folder.path(), info.id, {}};
     }
@@ -326,7 +328,7 @@ void filesFolder() {
 }
 
 #ifdef FRONDLY_POCKET_PC
-// An older Pocket PC on a USB cable has files and apps, and no personal data.
+// An older Pocket PC on a USB cable has files, apps, contacts, calendar, tasks and memos.
 void olderPocketPc() {
     PocketPcSimulator device;
     Setup setup(Mode::pocketPc);
@@ -339,8 +341,10 @@ void olderPocketPc() {
             for (int i = 0; i < found->count(); ++i)
                 if (found->isTabVisible(i)) tabs << found->tabText(i);
     CHECK(tabs.contains("Files") && tabs.contains("Apps") && !tabs.contains("Backups"));
-    setup.showPage(1);
-    CHECK(shows(window, "Handheld doesn't sync contacts, calendar or tasks."));
+    for (const int page : {1, 2}) {
+        setup.showPage(page);
+        CHECK(!shows(window, "doesn't sync"));
+    }
     setup.showPage(0);
 
     device.refuse990 = true;
@@ -353,11 +357,45 @@ void olderPocketPc() {
         return static_cast<QMessageBox*>(nullptr);
     };
     CHECK(until([&] { return question(); }));
-    CHECK(question()->windowTitle() == "New handheld" && question()->text().startsWith("“Sam (Made Up 1000)” connected for the first time."));
+    CHECK(question()->windowTitle() == "New handheld" && question()->text().startsWith("“Sam (Made Up 1000)” connected for the first time.") &&
+          question()->text().contains("Its records sync"));
     button(*question(), "Use this handheld")->click();
-    CHECK(until([&] { return button(window, "Connect")->isVisible(); }));
+    CHECK(until([&] { return question() && question()->windowTitle() == "ActiveSync partnership"; }) && !device.changes);
+    button(*question(), "Connect as guest")->click();
+    CHECK(until([&] { return button(window, "Connect")->isVisible(); }) && device.storedRegistry().isEmpty());
     CHECK(shows(window, "No CABs queued.") && setup.saved().handheld.name == "Sam" && setup.saved().lastSync > oldSync);
     CHECK(setup.saved().handheld.model == "Made Up 1000");
+    CHECK(setup.saved().sendMemos && frondSync::SyncManager::Get().Options().sendMemos == true);
+
+    // With a partnership its contacts are on their page, and what was left out is told whole.
+    frondSync::PimRecord large, contact;
+    large.kind = contact.kind = PimKind::contacts;
+    large.fields = {{"lastName", "Large"}, {"note", std::string(70000, 'x')}};
+    contact.fields = {{"lastName", "Côté"}, {"firstName", "René"}};
+    std::string error;
+    CHECK(setup.store.SavePimRecord(large, error));
+    frondSync::RraRecord record;
+    frondSync::EditRraContact(record, contact);
+    const auto bytes = frondSync::EncodeRraRecord(record);
+    device.addRecord(PocketPcSimulator::contacts, {reinterpret_cast<const char*>(bytes.data()), qsizetype(bytes.size())});
+    button(window, "Connect")->click();
+    CHECK(until([&] { return question() && question()->windowTitle() == "ActiveSync partnership"; }));
+    question()->button(QMessageBox::Yes)->click();
+    CHECK(until([&] { return button(window, "Connect")->isVisible(); }));
+    CHECK(shows(window, "Partly synced. Pocket Outlook synced: 0 to the device, 1 from it, 0 deleted, 1 skipped."));
+    const auto cells = [&](const char* name) {
+        QStringList found;
+        for (const auto* table : window.findChildren<QTableWidget*>(name))
+            for (int row = 0; table->isVisible() && row < table->rowCount(); ++row) found += table->item(row, 0)->text();
+        return found;
+    };
+    for (auto* found : window.findChildren<QTabBar*>("sectionTabs"))
+        for (int i = 0; i < found->count(); ++i)
+            if (found->isVisible() && found->tabText(i) == "Sync log") found->setCurrentIndex(i);
+    CHECK(cells("syncLog").filter("0 deleted, 1 skipped.").size() == 1);
+    setup.showPage(1);
+    CHECK(cells("syncRecords").filter("Côté").size() == 1);
+    setup.showPage(0);
 
     // The saved one isn't asked about. The window closes once the handheld has hung up.
     device.refuse990 = true;
@@ -365,7 +403,43 @@ void olderPocketPc() {
     CHECK(until([&] { return shows(window, "Handheld isn't ready to sync yet."); }) && !question());
     window.close();
     if (setup.question->isVisible()) button(*setup.question, "Stop and close")->click();
-    CHECK(until([&] { return !window.isVisible(); }) && device.hangUps == 2);
+    CHECK(until([&] { return !window.isVisible(); }) && device.hangUps == 3);
+}
+
+// Windows Mobile on a USB cable has no address, and syncs records like over IP. The simulator is an older handheld,
+// so its session and link stand in.
+void windowsMobileCable() {
+    PocketPcSimulator device;
+    Setup setup(Mode::windowsMobileUsb);
+    setup.open();
+    auto& window = *setup.window;
+    CHECK(shows(window, "USB cable") && !shows(window, local.toString()));
+    for (const int page : {1, 2}) {
+        setup.showPage(page);
+        CHECK(!shows(window, "doesn't sync"));
+    }
+    setup.showPage(0);
+    auto kind = handheldKind(false);
+    kind.greetingMs = 300;
+    window.setHandheldKind(kind);
+    window.setPocketPcOpen(device.opener());
+    device.silent = true;
+    button(window, "Connect")->click();
+    CHECK(shows(window, "Connecting to Handheld…"));
+    CHECK(until([&] { return button(window, "Connect")->isVisible(); }) && shows(window, "Unplug the cable, plug it back in and connect again."));
+    device.silent = false;
+    button(window, "Connect")->click();
+    const auto question = [&] {
+        for (auto* box : window.findChildren<QMessageBox*>())
+            if (box->isVisible()) return box;
+        return static_cast<QMessageBox*>(nullptr);
+    };
+    CHECK(until([&] { return question(); }) && question()->windowTitle() == "New handheld" && question()->text().contains("Its records sync"));
+    button(*question(), "Use this handheld")->click();
+    CHECK(until([&] { return question() && question()->windowTitle() == "ActiveSync partnership"; }));
+    button(*question(), "Connect as guest")->click();
+    CHECK(until([&] { return button(window, "Connect")->isVisible(); }) && setup.saved().handheld.name == "Sam");
+    CHECK(setup.saved().mode == Mode::windowsMobileUsb && setup.saved().lastSync > oldSync && window.close());
 }
 
 // Asked again after a wrong one, cancelled, and closed with the connection.
@@ -429,6 +503,62 @@ void passwordQuestion() {
 }
 #endif
 
+// Over IP. Windows Mobile 5 has its password asked for here, and Windows Mobile 6 on its own screen.
+void lockedWindowsMobile() {
+    Setup setup(Mode::activeSync);
+    setup.open();
+    auto& window = *setup.window;
+    auto* question = window.findChild<QDialog*>("passwordQuestion");
+    auto* message = window.findChild<QMessageBox*>("unlockMessage");
+    CHECK(question && message && !message->isVisible());
+    const auto ended = [&] { return button(window, "Connect")->isVisible(); };
+    const auto connect = [&](uint32_t lockState) {
+        button(window, "Connect")->click();
+        auto mobile = std::make_unique<MobileSimulator>(19990);
+        mobile->lockState = lockState;
+        mobile->password = "secret";
+        CHECK(until([&] { return lockState == UINT32_MAX ? message->isVisible() : question->isVisible(); }));
+        return mobile;
+    };
+    const auto connectAsGuest = [&] {
+        CHECK(until([&] { return QApplication::activeModalWidget(); }) && !message->isVisible() && !question->isVisible());
+        button(*QApplication::activeModalWidget(), "Connect as guest")->click();
+        CHECK(until(ended) && shows(window, "No CABs queued."));
+    };
+    {
+        const auto mobile = connect(0x5a);
+        CHECK(shows(*question, "Enter the password for “Sam”.") && shows(window, "Waiting for your answer"));
+        mobile->muteReply = true;
+        question->findChild<QLineEdit*>()->setText("secret");
+        question->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+        CHECK(until([&] { return shows(window, "Waiting for the handheld to check the password…"); }) && !question->isVisible());
+        QTcpSocket fresh;
+        fresh.connectToHost(local, 19990);
+        CHECK(until(ended) && shows(window, "The handheld disconnected."));
+    }
+    {
+        const auto mobile = connect(0x5a);
+        question->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Cancel)->click();
+        CHECK(until(ended) && shows(window, "Cancelled") && !mobile->rightPasswords);
+    }
+    {
+        const auto mobile = connect(UINT32_MAX);
+        CHECK(message->text() == "Unlock the handheld to continue." && message->buttons().size() == 1 && !message->isModal());
+        CHECK(until([&] { return shows(window, "Waiting for the handheld to be unlocked"); }) && !shows(window, "Syncing"));
+        button(*message, message->button(QMessageBox::Cancel)->text())->click();
+        CHECK(!message->isVisible() && until(ended) && shows(window, "Cancelled"));
+    }
+    {
+        const auto mobile = connect(UINT32_MAX);
+        button(window, "Disconnect")->click();
+        CHECK(!message->isVisible() && until(ended));
+    }
+    const auto mobile = connect(UINT32_MAX);
+    mobile->unlock();
+    connectAsGuest();
+    CHECK(window.close());
+}
+
 // The write being sent finishes and is recorded. The one after it is left for the next sync.
 void closeDuringDesktopSync() {
     Setup setup;
@@ -483,6 +613,55 @@ void closeDuringDesktopSync() {
     CHECK(apply() == 1 && server.writes.size() == 2 && apply() == 0);
 }
 
+// A category too long for a Palm. An older Pocket PC takes it, and a Palm's profile leaves it on the desktop.
+void sourceLimits() {
+    const QByteArray category = "CATEGORIES:Longer than a Palm category\r\n";
+    for (const auto mode : {Mode::pocketPc, Mode::palmNetwork}) for (const auto kind : {PimKind::contacts, PimKind::calendar, PimKind::tasks, PimKind::memos}) {
+        Setup setup(mode);
+        Server server;
+        server.calendar = kind != PimKind::contacts;
+        const QByteArray item = kind == PimKind::tasks ? "VTODO" : kind == PimKind::memos ? "VJOURNAL" : "VEVENT";
+        if (server.calendar)
+            server.put("/book/One.ics", "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Made up//EN\r\nBEGIN:" + item +
+                "\r\nUID:One\r\nDTSTAMP:20270101T000000Z\r\nSUMMARY:One\r\n" + (kind != PimKind::calendar ? "" : "DTSTART:20270115T100000\r\nDTEND:20270115T110000\r\n") +
+                category + "END:" + item + "\r\nEND:VCALENDAR\r\n");
+        else server.put("/book/One.vcf", card("One", "One", category));
+        const auto dav = makeDavProvider(server.url(), {}, {});
+        Source source;
+        QList<Collection> books;
+        CHECK(dav->collections(source.account, books).status == Status::ok);
+        const auto book = std::find_if(books.cbegin(), books.cend(), [&](const auto& each) { return each.kind == kind; });
+        CHECK(book != books.cend());
+        source.provider = "dav";
+        source.collection = *book;
+        source.settings = {{"endpoint", server.url().toString()}, {"username", ""}};
+        CHECK(storeSource(setup.profile, kind, source).status == Status::ok);
+        setup.open();
+        setup.showPage(2);
+        auto* kinds = setup.window->findChild<QComboBox*>("pimKind");
+        kinds->setCurrentIndex(kinds->findData(int(kind)));
+        CHECK(until([&] { return button(*setup.window, "Preview desktop sync…")->isEnabled(); }));
+        QTimer answer;
+        bool shown = false;
+        QObject::connect(&answer, &QTimer::timeout, [&] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog || dialog->windowTitle() != "Preview desktop sync") return;
+            shown = true;
+            auto* sync = button(*dialog, "Sync desktop changes");
+            CHECK(sync->isEnabled() == (mode == Mode::pocketPc));
+            if (sync->isEnabled()) QMetaObject::invokeMethod(sync, &QPushButton::click, Qt::QueuedConnection);
+            else dialog->reject();
+        });
+        answer.start(10);
+        button(*setup.window, "Preview desktop sync…")->click();
+        const auto count = [&] { return setup.store.PimRecords(kind).size(); };
+        CHECK(until([&] { return shown && (mode == Mode::palmNetwork || count() == 1); }));
+        answer.stop();
+        CHECK(until([&] { return button(*setup.window, "Preview desktop sync…")->isEnabled(); }));
+        CHECK(count() == (mode == Mode::pocketPc) && setup.window->close());
+    }
+}
+
 // Stands in for Wine and our helper, with one empty section.
 void writeFakeWine(const QString& path) {
     const auto xml = [](const QByteArray& text) {
@@ -499,6 +678,56 @@ void writeFakeWine(const QString& path) {
         "pages) echo 'frondly ok " + xml("Section ID=\"s\"/>") + "';;\n*) echo 'frondly error 80004005';;\nesac; done\n");
     CHECK(script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
 }
+
+#ifdef FRONDLY_POCKET_PC
+// Disconnect during a OneNote sync over a USB cable hangs up. The window can be closed while it does.
+void oneNoteOnCable(const QString& wine) {
+    const auto hold = wine + "/hold", held = wine + "/held";
+    for (const bool closing : {false, true}) {
+        PocketPcSimulator handheld;
+        handheld.staysUp = closing;
+        Setup setup(Mode::windowsMobileUsb);
+        setup.open();
+        auto& window = *setup.window;
+        window.setHandheldKind(handheldKind(false));
+        window.setPocketPcOpen(handheld.opener());
+        auto* sync = button(window, "Sync notes");
+        window.findChild<QLineEdit*>("oneNotePrefix")->setText(wine);
+        window.findChild<QPushButton*>("oneNoteLoad")->click();
+        CHECK(until([&] { return window.findChild<QComboBox*>("oneNoteSection")->count() == 1; }));
+        button(window, "Connect")->click();
+        const auto answer = [&](const QString& title, const QString& text) {
+            QMessageBox* box = nullptr;
+            CHECK(until([&] {
+                for (auto* found : window.findChildren<QMessageBox*>())
+                    if (found->isVisible() && found->windowTitle() == title) box = found;
+                return box;
+            }));
+            button(*box, text)->click();
+        };
+        answer("New handheld", "Use this handheld");
+        answer("ActiveSync partnership", "Connect as guest");
+        CHECK(until([&] { return sync->isEnabled(); }));
+        QFile::remove(held);
+        QFile file(hold);
+        CHECK(file.open(QIODevice::WriteOnly));
+        sync->click();
+        CHECK(until([&] { return QFile::exists(held); }) && !handheld.hangUps);
+        auto* disconnect = button(window, "Disconnect");
+        disconnect->click();
+        CHECK(until([&] { return shows(window, "Disconnecting…"); }) && disconnect->isVisible() && !disconnect->isEnabled());
+        CHECK(file.remove());
+        if (closing) {
+            CHECK(!window.close());
+            if (setup.question->isVisible()) button(*setup.question, "Stop and close")->click();
+            CHECK(until([&] { return !window.isVisible(); }));
+            continue;
+        }
+        CHECK(until([&] { return button(window, "Connect")->isVisible(); }) && handheld.hangUps == 1);
+        CHECK(!shows(window, "The handheld disconnected.") && window.close());
+    }
+}
+#endif
 
 // OneNote uses the link after the sync. Leaving in the middle finishes there first.
 void oneNoteOnLink() {
@@ -666,6 +895,9 @@ void oneNoteOnLink() {
         if (how == closeBusy || how == disconnectBusy) CHECK(mobile.files.keys() == QStringList{"\\frondly-onenote-device.id"});
         if (how != closeBusy) CHECK(!sync->isEnabled() && hint("Not connected. Connect it on the Devices page.") && window.close());
     }
+#ifdef FRONDLY_POCKET_PC
+    oneNoteOnCable(wine.path());
+#endif
     QSettings().clear();
     qputenv("PATH", path);
 }
@@ -726,11 +958,14 @@ int main(int argc, char** argv) {
     closeDuringHotSync();
     partnershipFirst();
     filesFolder();
+    lockedWindowsMobile();
 #ifdef FRONDLY_POCKET_PC
     olderPocketPc();
+    windowsMobileCable();
     passwordQuestion();
 #endif
     closeDuringDesktopSync();
+    sourceLimits();
     oneNoteOnLink();
     appsQueue();
     return 0;

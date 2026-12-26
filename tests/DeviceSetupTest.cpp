@@ -1,4 +1,7 @@
+#include <functional>
+
 #include <QApplication>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -10,6 +13,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QLockFile>
+#include <QMap>
 #include <QPushButton>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -164,6 +168,9 @@ bool expected(const QString& root) {
     CHECK(changeDevices(root, pocket, DeviceChange::add) && expectedHandheld(library, root, pocket).key == "winmo:ab");
     device.mode = Mode::activeSync;
     CHECK(expectedHandheld(library, root, device).key.isEmpty() && changeDevices(root, pocket, DeviceChange::remove));
+    // Windows Mobile on a USB cable has the same handheld as over IP.
+    device.mode = Mode::windowsMobileUsb;
+    CHECK(expectedHandheld(library, root, device).key == "winmo:ab");
     // The profile's Palm is the expected one for another way to connect it too.
     auto cable = device;
     cable.id = "cable";
@@ -389,6 +396,29 @@ bool devicesFrom060(const QString& root) {
         CHECK(changeDevices(root, pocket, DeviceChange::remove) && stored() == rows);
     }
 
+    // Windows Mobile on a USB cable has a mark of its own, beside a Pocket PC with the one it always had.
+    CHECK(changeDevices(root, pocket, DeviceChange::add));
+    auto mobile = pocket;
+    mobile.id = "newer";
+    mobile.mode = Mode::windowsMobileUsb;
+    for (const QString port : {"", "3-1"}) {
+        mobile.serialPort = port;
+        CHECK(changeDevices(root, mobile, DeviceChange::add));
+        const auto saved = stored();
+        CHECK(saved.size() == 7 && saved[6].toObject().value("mode") == "active-sync" && saved[6].toObject().value("host") == "");
+        CHECK(saved[6].toObject().value("serialPort") == "windows-mobile-usb:" + port);
+        CHECK(saved[5].toObject().value("serialPort") == "pocket-pc-usb:3-3.2");
+        CHECK(saved[6].toObject().keys() == rows[0].toObject().keys());
+        const auto loaded = loadDevices(root);
+        CHECK(loaded.size() == 7 && loaded[5].mode == Mode::pocketPc && loaded[6].mode == Mode::windowsMobileUsb && loaded[6].serialPort == port);
+        for (int i = 0; i < 5; ++i) CHECK(loaded[i].mode == devices[i].mode && loaded[i].serialPort == devices[i].serialPort);
+        mobile.lastSync = QDateTime::currentDateTimeUtc();
+        CHECK(changeDevices(root, mobile, DeviceChange::rememberSync) && loadDevices(root)[6].lastSync.isValid());
+        mobile.lastSync = {};
+        CHECK(changeDevices(root, mobile, DeviceChange::remove));
+    }
+    CHECK(changeDevices(root, pocket, DeviceChange::remove) && stored() == rows);
+
     // The model is one more field, which 0.6.0 doesn't read. A device saved without one gets it later.
     pocket.handheld = {"winmo:cd", "Sam"};
     CHECK(changeDevices(root, pocket, DeviceChange::add) && loadDevices(root)[5].handheld.model.isEmpty());
@@ -401,6 +431,23 @@ bool devicesFrom060(const QString& root) {
     pocket.handheld = {};
     CHECK(changeDevices(root, pocket, DeviceChange::edit) && loadDevices(root)[5].handheld.model == "Made Up 1000");
     CHECK(changeDevices(root, pocket, DeviceChange::remove) && stored() == rows);
+
+    // Whether memos go too is another. A list from before has none, which is off, and other kinds of handheld don't get it.
+    auto old = without;
+    old.remove("sendMemos");
+    CHECK(file.open(QIODevice::WriteOnly) && file.write(QJsonDocument(QJsonObject{{"version", 1}, {"devices", QJsonArray{old}}}).toJson()) > 0);
+    file.close();
+    pocket = loadDevices(root).value(0);
+    CHECK(pocket.id == "pocket" && !pocket.sendMemos);
+    pocket.sendMemos = true;
+    CHECK(changeDevices(root, pocket, DeviceChange::edit) && loadDevices(root)[0].sendMemos);
+    pocket.sendMemos = false;
+    pocket.lastSync = QDateTime::currentDateTimeUtc();
+    CHECK(changeDevices(root, pocket, DeviceChange::rememberSync) && loadDevices(root)[0].sendMemos);
+    CHECK(changeDevices(root, pocket, DeviceChange::edit) && !loadDevices(root)[0].sendMemos && stored()[0].toObject().value("sendMemos") == false);
+    pocket.mode = Mode::activeSync;
+    pocket.sendMemos = true;
+    CHECK(changeDevices(root, pocket, DeviceChange::edit) && !stored()[0].toObject().contains("sendMemos"));
     return QFile::remove(file.fileName());
 }
 
@@ -409,11 +456,13 @@ bool devicesFrom060(const QString& root) {
 bool pocketPcChoice(const QString& root) {
     const PocketPcPort older{"3-3.2", false, {}, 0, "/dev/ttyUSB1"}, newer{"3-1", true, {}, 0, "/dev/ttyUSB0"};
     QComboBox box;
-    fillPocketPcPorts(&box, {newer, older}, {});
+    fillPocketPcPorts(&box, {newer, older}, false, {});
     CHECK(box.count() == 2 && box.currentText() == "Any" && box.itemData(1).toString() == "3-3.2");
     // The saved one stays while it's unplugged.
-    fillPocketPcPorts(&box, {}, "3-9");
+    fillPocketPcPorts(&box, {}, false, "3-9");
     CHECK(box.currentText() == "USB port 3-9" && box.currentData().toString() == "3-9");
+    fillPocketPcPorts(&box, {newer, older}, true, {});
+    CHECK(box.count() == 2 && box.currentText() == "Any" && box.itemData(1).toString() == "3-1");
 
     bool passed = false;
     const auto steps = [&] {
@@ -436,6 +485,168 @@ bool pocketPcChoice(const QString& root) {
     CHECK(passed && saved && saved->mode == Mode::pocketPc && saved->serialPort.isEmpty() && saved->host.isEmpty());
     return true;
 }
+
+// On for a profile without memos or a Palm. Another profile changes it until it's clicked.
+bool memosChoice() {
+    QTemporaryDir folder;
+    const auto root = folder.path();
+    std::string error;
+    frondSync::SyncLibrary library;
+    CHECK(library.Open(root.toStdString(), error));
+    QMap<QString, SavedDevice> on;
+    for (const char* name : {"Empty", "Memos", "Palm"}) {
+        frondSync::ProfileInfo info;
+        frondSync::SyncProfile store;
+        CHECK(library.CreateProfile(name, info, error) && store.Open(library.ProfilePath(info), error));
+        auto& device = on[name];
+        device.id = device.name = name;
+        device.mode = Mode::pocketPc;
+        device.profileId = info.id;
+        device.profilePcId = store.PcId();
+        if (device.name != "Memos") continue;
+        frondSync::PimRecord memo;
+        memo.kind = frondSync::PimKind::memos;
+        memo.fields = {{"text", "Shovel"}};
+        CHECK(store.SavePimRecord(memo, error));
+    }
+    auto palm = on["Palm"];
+    palm.mode = Mode::palmUsb;
+    CHECK(changeDevices(root, palm, DeviceChange::add));
+
+    bool passed = false;
+    QCheckBox* box{};
+    const auto show = [&](const std::function<bool(QDialog*)>& steps, const SavedDevice* existing) {
+        passed = false;
+        QTimer::singleShot(0, [&] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            box = dialog ? dialog->findChild<QCheckBox*>("deviceSendMemos") : nullptr;
+            passed = box && steps(dialog);
+            if (passed) dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+            if (auto* open = qobject_cast<QDialog*>(QApplication::activeModalWidget())) open->reject();
+        });
+        return configureDevice(nullptr, root, existing);
+    };
+    // The box after picking a profile.
+    const auto with = [&](QDialog* dialog, const QString& name) {
+        auto* profile = dialog->findChild<QComboBox*>("deviceProfile");
+        profile->setCurrentIndex(profile->findText(name));
+        return box->isChecked();
+    };
+    const auto pocketPc = [](QDialog* dialog) {
+        dialog->findChild<QLineEdit*>("deviceName")->setText("iPAQ");
+        auto* family = dialog->findChild<QComboBox*>("deviceFamily");
+        family->setCurrentIndex(family->findText("Pocket PC 2003"));
+    };
+    auto saved = show([&](QDialog* dialog) {
+        CHECK(!box->isVisible());
+        dialog->findChild<QComboBox*>("deviceFamily")->setCurrentIndex(1);
+        CHECK(!box->isVisible());
+        pocketPc(dialog);
+        CHECK(box->isVisible() && box->text().remove('&') == "Send this profile's memos to the handheld");
+        CHECK(with(dialog, "Empty") && !with(dialog, "Memos") && !with(dialog, "Palm") && with(dialog, "New profile…") && !with(dialog, "Memos"));
+        CHECK(with(dialog, "Empty"));
+        return true;
+    }, nullptr);
+    CHECK(passed && saved && saved->sendMemos);
+    // Clicked, which another profile doesn't change.
+    saved = show([&](QDialog* dialog) {
+        pocketPc(dialog);
+        CHECK(!with(dialog, "Memos"));
+        box->click();
+        CHECK(with(dialog, "Empty") && with(dialog, "Palm"));
+        return true;
+    }, nullptr);
+    CHECK(passed && saved && saved->sendMemos);
+    // Not for another kind of handheld.
+    saved = show([&](QDialog* dialog) {
+        pocketPc(dialog);
+        CHECK(with(dialog, "Empty"));
+        dialog->findChild<QComboBox*>("deviceFamily")->setCurrentIndex(1);
+        dialog->findChild<QComboBox*>("deviceConnection")->setCurrentIndex(1);
+        return true;
+    }, nullptr);
+    CHECK(passed && saved && saved->mode == Mode::windowsMobileUsb && !saved->sendMemos);
+
+    // A saved one keeps what it has with its own profile.
+    const auto& off = on["Empty"];
+    saved = show([&](QDialog* dialog) {
+        CHECK(box->isVisible() && !box->isChecked());
+        return !with(dialog, "Memos") && !with(dialog, "Empty");
+    }, &off);
+    CHECK(passed && saved && !saved->sendMemos);
+    auto sends = on["Memos"];
+    sends.sendMemos = true;
+    saved = show([&](QDialog* dialog) { return box->isChecked() && !with(dialog, "Palm") && with(dialog, "Memos"); }, &sends);
+    CHECK(passed && saved && saved->sendMemos);
+    // A Palm changed to a Pocket PC isn't in its own way.
+    saved = show([&](QDialog* dialog) {
+        pocketPc(dialog);
+        return box->isChecked();
+    }, &palm);
+    CHECK(passed && saved && saved->sendMemos);
+    return true;
+}
+
+// Windows Mobile has addresses or a USB port.
+bool windowsMobileChoice(const QString& root) {
+    bool passed = false;
+    const auto show = [&](const std::function<bool(QDialog*)>& steps, const SavedDevice* existing) {
+        passed = false;
+        QTimer::singleShot(0, [&] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            passed = dialog && steps(dialog);
+            if (auto* open = qobject_cast<QDialog*>(QApplication::activeModalWidget())) open->reject();
+        });
+        return configureDevice(nullptr, root, existing);
+    };
+    const auto box = [](QDialog* dialog, const char* name) { return dialog->findChild<QComboBox*>(name); };
+    // Whether only the addresses show, or only the USB port.
+    const auto shows = [&](QDialog* dialog, bool addresses) {
+        return dialog->findChild<QLineEdit*>("deviceHost")->isVisible() == addresses && dialog->findChild<QLineEdit*>("devicePeer")->isVisible() == addresses &&
+               box(dialog, "deviceUsbPort")->isVisible() != addresses && !box(dialog, "deviceSerialPort")->isVisible();
+    };
+    const auto save = [](QDialog* dialog) { dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click(); };
+    auto saved = show([&](QDialog* dialog) {
+        dialog->findChild<QLineEdit*>("deviceName")->setText("rx");
+        box(dialog, "deviceFamily")->setCurrentIndex(box(dialog, "deviceFamily")->findText("Windows Mobile"));
+        auto* connection = box(dialog, "deviceConnection");
+        CHECK(connection->count() == 2 && connection->itemText(0) == "ActiveSync over IP" && connection->itemText(1) == "USB cable");
+        CHECK(connection->currentIndex() == 0 && shows(dialog, true));
+        connection->setCurrentIndex(1);
+        CHECK(shows(dialog, false) && box(dialog, "deviceUsbPort")->currentText() == "Any");
+        save(dialog);
+        return true;
+    }, nullptr);
+    CHECK(passed && saved && saved->mode == Mode::windowsMobileUsb && saved->serialPort.isEmpty() && saved->host.isEmpty() && saved->peer.isEmpty());
+
+    // Its port stays while it's unplugged, and isn't offered for the older kind.
+    saved->serialPort = "3-9";
+    const auto edited = show([&](QDialog* dialog) {
+        CHECK(box(dialog, "deviceFamily")->currentText() == "Windows Mobile" && box(dialog, "deviceConnection")->currentText() == "USB cable");
+        auto* cable = box(dialog, "deviceUsbPort");
+        CHECK(shows(dialog, false) && cable->currentData() == "3-9");
+        box(dialog, "deviceFamily")->setCurrentIndex(2);
+        CHECK(shows(dialog, false) && cable->findData("3-9") < 0 && cable->currentText() == "Any");
+        box(dialog, "deviceFamily")->setCurrentIndex(1);
+        CHECK(shows(dialog, true));
+        box(dialog, "deviceConnection")->setCurrentIndex(1);
+        CHECK(cable->currentData() == "3-9");
+        save(dialog);
+        return true;
+    }, &*saved);
+    CHECK(passed && edited && edited->mode == Mode::windowsMobileUsb && edited->serialPort == "3-9");
+
+    // Changed to addresses, which leaves nothing of the USB port.
+    const auto network = show([&](QDialog* dialog) {
+        box(dialog, "deviceConnection")->setCurrentIndex(0);
+        dialog->findChild<QLineEdit*>("deviceHost")->setText("192.168.1.2");
+        dialog->findChild<QLineEdit*>("devicePeer")->setText("192.168.1.3");
+        save(dialog);
+        return true;
+    }, &*saved);
+    CHECK(passed && network && network->mode == Mode::activeSync && network->peer == "192.168.1.3" && network->serialPort != "3-9");
+    return true;
+}
 #endif
 
 bool question() {
@@ -444,18 +655,19 @@ bool question() {
     CHECK(handheldQuestionText("My Palm", "Home", dan, {"palm:0000abcd:Dan", "Dan"})
               .startsWith("My Palm syncs with “Dan (00001234)”, but “Dan (0000ABCD)” connected."));
     CHECK(handheldQuestionText("My Palm", "Home", dan, {}).contains("is new or was reset"));
-    // An older Pocket PC, which syncs only files.
+    // An older Pocket PC.
     const Handheld sam{"winmo:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", "Sam", "Made Up 1000"};
-    const auto first = handheldQuestionText("iPAQ", "Home", {}, sam, true);
-    CHECK(first.startsWith("“Sam (Made Up 1000)” connected for the first time.") && first.contains("Use it as iPAQ? Its files sync with the Home profile."));
-    CHECK(handheldQuestionText("iPAQ", "Home", {"winmo:00", "Eve"}, sam, true).contains("Its files sync"));
+    const auto first = handheldQuestionText("iPAQ", "Home", {}, sam);
+    CHECK(first.startsWith("“Sam (Made Up 1000)” connected for the first time.") && first.contains("Use it as iPAQ? Its records sync with the Home profile."));
+    CHECK(handheldQuestionText("iPAQ", "Home", {"winmo:00", "Eve"}, sam).contains("Its records sync"));
+    CHECK(handheldQuestionText("rx", "Home", {}, sam).contains("Use it as rx? Its records sync with the Home profile."));
     // Two with one name, the saved one with and without its model.
-    CHECK(handheldQuestionText("iPAQ", "Home", {"winmo:abababababababababababababababab", "Sam"}, sam, true)
+    CHECK(handheldQuestionText("iPAQ", "Home", {"winmo:abababababababababababababababab", "Sam"}, sam)
               .startsWith("iPAQ syncs with “Sam (ABABABAB)”, but “Sam (Made Up 1000) (CDCDCDCD)” connected."));
-    CHECK(handheldQuestionText("iPAQ", "Home", {"winmo:abababababababababababababababab", "Sam", "Made Up 1000"}, sam, true)
+    CHECK(handheldQuestionText("iPAQ", "Home", {"winmo:abababababababababababababababab", "Sam", "Made Up 1000"}, sam)
               .startsWith("iPAQ syncs with “Sam (Made Up 1000) (ABABABAB)”, but “Sam (Made Up 1000) (CDCDCDCD)” connected."));
     // Two with one ID.
-    CHECK(handheldQuestionText("iPAQ", "Home", {sam.key, "Sam", "Made Up 2000"}, sam, true)
+    CHECK(handheldQuestionText("iPAQ", "Home", {sam.key, "Sam", "Made Up 2000"}, sam)
               .startsWith("iPAQ syncs with “Sam (Made Up 2000)”, but “Sam (Made Up 1000)” connected."));
     CHECK(handheldName("Ren\xe9") == QString::fromUtf8("René"));
     return true;
@@ -472,7 +684,7 @@ int main(int argc, char** argv) {
     if (!savedPort(data.path())) return 1;
 #endif
 #ifdef FRONDLY_POCKET_PC
-    if (!pocketPcChoice(data.path())) return 1;
+    if (!pocketPcChoice(data.path()) || !memosChoice() || !windowsMobileChoice(data.path())) return 1;
 #endif
 #ifdef FRONDLY_PALM_USB
     if (!usbChoice(data.path())) return 1;

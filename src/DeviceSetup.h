@@ -14,12 +14,13 @@ namespace frondSync { class SyncLibrary; }
 
 struct SavedDevice {
     QString id, name, host, peer;
-    QString serialPort;  // for an older Pocket PC its USB port, or empty for any
+    QString serialPort;  // for a Pocket PC on a USB cable its USB port, or empty for any
     DeviceConnection::Mode mode{DeviceConnection::Mode::palmNetwork};
     qint64 profileId{};
     uint32_t profilePcId{};
     QDateTime lastSync;
     Handheld handheld;  // empty until the first sync
+    bool sendMemos{false};  // the profile's own memos go to a Pocket PC 2003
 };
 
 QList<SavedDevice> loadDevices(const QString& syncRoot);
@@ -36,8 +37,8 @@ struct SerialPort {
 };
 // USB ports first and built-in ones without a description last.
 void sortSerialPorts(QList<SerialPort>& ports);
-// The USB ports with an older Pocket PC, after a choice for the only one. Keeps the current choice, plugged in or not.
-void fillPocketPcPorts(QComboBox* box, const QList<PocketPcPort>& ports, const QString& current);
+// The USB ports with a newer or older Pocket PC, after a choice for the only one. Keeps the current choice, plugged in or not.
+void fillPocketPcPorts(QComboBox* box, const QList<PocketPcPort>& ports, bool newer, const QString& current);
 // Fills the list and keeps the current choice, plugged in or not.
 void fillSerialPorts(QComboBox* box, QList<SerialPort> ports, const QString& current);
 // The port's name, also when it was typed in.
@@ -50,5 +51,4 @@ QString deviceProfileName(frondSync::SyncLibrary& library, const SavedDevice& de
 Handheld expectedHandheld(frondSync::SyncLibrary& library, const QString& syncRoot, const SavedDevice& device);
 // The handheld's folder the profile's files sync with, or nothing until they have.
 QString handheldFilesFolder(frondSync::SyncLibrary& library, const QString& syncRoot, const SavedDevice& device);
-QString handheldQuestionText(const QString& device, const QString& profile, const Handheld& expected, const Handheld& connected,
-                             bool filesOnly = false);
+QString handheldQuestionText(const QString& device, const QString& profile, const Handheld& expected, const Handheld& connected);

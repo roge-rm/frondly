@@ -45,11 +45,28 @@ Frondly only accepts connections from the handheld address you enter. Use a netw
 
 ## Windows Mobile
 
-The handheld needs an IPv4 connection to the computer, like PPP, or USB when the computer sees it as a network connection. The one I tested with, an iPAQ rx5915, used PPP over USB serial.
+If the handheld has a password, it depends on the version:
 
-1. Enter the **Computer IPv4 address** and the **Handheld IPv4 address** on that connection.
-2. Click **Connect**. Frondly wakes the handheld, so you don't have to start anything there.
+- Windows Mobile 5: Frondly asks for it each time you connect. It isn't saved.
+- Windows Mobile 6: unlock the handheld itself when Frondly tells you to.
+
+### With a USB cable
+
+This only works on Linux, with Windows Mobile 5 and 6. I've tested it with an iPAQ rx5915. Frondly only finds handhelds with the USB ID `03f0:1016`, `lsusb` shows yours. If the computer sees the handheld as a network connection (RNDIS), connect [over a network](#over-a-network) instead.
+
+1. Set **Handheld** to **Windows Mobile** and **Connection** to **USB cable**.
+2. Plug it in and click **Connect**.
 3. Answer the partnership question. **Yes** sets one up and syncs Pocket Outlook. **Connect as guest** only does files and apps.
+
+If Frondly isn't allowed to use the port, see [Allow the port on Linux](#allow-the-port-on-linux). For a build from source, copy `packaging/70-frondly.rules` to `/etc/udev/rules.d/` first.
+
+### Over a network
+
+The handheld needs an IPv4 connection to the computer, like PPP, or USB when the computer sees it as a network connection.
+
+1. Set **Handheld** to **Windows Mobile** and **Connection** to **ActiveSync over IP**. Enter the **Computer IPv4 address** and the **Handheld IPv4 address** on that connection.
+2. Click **Connect**. Frondly wakes the handheld, so you don't have to start anything there.
+3. Answer the partnership question, same as with a USB cable.
 
 If it hasn't answered after about 10 seconds, Frondly shows the address it's trying. Check that the handheld is on and the address is right.
 
@@ -61,11 +78,30 @@ If it hasn't answered after about 10 seconds, Frondly shows the address it's try
 
 ## Pocket PC 2003
 
-This only works on Linux, with a USB cable, and only does files and apps. Files need [names Windows Mobile can use](files-and-apps.md#copy-files-to-windows-mobile). Set **Handheld** to **Pocket PC 2003**, plug it in and click **Connect**. For a build from source, copy `packaging/70-frondly.rules` to `/etc/udev/rules.d/` first.
+This only works on Linux, with an HP iPAQ on a USB cable. Contacts, calendar, tasks, memos, files and apps sync. Files need [names Windows Mobile can use](files-and-apps.md#copy-files-to-windows-mobile). Set **Handheld** to **Pocket PC 2003**, plug it in and click **Connect**. For a build from source, copy `packaging/70-frondly.rules` to `/etc/udev/rules.d/` first.
+
+Some things in a record stay on the handheld and don't show in Frondly:
+
+- Attendees and busy status.
+- The end of an appointment that ends on a later day.
+- A new time for just one day of a repeating appointment. Frondly keeps showing the old time for that day. The sync result counts the days you changed.
+- Drawings in a note. You see the typed text here, but if you edit it, the edit doesn't go to the handheld.
+
+Typed notes on the handheld become memos in Frondly, and changes go both ways. The note's folder is the memo's category.
+
+**Send this profile's memos to the handheld** in the device's settings also sends the memos you already have in Frondly and the ones you add there. If it's off, only notes that came from the handheld sync, and memos that went over before. The sync result counts the memos that stay.
+
+- A note with a drawing, recording or formatting shows its text here. Editing or deleting it here doesn't change it on the handheld.
+- A note with only handwriting, a drawing or a recording stays on the handheld. The sync result counts these, apart from sound files.
+- Private memos, ones over about 45 KB and ones with letters outside Latin-1 (€ is fine) stay in Frondly.
+
+If you change the time zone on the handheld, appointment times in Frondly change with it at the next sync.
 
 If the handheld has a password, Frondly asks for it each time you connect. It isn't saved.
 
 ## Allow port 990 on Linux
+
+This is only for Windows Mobile with **ActiveSync over IP**. A USB cable doesn't need it.
 
 With the .deb or .rpm package you don't have to do anything, it lets Frondly use port 990.
 

@@ -1,6 +1,7 @@
 #pragma once
 
-// A Pocket PC 2003 on a USB cable: a pseudoterminal with CLIENT, PPP, TCP, the control connection and RAPI 1.
+// A Pocket PC 2003 on a USB cable: a pseudoterminal with CLIENT, PPP, TCP, the control connection, RAPI 1 and
+// Pocket Outlook's contacts, calendar, tasks and notes.
 // It runs on a thread of its own, so it goes on while the window's thread waits.
 
 #include <algorithm>
@@ -17,9 +18,12 @@
 
 #include <QByteArray>
 #include <QMap>
+#include <QSet>
 #include <QString>
+#include <QStringList>
 
 #include "PocketPc.h"
+#include "sync/PocketOutlookRecord.h"
 
 class PocketPcSimulator {
  public:
@@ -27,6 +31,7 @@ class PocketPcSimulator {
     QByteArray guid{QByteArray(16, '\xcd')}, name{"Sam"};
     std::atomic<bool> refuse990{false};  // as after a link that was cut
     std::atomic<bool> silent{false};     // never sends CLIENT
+    std::atomic<int> greetingDelayMs{0};  // before the first CLIENT
     std::atomic<bool> staysUp{false};    // doesn't hang up after a session
     std::atomic<bool> closesOnWrong{false};  // the connection, after a wrong password
     std::atomic<int> muteRestart{0};  // starts over by itself when this password comes, counted from 1, with no reply
@@ -35,8 +40,14 @@ class PocketPcSimulator {
     std::atomic<int> greetings{0}, refusals{0}, pings{0}, versions{0}, reads{0}, writes{0}, hangUps{0};
     std::atomic<int> turnedAway{0};  // its connection for internet sharing
     std::atomic<int> unknown{0};  // calls it has no answer for
+    std::atomic<int> changes{0};  // calls that write a file, a folder or the registry
     std::atomic<int> rightPasswords{0}, wrongPasswords{0};  // on either connection
     static constexpr uint8_t passwordKey = 0x3e;
+    std::atomic<int> replications{0}, recordWrites{0}, recordDeletes{0};  // the last two by the computer
+    std::atomic<bool> cutOnDelete{false};  // unplugged when the computer deletes a record
+    std::atomic<bool> noTasks{false};      // doesn't offer them
+    // How replication numbers them here.
+    enum Type : uint32_t { appointments = 0x2711, contacts = 0x2712, tasks = 0x2713, notes = 0x2714 };
 
     PocketPcSimulator() { worker = std::thread([this] { run(); }); }
     ~PocketPcSimulator() {
@@ -85,6 +96,50 @@ class PocketPcSimulator {
         std::lock_guard lock(mutex);
         files[path] = data;
     }
+    // What the registry has besides its own ID, by path. Each value starts with its type in 4 bytes.
+    QMap<QString, QByteArray> storedRegistry() {
+        std::lock_guard lock(mutex);
+        return registry;
+    }
+    void setRegistry(const QMap<QString, QByteArray>& values) {
+        std::lock_guard lock(mutex);
+        registry = values;
+    }
+    // Records by number, as replication sends them. Changed ones are listed as changed until the computer marks them.
+    QMap<uint32_t, QByteArray> storedRecords(Type type) {
+        std::lock_guard lock(mutex);
+        return outlook[type];
+    }
+    uint32_t addRecord(Type type, const QByteArray& data) {
+        std::lock_guard lock(mutex);
+        outlook[type][++lastRecord] = data;
+        changed.insert(lastRecord);
+        return lastRecord;
+    }
+    void changeRecord(Type type, uint32_t id, const QByteArray& data) {
+        std::lock_guard lock(mutex);
+        outlook[type][id] = data;
+        changed.insert(id);
+    }
+    void removeRecord(Type type, uint32_t id) {
+        std::lock_guard lock(mutex);
+        outlook[type].remove(id);
+        changed.remove(id);
+    }
+    static QByteArray words(std::initializer_list<uint32_t> values) {
+        QByteArray out;
+        for (const auto value : values)
+            for (int shift = 0; shift < 32; shift += 8) out += char(value >> shift);
+        return out;
+    }
+    // A note is a whole file after its attributes and path. The handheld gives it with 2 bytes more before the file,
+    // which are zero for typed text.
+    static QByteArray storedNote(QByteArray sent) {
+        qsizetype end = 4;
+        while (end + 2 <= sent.size() && (sent[end] || sent[end + 1])) end += 2;
+        return sent.insert(end + 2, QByteArray(2, '\0'));
+    }
+    static inline const QString partners{"Software\\Microsoft\\Windows CE Services\\Partners"};
 
  private:
     using Clock = std::chrono::steady_clock;
@@ -109,8 +164,8 @@ class PocketPcSimulator {
         ourLcp = theirLcp = ourIpcp = theirIpcp = false;
         address = 0;
         greeted = 0;
-        nextGreeting = Clock::now();
-        control = rapi = {};
+        nextGreeting = Clock::now() + std::chrono::milliseconds(greetingDelayMs);
+        control = rapi = command = records = {};
         controlLocked = rapiLocked = !password.isEmpty();
         hungUp = false;
         written = 0;
@@ -156,6 +211,8 @@ class PocketPcSimulator {
             }
             flush(control);
             flush(rapi);
+            flush(command);
+            flush(records);
             // It hangs up by itself once both connections have ended.
             if (up && !hungUp && !staysUp && control.port && control.done() && (!rapi.port || rapi.done())) {
                 hungUp = true;
@@ -319,7 +376,7 @@ class PocketPcSimulator {
             }
             return;
         }
-        auto& to = port == 990 ? rapi : control;
+        auto& to = port == 990 ? rapi : port == command.port ? command : port == records.port ? records : control;
         if (!to.port || port != to.port || peer != to.peer) return;
         if (flags & rst) {
             to.open = false;
@@ -333,6 +390,7 @@ class PocketPcSimulator {
             to.received = sequence + 1;
             to.open = true;
             sendTcp(to, ack, {});
+            if (&to != &control) return;
             to.out += QByteArray(4, '\0');
             if (controlLocked) to.out += words({0x00040000u | passwordKey});
             to.out += information();
@@ -348,6 +406,8 @@ class PocketPcSimulator {
             }
         }
         if (!data.isEmpty() || (flags & fin)) sendTcp(to, ack, {});
+        if (&to == &command) return answerCommands();
+        if (&to == &records) return takeRecords();
         if (&to == &control ? controlLocked : rapiLocked) {
             takePassword(to, &to == &control ? controlLocked : rapiLocked, &to == &control ? 2 : 1);
             return;
@@ -356,12 +416,103 @@ class PocketPcSimulator {
         else answerCalls();
     }
 
-    static QByteArray words(std::initializer_list<uint32_t> values) {
-        QByteArray out;
-        for (const auto value : values)
-            for (int shift = 0; shift < 32; shift += 8) out += char(value >> shift);
-        return out;
+    // Replication: numbered commands with their size on one connection, records on the other.
+    static QByteArray halves(uint32_t low, uint32_t high) { return words({low | high << 16}); }
+    void say(uint32_t code, const QByteArray& data) { command.out += halves(code, uint32_t(data.size())) + data; }
+    void connectReplication() {
+        ++replications;
+        command = {1026, 5678, 2000};
+        records = {1027, 5678, 3000};
+        for (auto* each : {&command, &records}) {
+            sendTcp(*each, syn, {});
+            ++each->next;
+        }
     }
+    QList<std::pair<uint32_t, const char*>> offered() const {
+        QList<std::pair<uint32_t, const char*>> all{{appointments, "Appointment"}, {contacts, "Contact"}, {notes, "Ink"}};
+        if (!noTasks) all.append({tasks, "Task"});
+        return all;
+    }
+    void list(uint32_t type) {
+        QByteArray same, other;
+        for (const auto id : outlook[type].keys()) (changed.contains(id) ? other : same) += words({id});
+        say(0x69, words({0x04000000, type, uint32_t(other.size() / 4), uint32_t(same.size() + other.size())}) + same + other);
+        say(0x69, words({0x06000000, type, 0, 0}));
+    }
+    void answerCommands() {
+        while (command.in.size() >= 4) {
+            const auto code = get32(command.in, 0) & 0xffff, size = get32(command.in, 0) >> 16;
+            if (command.in.size() < 4 + qsizetype(size)) return;
+            const auto data = command.in.mid(4, size);
+            command.in.remove(0, 4 + size);
+            if (code == 0x6f) {
+                const auto types = offered();
+                auto reply = words({code, 0, 0, 0, 0, 0, 0, 0, uint32_t(types.size())});
+                for (const auto& [type, name] : types) {
+                    QByteArray entry(384, '\0');
+                    const auto text = wide(name);
+                    entry.replace(4, text.size(), text);
+                    entry.replace(364, 8, words({type, uint32_t(outlook[type].size())}));
+                    reply += entry;
+                }
+                say(0x6c, reply);
+            } else if (code == 0x70) {
+                // It names the types it doesn't want.
+                QSet<uint32_t> unwanted;
+                for (uint32_t i = 0; i < get32(data, 28); ++i) unwanted.insert(get32(data, 32 + 4 * i));
+                say(0x6c, words({code}));
+                for (const auto& type : offered())
+                    if (!unwanted.contains(type.first)) list(type.first);
+            } else if (code == 0x67) {
+                const auto type = get32(data, 4), count = get32(data, 8);
+                QByteArray out;
+                bool all = true;
+                for (uint32_t i = 0; i < count; ++i) {
+                    const auto id = get32(data, 12 + 4 * i);
+                    const auto record = outlook[type].value(id);
+                    all &= !record.isEmpty();
+                    out += words({id, type, 0}) + halves(uint32_t(record.size()), 0x8000) + record + QByteArray(-record.size() & 3, '\0');
+                }
+                // With one of them missing it sends none.
+                records.out += (all ? out : QByteArray{}) + words({UINT32_MAX, 0, 0});
+            } else if (code == 0x65) {
+                changed.remove(get32(data, 4));
+            } else if (code == 0x66) {
+                if (cutOnDelete) return closePort();
+                const auto type = get32(data, 4), id = get32(data, 8);
+                if (outlook[type].remove(id)) ++recordDeletes, say(0x65, words({type, id, id, 0x80000001}));
+                else say(0x6e, words({type, id, 0x80070057, 0}));
+            } else ++unknown;
+        }
+    }
+    // A change has only the properties to replace. The handheld keeps the others but for the categories.
+    static QByteArray merged(const QByteArray& before, const QByteArray& change) {
+        frondSync::RraRecord record, sent;
+        std::string error;
+        if (before.isEmpty()) return change;
+        if (!frondSync::DecodeRraRecord({before.begin(), before.end()}, record, error) ||
+            !frondSync::DecodeRraRecord({change.begin(), change.end()}, sent, error)) qFatal("%s", error.c_str());
+        auto& values = record.values;
+        values.erase(std::remove_if(values.begin(), values.end(), [&](const auto& value) {
+            return value.id == frondSync::rraCategoriesId || std::any_of(sent.values.begin(), sent.values.end(), [&](const auto& each) { return each.id == value.id; });
+        }), values.end());
+        values.insert(values.end(), sent.values.begin(), sent.values.end());
+        const auto bytes = frondSync::EncodeRraRecord(record);
+        return {reinterpret_cast<const char*>(bytes.data()), qsizetype(bytes.size())};
+    }
+    void takeRecords() {
+        while (records.in.size() >= 16) {
+            const auto size = qsizetype(get32(records.in, 12) & 0xffff), whole = 16 + ((size + 3) & ~qsizetype(3));
+            if (records.in.size() < whole) return;
+            const auto asked = get32(records.in, 0), type = get32(records.in, 4), id = asked ? asked : ++lastRecord;
+            const auto sent = records.in.mid(16, size);
+            outlook[type][id] = type == notes ? storedNote(sent) : merged(outlook[type].value(id), sent);
+            records.in.remove(0, whole);
+            ++recordWrites;
+            say(0x65, words({type, asked, id, 0}));
+        }
+    }
+
     static QByteArray wide(const QByteArray& text) {
         QByteArray out;
         for (const char letter : text) out += letter, out += '\0';
@@ -420,11 +571,34 @@ class PocketPcSimulator {
     }
     QByteArray answer(uint32_t call, const QByteArray& body) {
         qsizetype at = 0;
+        for (const uint32_t change : {0x07, 0x17, 0x1a, 0x1c, 0x20, 0x27}) changes += call == change;
         switch (call) {
             case 0x3b: ++versions; return words({0, 1, 20}) + QByteArray(20, '\1');
-            case 0x1e: return words({0, 0, 5});
-            case 0x26: return words({0, 0, 1, 4, 1, 3, 1, 16, 1}) + guid + words({1, 4, 1, 16});
+            case 0x1e:  // open a key
+            case 0x20: {  // or make it
+                const auto path = text(body, 12, get32(body, 8));
+                const auto below = registry.lowerBound(path + '\\');
+                const bool there = path == partners || (below != registry.end() && below.key().startsWith(path + '\\'));
+                if (call == 0x1e && !there) return words({0, 2});
+                if (!keys.contains(path)) keys.append(path);
+                return words({0, 0, uint32_t(keys.indexOf(path) + 5), there ? 2u : 1u});
+            }
+            case 0x26: {
+                at = 4;
+                const auto path = keys.value(get32(body, 0) - 5) + '\\' + optional(body, at);
+                const auto value = path == partners + "\\NetworkGUID" ? words({3}) + guid : registry.value(path);
+                if (value.isEmpty()) return words({0, 2});
+                const auto size = uint32_t(value.size() - 4);
+                return words({0, 0, 1, 4, 1}) + value.left(4) + words({1, size, 1}) + value.mid(4) + words({1, 4, 1, size});
+            }
+            case 0x27: {
+                at = 4;
+                const auto path = keys.value(get32(body, 0) - 5) + '\\' + optional(body, at);
+                registry[path] = body.mid(at, 4) + body.mid(at + 16, get32(body, at + 8));
+                return words({0, 0});
+            }
             case 0x21: return words({0, 0});
+            case 0x38: connectReplication(); return words({1});
             case 0x44: return words({0, 13}) + wide("\\My Documents").chopped(2);
             case 0x17: return words({0, 1});
             case 0x03: return words({0, 0x10});
@@ -445,7 +619,7 @@ class PocketPcSimulator {
                 const auto path = text(body, 28, get32(body, 24));
                 const bool writing = get32(body, 0) & 0x40000000;
                 if (writing ? get32(body, 8) == 1 && files.contains(path) : !files.contains(path)) return words({2, UINT32_MAX});
-                if (writing) files[path].clear();
+                if (writing) files[path].clear(), ++changes;
                 used = path;
                 offset = 0;
                 return words({0, 7});
@@ -486,8 +660,12 @@ class PocketPcSimulator {
     uint32_t address{0};
     int greeted{0}, written{0};
     Clock::time_point nextGreeting;
-    Tcp control, rapi, sharing;
-    QMap<QString, QByteArray> files;
+    Tcp control, rapi, sharing, command, records;
+    QMap<uint32_t, QMap<uint32_t, QByteArray>> outlook;  // by type
+    QSet<uint32_t> changed;
+    uint32_t lastRecord{0x100};
+    QMap<QString, QByteArray> files, registry;
+    QStringList keys;  // open or opened before, with handles from 5
     QString used;
     qsizetype offset{0};
     std::thread worker;

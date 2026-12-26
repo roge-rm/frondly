@@ -32,10 +32,10 @@
 
 #include "Wipe.h"
 #include "net/LegacySyncLink.h"
+#include "net/SerialSyncLink.h"
 #include "sync/ActiveSync.h"
 
 using namespace std::chrono_literals;
-using Link = frondNet::LegacySyncLink;
 
 namespace {
 constexpr int vendor = 0x03f0, product = 0x1016;
@@ -45,6 +45,13 @@ constexpr int patienceMs = 3000;      // for udev and another copy of Frondly to
 constexpr int driverMs = 5000;        // for the serial port to come back
 constexpr int unplugMs = 2000;        // DTR off, long enough for the handheld to notice
 constexpr int lookMs = 100;
+// A newer handheld says it's there up to four times in about 10 seconds, then not until it's restarted or plugged in.
+constexpr int greetingMs = 15000;
+// After a cut an older one was seen to take 35 seconds.
+constexpr int cutGreetingMs = 60000;
+// A restarted newer one usually greets within 2 seconds, but took about 60 after a greeting nobody answered.
+constexpr int wokenGreetingMs = 75000;
+constexpr int hangUpMs = 4900;        // Frond's links give up on the handheld hanging up after 5 seconds
 
 QString tr(const char* text) { return QCoreApplication::translate("PocketPc", text); }
 
@@ -60,6 +67,36 @@ void close(int& file) {
 
 QString cannotOpen(const QString& path, int error) {
     return tr("Could not open %1: %2").arg(path, qt_error_string(error));
+}
+
+// One of Frond's links, which have the same functions and states.
+template <class Link>
+class FrondLink : public HandheldLink {
+ public:
+    explicit FrondLink(std::shared_ptr<frondSync::ActiveSyncSession> session) : link(std::move(session), true) {}
+    void FromDevice(const uint8_t* data, size_t size, uint64_t nowNs) override { link.FromDevice(data, size, nowNs); }
+    size_t ToDevice(uint8_t* data, size_t max, uint64_t nowNs) override { return link.ToDevice(data, max, nowNs); }
+    bool PasswordOnWire() const override { return link.PasswordOnWire(); }
+    void Service(uint64_t nowNs) override { link.Service(nowNs); }
+    void Lost() override { link.Lost(); }
+    State GetState() const override {
+        switch (link.GetState()) {
+            case Link::State::waiting: return State::waiting;
+            case Link::State::negotiating: return State::negotiating;
+            case Link::State::up: return State::up;
+            case Link::State::closing: return State::closing;
+            case Link::State::closed: break;
+        }
+        return State::closed;
+    }
+
+ private:
+    Link link;
+};
+
+template <class Link>
+std::unique_ptr<HandheldLink> makeLink(std::shared_ptr<frondSync::ActiveSyncSession> session) {
+    return std::make_unique<FrondLink<Link>>(std::move(session));
 }
 
 // The device itself says whether it has a serial number, which Linux can fail to read.
@@ -107,6 +144,14 @@ bool rawPort(int file) {
     cfmakeraw(&settings);
     settings.c_cflag |= CLOCAL | CREAD;
     return !tcsetattr(file, TCSANOW, &settings);
+}
+
+// Another handheld can have got this serial port's number since it was looked up.
+bool isPortOf(const QString& socket, const QString& path, int port) {
+    const auto tty = "/sys/class/tty/" + QFileInfo(path).fileName();
+    struct stat opened{};
+    return !fstat(port, &opened) && QFileInfo(tty).canonicalFilePath().contains('/' + socket + '/') &&
+           read(tty + "/dev") == QStringLiteral("%1:%2").arg(major(opened.st_rdev)).arg(minor(opened.st_rdev));
 }
 
 // Bytes on their way to the handheld, which can hold its password.
@@ -159,6 +204,23 @@ struct Log {
 };
 }
 
+HandheldKind handheldKind(bool newer) {
+    using Transport = frondSync::ActiveSyncSession::Transport;
+    HandheldKind kind;
+    kind.session = [transport = newer ? Transport::serial : Transport::legacy] {
+        return std::make_shared<frondSync::ActiveSyncSession>(transport);
+    };
+    if (newer) {
+        kind.greetingMs = greetingMs;
+        kind.cutGreetingMs = cutGreetingMs;
+        kind.wokenGreetingMs = wokenGreetingMs;
+        kind.link = makeLink<frondNet::SerialSyncLink>;
+    } else {
+        kind.link = makeLink<frondNet::LegacySyncLink>;
+    }
+    return kind;
+}
+
 QList<PocketPcPort> pocketPcPorts(const QString& folder) {
     QList<PocketPcPort> ports;
     // The entries are links into the device tree, and dangle while a handheld is being unplugged.
@@ -180,26 +242,29 @@ QList<PocketPcPort> pocketPcPorts(const QString& folder) {
     return ports;
 }
 
-std::optional<PocketPcPort> choosePocketPc(const QList<PocketPcPort>& ports, const QString& socket, QString& problem) {
+std::optional<PocketPcPort> choosePocketPc(const QList<PocketPcPort>& ports, const QString& socket, bool newer, QString& problem) {
     std::optional<PocketPcPort> found;
-    bool newer = false, elsewhere = false;
+    bool other = false, elsewhere = false;
     for (const auto& port : ports) {
         const bool here = socket.isEmpty() || port.socket == socket;
-        if (port.newer) {
-            newer |= here;
+        if (port.newer != newer) {
+            other |= here;
         } else if (!here) {
             elsewhere = true;
         } else if (found) {
-            problem = tr("More than one older Pocket PC is connected. Unplug the others, or choose this one's USB port in Edit device.");
+            problem = newer ? tr("More than one Windows Mobile handheld is connected. Unplug the others, or choose this one's USB port in Edit device.")
+                            : tr("More than one older Pocket PC is connected. Unplug the others, or choose this one's USB port in Edit device.");
             return std::nullopt;
         } else {
             found = port;
         }
     }
     if (found) problem.clear();
-    else if (newer) problem = tr("The handheld on the USB cable has a newer Windows Mobile. Add it as Windows Mobile.");
+    else if (other) problem = newer ? tr("The handheld on the USB cable is an older Pocket PC. Add it as Pocket PC 2003.")
+                                    : tr("The handheld on the USB cable has a newer Windows Mobile. Add it as Windows Mobile.");
     else if (elsewhere) problem = tr("The handheld isn't in USB port %1. Choose its port in Edit device.").arg(socket);
-    else problem = tr("No older Pocket PC is connected. Plug it in, turn it on and try again.");
+    else problem = newer ? tr("No Windows Mobile handheld is connected. Plug it in, turn it on and try again.")
+                         : tr("No older Pocket PC is connected. Plug it in, turn it on and try again.");
     return found;
 }
 
@@ -264,7 +329,12 @@ void PocketPcStop::waitBusy(int time) const {
     state->changed.wait_for(lock, std::chrono::milliseconds(time), [this] { return !state->busy; });
 }
 
-PocketPcFiles openPocketPc(const QString& socket, const PocketPcStop& stop) {
+PocketPcSystem pocketPcSystem() {
+    return {[] { return pocketPcPorts(); },
+            [](const QString& usb) { return open(QFile::encodeName(usb).constData(), O_RDWR | O_CLOEXEC); }, restart, isPortOf};
+}
+
+PocketPcFiles openPocketPc(const QString& socket, bool newer, const PocketPcStop& stop, const PocketPcSystem& system) {
     PocketPcFiles files;
     const auto fail = [&](const QString& problem) {
         for (const int file : {files.port, files.usb})
@@ -278,19 +348,25 @@ PocketPcFiles openPocketPc(const QString& socket, const PocketPcStop& stop) {
     // udev sets the permissions a moment after the handheld is plugged in.
     for (;; stop.wait(lookMs)) {
         if (stop.requested()) return fail({});
-        found = choosePocketPc(pocketPcPorts(), socket, problem);
+        found = choosePocketPc(system.ports(), socket, newer, problem);
         if (found) {
-            files.usb = open(QFile::encodeName(found->usb).constData(), O_RDWR | O_CLOEXEC);
-            if (files.usb >= 0) {
-                if (!isOlder(files.usb)) problem = tr("The handheld on the USB cable has a newer Windows Mobile. Add it as Windows Mobile.");
-                else if (flock(files.usb, LOCK_EX | LOCK_NB)) problem = portBusy(found->usb);
+            files.usb = system.openUsb(found->usb);
+            const int error = errno;
+            const bool denied = files.usb < 0 && (error == EACCES || error == EPERM);
+            // A newer one greets by itself after being plugged in, so it can do without the restart.
+            if (files.usb >= 0 || (newer && denied)) {
+                if (!newer && !isOlder(files.usb)) problem = tr("The handheld on the USB cable has a newer Windows Mobile. Add it as Windows Mobile.");
+                else if (files.usb >= 0 && flock(files.usb, LOCK_EX | LOCK_NB)) problem = portBusy(newer && !found->path.isEmpty() ? found->path : found->usb);
                 else if (!found->path.isEmpty() && lockedByProgram("/run/lock/LCK.." + QFileInfo(found->path).fileName())) problem = portBusy(found->path);
                 else if (const auto access = portAccess(found->path); !found->path.isEmpty() && !access.allowed)
                     problem = portDenied(found->path, access);
-                else break;
+                else {
+                    if (denied) files.noRestart = restartDenied();
+                    break;
+                }
                 ::close(std::exchange(files.usb, -1));
-            } else if (errno != EACCES && errno != EPERM) {
-                problem = cannotOpen(found->usb, errno);
+            } else if (!denied) {
+                problem = cannotOpen(found->usb, error);
             } else if (QFileInfo(found->usb).group() == "root") {
                 problem = restartDenied();
             } else {
@@ -300,32 +376,32 @@ PocketPcFiles openPocketPc(const QString& socket, const PocketPcStop& stop) {
         if (timer.hasExpired(patienceMs)) return fail(problem);
     }
 
-    if (problem = restart(files.usb, found->interface, stop); !problem.isEmpty()) return fail(problem);
+    if (files.usb >= 0) {
+        if (problem = system.restart(files.usb, found->interface, stop); !problem.isEmpty()) return fail(problem);
+        files.woken = newer;
+    }
 
     timer.start();
     problem = tr("Linux has no serial port for the handheld. Its ipaq driver may be missing.");
     for (; !stop.requested(); stop.wait(lookMs)) {
         // The serial port can have another number now.
         QString path;
-        for (const auto& port : pocketPcPorts())
-            if (port.socket == found->socket && port.usb == found->usb && !port.newer) path = port.path;
+        for (const auto& port : system.ports())
+            if (port.socket == found->socket && port.usb == found->usb && port.newer == newer) path = port.path;
         if (!path.isEmpty()) {
             // The driver can take a while here when the handheld doesn't answer.
             files.port = open(QFile::encodeName(path).constData(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
             const int error = errno;
-            struct stat opened{};
-            const auto number = read("/sys/class/tty/" + QFileInfo(path).fileName() + "/dev");
-            const auto owner = QFileInfo("/sys/class/tty/" + QFileInfo(path).fileName()).canonicalFilePath();
-            // Another handheld can have got this number in between.
-            if (files.port >= 0 && !fstat(files.port, &opened) && owner.contains('/' + found->socket + '/') &&
-                number == QStringLiteral("%1:%2").arg(major(opened.st_rdev)).arg(minor(opened.st_rdev)) && rawPort(files.port)) {
+            // The older kind has only the USB device for this, and the newer one may not have that.
+            const bool taken = files.port < 0 ? error == EBUSY : newer && flock(files.port, LOCK_EX | LOCK_NB);
+            if (files.port >= 0 && !taken && system.owns(found->socket, path, files.port) && rawPort(files.port)) {
                 ioctl(files.port, TIOCEXCL);
                 if (stop.requested()) break;
                 return files;
             }
-            if (files.port < 0)
-                problem = error == EACCES || error == EPERM ? portDenied(path, portAccess(path))
-                    : error == EBUSY ? portBusy(path) : cannotOpen(path, error);
+            if (taken) problem = portBusy(path);
+            else if (files.port < 0)
+                problem = error == EACCES || error == EPERM ? portDenied(path, portAccess(path)) : cannotOpen(path, error);
             ::close(std::exchange(files.port, -1));
         }
         if (timer.hasExpired(driverMs)) break;
@@ -339,7 +415,9 @@ struct PocketPcLink::State {
     std::condition_variable changed;
     bool linked{false}, finished{false};
     PocketPcFiles kept;  // the port of a handheld that started over
-    std::atomic<bool> cut{false};
+    std::atomic<bool> cut{false}, unanswered{false}, woken{false};
+    std::atomic<bool> greeted{false}, hungUp{false};
+    HandheldKind kind;
 
     void run(const std::shared_ptr<frondSync::ActiveSyncSession>& session, const PocketPcOpen& open);
     ~State() {
@@ -347,7 +425,7 @@ struct PocketPcLink::State {
         if (kept.usb >= 0) ::close(kept.usb);
     }
     // Returns the new CLIENT if the handheld started over, or nothing.
-    QByteArray move(Link& link, const PocketPcFiles& files);
+    QByteArray move(HandheldLink& link, frondSync::ActiveSyncSession& session, const PocketPcFiles& files);
     void end() {
         std::lock_guard lock(mutex);
         finished = true;
@@ -365,9 +443,10 @@ void PocketPcLink::State::run(const std::shared_ptr<frondSync::ActiveSyncSession
         std::lock_guard lock(mutex);
         linked = true;
     }
+    woken = files.woken;
     {
-        Link link(session, true);
-        files.received = move(link, files);
+        const auto link = kind.link(session);
+        files.received = move(*link, *session, files);
     }
     tcflush(files.port, TCOFLUSH);
     if (!files.received.isEmpty() && !cut && !stop.requested()) {
@@ -377,6 +456,8 @@ void PocketPcLink::State::run(const std::shared_ptr<frondSync::ActiveSyncSession
         changed.notify_all();
         return;
     }
+    // The next try has to open the port again, and nothing was sent that closing could wait for.
+    if (unanswered) ::close(std::exchange(files.port, -1));
     // Linux can wait for unsent bytes when the port closes.
     end();
     ::close(files.port);
@@ -384,7 +465,7 @@ void PocketPcLink::State::run(const std::shared_ptr<frondSync::ActiveSyncSession
 }
 
 // Never blocks for longer than the poll, so the link's pings and timers go on.
-QByteArray PocketPcLink::State::move(Link& link, const PocketPcFiles& files) {
+QByteArray PocketPcLink::State::move(HandheldLink& link, frondSync::ActiveSyncSession& session, const PocketPcFiles& files) {
     const int port = files.port;
     const auto lost = [&] {
         link.Lost();
@@ -408,7 +489,10 @@ QByteArray PocketPcLink::State::move(Link& link, const PocketPcFiles& files) {
         link.FromDevice(reinterpret_cast<const uint8_t*>(data), size_t(size), nowNs());
     };
     if (!files.received.isEmpty()) receive(files.received.constData(), files.received.size());
-    while (link.GetState() != Link::State::closed) {
+    QElapsedTimer open, closing;
+    open.start();
+    const int greetingLimit = files.woken ? std::max(kind.greetingMs, kind.wokenGreetingMs) : kind.greetingMs;
+    while (link.GetState() != HandheldLink::State::closed) {
         if (cut) return lost();
         pollfd ready{port, POLLIN, 0};
         // Linux doesn't say when the last write has left.
@@ -426,6 +510,17 @@ QByteArray PocketPcLink::State::move(Link& link, const PocketPcFiles& files) {
             break;
         }
         link.Service(nowNs());
+        const auto now = link.GetState();
+        if (now != HandheldLink::State::waiting && now != HandheldLink::State::closed) greeted = true;
+        if (now == HandheldLink::State::closing && !closing.isValid()) closing.start();
+        if (greetingLimit && link.GetState() == HandheldLink::State::waiting && open.hasExpired(greetingLimit)) {
+            unanswered = true;
+            const auto problem = files.noRestart.isEmpty()
+                ? tr("The handheld didn't answer. Unplug the cable, plug it back in and connect again.")
+                : tr("The handheld didn't answer.") + ' ' + files.noRestart;
+            session.GiveUp(problem.toStdString());
+            return lost();
+        }
         if (waiting.size() < writeBytes) {
             const auto count = link.ToDevice(reinterpret_cast<uint8_t*>(bytes.data()), size_t(writeBytes - waiting.size()), nowNs());
             if (count) pending.reserve();
@@ -454,12 +549,14 @@ QByteArray PocketPcLink::State::move(Link& link, const PocketPcFiles& files) {
         secret = std::max<qsizetype>(secret - sent, 0);
         sending = true;
     }
+    hungUp = closing.isValid() && !closing.hasExpired(hangUpMs);
     const auto greeting = framed ? tail.indexOf("CLIENT") : -1;
     return greeting < 0 ? QByteArray{} : tail.mid(greeting);
 }
 
-PocketPcLink::PocketPcLink(std::shared_ptr<frondSync::ActiveSyncSession> session, PocketPcOpen open)
+PocketPcLink::PocketPcLink(std::shared_ptr<frondSync::ActiveSyncSession> session, const HandheldKind& kind, PocketPcOpen open)
     : state(std::make_shared<State>()) {
+    state->kind = kind;
     // On its own, as opening the port can take the driver minutes when the handheld doesn't answer.
     std::thread([state = state, session = std::move(session), open = std::move(open)] { state->run(session, open); }).detach();
 }
@@ -488,6 +585,18 @@ void PocketPcLink::finish() {
 bool PocketPcLink::restarted() const {
     std::lock_guard lock(state->mutex);
     return state->kept.port >= 0;
+}
+
+bool PocketPcLink::unanswered() const {
+    return state->unanswered;
+}
+
+bool PocketPcLink::woken() const {
+    return state->woken;
+}
+
+bool PocketPcLink::wasCut() const {
+    return state->greeted && !state->hungUp;
 }
 
 PocketPcFiles PocketPcLink::takePort() {

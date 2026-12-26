@@ -66,7 +66,8 @@ QString DeviceConnection::start(Mode next, const SyncTarget& target, const QStri
     auto& manager = SyncManager::Get();
     auto options = manager.Options();
     options.profile = target.profile.toStdString();
-    options.askPartnership = mode == Mode::activeSync;
+    options.askPartnership = usesActiveSync(mode);
+    options.sendMemos = mode == Mode::pocketPc ? std::optional(target.sendMemos) : std::nullopt;
     manager.Configure(options);
     {
         std::lock_guard lock(handheldMutex);
@@ -74,7 +75,7 @@ QString DeviceConnection::start(Mode next, const SyncTarget& target, const QStri
         current = {};
         problem.clear();
         behind = false;
-        questionOpen = stopping = accepted = replaced = false;
+        questionOpen = stopping = accepted = replaced = unlockWaiting = false;
         forgetPassword();
     }
     cancelledPassword = false;
@@ -121,14 +122,18 @@ QString DeviceConnection::start(Mode next, const SyncTarget& target, const QStri
 #else
         return tr("HotSync over a USB cable needs Linux and Qt Serial Port.");
 #endif
-    } else if (mode == Mode::pocketPc) {
+    } else if (usesPocketPcCable(mode)) {
+        const bool newer = mode == Mode::windowsMobileUsb;
 #ifdef FRONDLY_POCKET_PC
+        cableKind = otherKind ? *otherKind : handheldKind(newer);
         pocketPcReopen = pocketPcOpen ? pocketPcOpen
-            : [serialPort](const PocketPcStop& stop) { return openPocketPc(serialPort, stop); };
+            : [serialPort, newer](const PocketPcStop& stop) { return openPocketPc(serialPort, newer, stop); };
         unreadyLinks = 0;
+        reopened = false;
         startPocketPc(pocketPcReopen);
 #else
-        return tr("Older Pocket PCs need Linux and a Frondly built with libslirp.");
+        return newer ? tr("Windows Mobile on a USB cable needs Linux and a Frondly built with libslirp.")
+                     : tr("Older Pocket PCs need Linux and a Frondly built with libslirp.");
 #endif
     } else {
         if (host.protocol() != QAbstractSocket::IPv4Protocol || host == QHostAddress::AnyIPv4 ||
@@ -163,7 +168,7 @@ QString DeviceConnection::start(Mode next, const SyncTarget& target, const QStri
                 access = std::make_shared<RapiAccess>();
                 active->SetRapiAccess(access);
             }
-            active->Start();
+            startSession();
         }
     }
     if (mode != Mode::palmUsb) timer.setInterval(pollMs);
@@ -182,7 +187,7 @@ void DeviceConnection::stop() {
     palm.Stop();
     endUsb();
     endPocketPc();
-    active.reset();
+    endSession();
     SetHandheldCheck({});
     if (!running) return;
     reportHandheld();
@@ -200,7 +205,7 @@ void DeviceConnection::requestStop() {
             active->GiveUp("Sync cancelled.");
             active->Stop();
             // Between two tries the session has already ended with its own message.
-            if (active->RapiUnavailable()) SyncManager::Get().Update([](SyncStatus& status) { status.message = "Sync cancelled."; });
+            if (active->RapiUnavailable() || pocketPc->unanswered()) SyncManager::Get().Update([](SyncStatus& status) { status.message = "Sync cancelled."; });
             return pocketPc->finish();
         }
 #endif
@@ -217,7 +222,7 @@ void DeviceConnection::finishStop() {
     stopper.reset();
     endUsb();
     endPocketPc();
-    active.reset();
+    endSession();
     SetHandheldCheck({});
     reportHandheld();
     emit stopped();
@@ -230,17 +235,42 @@ void DeviceConnection::endUsb() {
 #endif
 }
 
+void DeviceConnection::startSession() {
+    active->SetAskPassword([this](const auto& question, const auto& ended) { return askPassword(question, ended); });
+    active->SetUnlockWait([this](bool waiting) {
+        std::lock_guard lock(handheldMutex);
+        unlockWaiting = waiting;
+    });
+    active->Start();
+}
+
+void DeviceConnection::endSession() {
+    if (!active) return;
+    active->Stop();
+    cancelledPassword |= active->PasswordCancelled();
+    active.reset();
+}
+
 #ifdef FRONDLY_POCKET_PC
 void DeviceConnection::startPocketPc(PocketPcOpen open) {
     {
         std::lock_guard lock(handheldMutex);
+        // A newer handheld answers later after each wrong one, so it never gets one without asking.
+        if (mode != Mode::pocketPc) forgetPassword();
         passwordReusable = password.has_value();
         admitted = false;
     }
-    active = std::make_shared<ActiveSyncSession>(ActiveSyncSession::Transport::legacy);
-    active->SetAskPassword([this](const auto& question, const auto& ended) { return askPassword(question, ended); });
-    active->Start();
-    pocketPc = std::make_unique<PocketPcLink>(active, std::move(open));
+    asked = false;
+    active = cableKind.session();
+    if (keepOpen && mode == Mode::windowsMobileUsb) {
+        access = std::make_shared<RapiAccess>();
+        active->SetRapiAccess(access);
+    }
+    startSession();
+    if (pocketPc) afterCut = pocketPc->wasCut();
+    auto kind = cableKind;
+    if (afterCut) kind.greetingMs = std::max(kind.greetingMs, kind.cutGreetingMs);
+    pocketPc = std::make_unique<PocketPcLink>(active, kind, std::move(open));
 }
 #endif
 
@@ -250,8 +280,8 @@ void DeviceConnection::endPocketPc() {
         active->GiveUp("Sync cancelled.");
         // The link's thread can still have it.
         active->Stop();
-        cancelledPassword |= active->PasswordCancelled();
     }
+    if (pocketPc) afterCut = pocketPc->wasCut();
     pocketPc.reset();
 #endif
 }
@@ -289,7 +319,7 @@ bool DeviceConnection::syncing() const {
         if (questionOpen) return false;
     }
     const auto status = SyncManager::Get().Status();
-    return status.state == SyncStatus::State::syncing && status.stage != "connecting" &&
+    return status.state == SyncStatus::State::syncing && status.stage != "connecting" && status.stage != "unlock" &&
            !(mode == Mode::pocketPc && status.stage == "waiting");
 }
 
@@ -307,6 +337,7 @@ void DeviceConnection::closeLink() {
     }
     handheldAnswered.notify_all();
     if (std::exchange(shownPassword, 0)) emit passwordQuestionClosed();
+    if (std::exchange(shownUnlock, false)) emit unlockWaitEnded();
     for (auto* server : {&listener, &airListener}) {
         server->close();
         while (server->hasPendingConnections()) delete server->nextPendingConnection();
@@ -355,7 +386,7 @@ bool DeviceConnection::admit(const ConnectedHandheld& found, const std::function
     const auto handheld = toHandheld(found);
     // Two handhelds with one ID can still be different models. The name can be changed on the handheld.
     const bool sameModel = expected.model.isEmpty() || handheld.model.isEmpty() || handheld.model == expected.model;
-    if (expected.key.isEmpty() ? mode != Mode::pocketPc : handheld.key == expected.key && sameModel) return true;
+    if (expected.key.isEmpty() ? !usesPocketPcCable(mode) : handheld.key == expected.key && sameModel) return true;
     connected = handheld;
     answer.reset();
     ++question;
@@ -400,7 +431,6 @@ void DeviceConnection::forgetPassword() {
     password.reset();
 }
 
-#ifdef FRONDLY_POCKET_PC
 // On the session's thread. Returns nothing before the session has ended only if the user cancelled.
 std::optional<std::u16string> DeviceConnection::askPassword(const ActiveSyncSession::PasswordQuestion& asked,
                                                             const std::function<bool()>& ended) {
@@ -408,9 +438,14 @@ std::optional<std::u16string> DeviceConnection::askPassword(const ActiveSyncSess
         return QString::fromUtf16(reinterpret_cast<const char16_t*>(letters.data()),
                                   std::find(letters.begin(), letters.end(), 0) - letters.begin());
     };
+    // The only thing returned, so the compiler makes it in place and leaves no copy behind.
+    std::optional<std::u16string> given;
     std::unique_lock lock(handheldMutex);
     // Once a session, so a wrong answer is never sent twice.
-    if (std::exchange(passwordReusable, false) && !asked.wrongTries && password) return password;
+    if (std::exchange(passwordReusable, false) && !asked.wrongTries && password) {
+        given = password;
+        return given;
+    }
     forgetPassword();
     passwordName = text(asked.name).trimmed();
     if (passwordName.isEmpty()) passwordName = text(asked.model).trimmed();
@@ -428,9 +463,11 @@ std::optional<std::u16string> DeviceConnection::askPassword(const ActiveSyncSess
         handheldAnswered.wait_for(lock, std::chrono::milliseconds(100), answered);
     }
     passwordOpen = false;
-    return password;
+    given = password;
+    // Only the automatic tries of an older Pocket PC use it again.
+    if (mode != Mode::pocketPc) forgetPassword();
+    return given;
 }
-#endif
 
 void DeviceConnection::answerPassword(QString& text) {
     {
@@ -443,6 +480,13 @@ void DeviceConnection::answerPassword(QString& text) {
     Wipe(text.data(), size_t(text.size()) * sizeof(QChar));
     text.clear();
     handheldAnswered.notify_all();
+}
+
+void DeviceConnection::cancelUnlock() {
+    if (!shownUnlock) return;
+    cancelledPassword = true;
+    active->GiveUp("Sync cancelled.");
+    requestStop();
 }
 
 bool DeviceConnection::passwordCancelled() const {
@@ -477,15 +521,19 @@ void DeviceConnection::reportHandheld() {
     shownPassword = openPassword;
     const auto name = passwordName;
     const auto wrongTries = passwordTries;
+    const bool unlocking = unlockWaiting && !stopping;
+    const bool unlockChanged = unlocking != std::exchange(shownUnlock, unlocking);
     lock.unlock();
     if (changed && wasShown) emit handheldQuestionClosed();
     if (chose) emit handheldReplaced(chosen);
     if (changed && open) emit handheldQuestion(wanted, found);
     if (passwordChanged && !openPassword) emit passwordQuestionClosed();
     if (passwordChanged && openPassword) emit passwordQuestion(name, wrongTries);
+    if (unlockChanged && unlocking) emit unlockWaitStarted();
+    if (unlockChanged && !unlocking) emit unlockWaitEnded();
 }
 
-void DeviceConnection::accept(QTcpServer& server, bool airSync) {
+bool DeviceConnection::accept(QTcpServer& server, bool airSync) {
     while (auto* pending = server.nextPendingConnection()) {
         std::unique_ptr<QTcpSocket> socket(pending);
         if (socket->peerAddress() != device) continue;
@@ -497,19 +545,23 @@ void DeviceConnection::accept(QTcpServer& server, bool airSync) {
             auto pipe = active->AcceptAirSync();
             if (pipe) channels.push_back({socket.release(), pipe.get(), std::move(pipe)});
         } else if (active) {
-            if (activeChannels < 2)
-                channels.push_back({socket.release(), &active->Pipe(activeChannels++), {}});
+            if (!active->Running()) continue;
+            // It opens its second one when it's asked to, and never a third.
+            if (activeChannels == 2 || (activeChannels && !active->rapiExpected)) return false;
+            channels.push_back({socket.release(), &active->Pipe(activeChannels++), {}});
         } else if (!palm.Running()) {
             palm.Start(Transport::network);
             channels.push_back({socket.release(), palm.Pipe(), {}});
         }
     }
+    return true;
 }
 
 bool DeviceConnection::pump(Channel& channel) {
     auto& io = *channel.io;
     auto& pipe = *channel.pipe;
     std::array<uint8_t, 4096> bytes;
+    bool secret = false;  // part of a password
     const auto room = pipe.RoomFromDevice();
     if (room && io.bytesAvailable()) {
         const auto count = io.read(reinterpret_cast<char*>(bytes.data()), std::min(room, bytes.size()));
@@ -521,7 +573,8 @@ bool DeviceConnection::pump(Channel& channel) {
         // The rest of an answer stays in the pipe, so the engine doesn't count it as received.
         if (channel.keepAlive && pipe.PendingToDevice()) return false;
         pipe.FinishInput();
-        pipe.HostToDevice(bytes.data(), bytes.size());
+        pipe.HostToDevice(bytes.data(), bytes.size(), &secret);
+        if (secret) Wipe(bytes.data(), bytes.size());
         return !pipe.Closed();
     }
     if (!io.isOpen()) return false;
@@ -530,9 +583,10 @@ bool DeviceConnection::pump(Channel& channel) {
         return false;
 #endif
     if (io.bytesToWrite() < qint64(SyncPipe::queueBytes)) {
-        const auto count = pipe.HostToDevice(bytes.data(), bytes.size());
-        if (count && io.write(reinterpret_cast<const char*>(bytes.data()), count) != qint64(count))
-            return false;
+        const auto count = pipe.HostToDevice(bytes.data(), bytes.size(), &secret);
+        const bool written = !count || io.write(reinterpret_cast<const char*>(bytes.data()), count) == qint64(count);
+        if (secret) Wipe(bytes.data(), bytes.size());
+        if (!written) return false;
     }
 #ifdef FRONDLY_SERIAL
     if (auto* serial = qobject_cast<QSerialPort*>(&io)) palm.FollowRate(*serial);
@@ -584,6 +638,13 @@ void DeviceConnection::pollUsb() {
 #endif
 }
 
+void DeviceConnection::handheldLeft() {
+    // A sync can have finished since the last look. Stopping a serial port clears its state.
+    if (active || palm.Running()) emit statusChanged(QString::fromStdString(SyncManager::Get().Status().Describe()));
+    stop();
+    emit statusChanged(tr("The handheld disconnected."));
+}
+
 void DeviceConnection::poll() {
     if (mode == Mode::palmUsb) return pollUsb();
     while (wakeup.state() == QAbstractSocket::BoundState && wakeup.hasPendingDatagrams()) {
@@ -596,7 +657,7 @@ void DeviceConnection::poll() {
             wakeup.writeDatagram(datagram.makeReply(payload));
         }
     }
-    accept(listener, false);
+    if (!accept(listener, false)) return handheldLeft();
     if (active) accept(airListener, true);
 
     bool lost = false;
@@ -613,13 +674,7 @@ void DeviceConnection::poll() {
 
     auto* manager = &SyncManager::Get();
     const auto status = manager->Status();
-    if (lost) {
-        // A sync can have finished since the last look. Stopping a serial port clears its state.
-        if (active || palm.Running()) emit statusChanged(QString::fromStdString(status.Describe()));
-        stop();
-        emit statusChanged(tr("The handheld disconnected."));
-        return;
-    }
+    if (lost) return handheldLeft();
     reportHandheld();
 #ifdef FRONDLY_POCKET_PC
     if (pocketPc && status.state == SyncStatus::State::failed && !active->PasswordCancelled()) {
@@ -628,7 +683,8 @@ void DeviceConnection::poll() {
         // Port 990 stays away for the rest of a link, and usually answers on the next one.
         const bool unready = active->RapiUnavailable(), restarted = pocketPc->restarted();
         unreadyLinks = unready ? unreadyLinks + 1 : 0;
-        if (unready ? unreadyLinks < pocketPcTries : restarted) {
+        const bool reopen = pocketPc->unanswered() && !pocketPc->woken() && !std::exchange(reopened, true);
+        if (unready ? unreadyLinks < pocketPcTries : restarted || reopen) {
             active->Stop();
             {
                 // Only an answer the handheld took is used again. After port 990 has connected it's sent there too,

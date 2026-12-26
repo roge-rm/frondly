@@ -29,6 +29,7 @@ class AppWindow : public QWidget {
 #endif
 #ifdef FRONDLY_POCKET_PC
     void setPocketPcOpen(PocketPcOpen open) { connection.setPocketPcOpen(std::move(open)); }
+    void setHandheldKind(HandheldKind kind) { connection.setHandheldKind(std::move(kind)); }
 #endif
 
  protected:
@@ -52,6 +53,7 @@ class AppWindow : public QWidget {
     void updateStatus(const QString& text);
     void showResult(const QString& text, const QString& problem = {});
     void closeUnusedLink();
+    void endConnection();
     QHash<QString, QString> windowsMobileNames() const;
     void updateNotice();
     void rememberSync();
@@ -60,6 +62,7 @@ class AppWindow : public QWidget {
     void showQuestion(QDialog* question);
     void buildPasswordQuestion();
     void askPassword(const QString& name, int wrongTries);
+    void buildUnlockMessage();
     void updateSources();
     bool busy() const;
     bool profileInUse() const;
@@ -89,7 +92,7 @@ class AppWindow : public QWidget {
     QLabel *title, *notice, *deviceName, *deviceDetails, *deviceStatus, *lastSync, *filesInfo;
     QPushButton *add, *edit, *remove, *connectDevice, *disconnect, *openFolder;
     QToolButton* profileTools;
-    QMessageBox *partnership, *handheldQuestion, *closeQuestion;
+    QMessageBox *partnership, *handheldQuestion, *closeQuestion, *unlockMessage;
     QDialog* passwordQuestion;
     QLabel* passwordText;
     QLineEdit* passwordField;

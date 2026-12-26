@@ -1,3 +1,2 @@
-# Lets the serial port's group restart the connection of a Pocket PC 2003 handheld on a USB cable.
-# Windows Mobile 5 has the same USB ID and a serial number, and doesn't need this.
-ACTION!="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="03f0", ATTR{idProduct}=="1016", ENV{ID_SERIAL_SHORT}=="", GROUP="dialout", MODE="0660"
+# Lets the serial port's group restart the connection of a Pocket PC 2003 or Windows Mobile 5 handheld on a USB cable.
+ACTION!="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="03f0", ATTR{idProduct}=="1016", GROUP="dialout", MODE="0660"

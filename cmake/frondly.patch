@@ -417,10 +417,10 @@
  #include "ActiveSyncFiles.h"
  #include "ActiveSyncPartnership.h"
 +#include "HandheldCheck.h"
+ #include "PocketOutlookSync.h"
+ #include "Rra.h"
  
- #include <algorithm>
- #include <cstdio>
-@@ -438,7 +439,11 @@
+@@ -456,7 +457,11 @@
      server.Stop();
      for (auto& pipe : open) pipe->Close();
      for (auto& thread : threads) thread.join();
@@ -433,10 +433,10 @@
      if (!failure.empty()) throw std::runtime_error(failure);
      std::string error;
      if (!server.FinishActions(error)) throw std::runtime_error(error);
-@@ -449,9 +454,12 @@
-     auto summary = "Pocket Outlook synced: " + std::to_string(counts.toDevice) + " to the device, " +
-                    std::to_string(counts.fromDevice) + " from it, " + std::to_string(counts.deleted) + " deleted";
-     if (counts.conflicts) summary += ", " + std::to_string(counts.conflicts) + " conflicts kept as copies";
+@@ -465,9 +470,12 @@
+     counts.toDevice -= waiting.toDevice;
+     counts.deleted -= waiting.deleted;
+     auto summary = PocketOutlookSummary(counts);
 -    if (const auto left = waiting.toDevice + waiting.deleted)
 -        summary += ". The device didn't confirm " + std::to_string(left) + (left == 1 ? " change" : " changes") +
 -                   ", sync again to finish";
@@ -449,7 +449,21 @@
      return summary + ".";
  }
  
-@@ -463,7 +471,7 @@
+@@ -625,8 +633,12 @@
+     summary += ".";
+     if (counts.heldBack) summary += " Memos that stay in the profile: " + std::to_string(counts.heldBack) + ".";
+     if (counts.changedOccurrences) summary += " Changed occurrences that stay on the handheld: " + std::to_string(counts.changedOccurrences) + ".";
+     if (counts.untyped) summary += " Notes without typed text that stay on the handheld: " + std::to_string(counts.untyped) + ".";
+-    if (failure.empty()) return summary;
++    if (failure.empty()) {
++        if (const auto check = CurrentHandheldCheck(); check.leftOut && (counts.skipped || counts.unfinished || counts.deletesWait))
++            check.leftOut(summary, false);
++        return summary;
++    }
+     if (counts.toDevice || counts.fromDevice || counts.deleted || counts.conflicts || counts.skipped || counts.heldBack || counts.changedOccurrences || counts.untyped) profile.Log(key, "ActiveSync: " + summary);
+     throw std::runtime_error(failure);
+ }
+@@ -638,7 +650,7 @@
          status = {};
          status.syncs = count;
          status.state = SyncStatus::State::syncing;
@@ -458,7 +472,7 @@
          status.stage = "connecting";
      });
      rapiPort = RapiPort::idle;
-@@ -639,8 +647,11 @@
+@@ -857,8 +869,11 @@
          // machine cannot send files into an arbitrary profile.
          const auto machine = options.machineKey.empty() ? std::string() : MachineDeviceKey(options.machineKey);
          const auto assigned = library.FindAssignment(machine);
@@ -472,7 +486,7 @@
          if (!chosen) throw std::runtime_error("Assign a sync profile to this device first.");
          ProfileSyncLock lock;
          if (!lock.Acquire(library.Root(), chosen->id, error)) throw std::runtime_error(error);
-@@ -649,6 +660,8 @@
+@@ -867,6 +882,8 @@
              throw std::runtime_error("The sync profile changed.");
          SyncProfile profile;
          if (!profile.Open(library.ProfilePath(*confirmed), error)) throw std::runtime_error(error);
@@ -481,9 +495,9 @@
          DeviceInfo info;
          try {
              if (legacy) {
-@@ -665,7 +678,8 @@
-                 info.guid = ReadNetworkGuid(client.get());
-             } else info = Connect(control, rapi);
+@@ -888,7 +905,8 @@
+                 });
+             }
          } catch (const std::exception& failure) {
 -            if (!legacy || !machine.empty()) profile.Log(machine, "ActiveSync: " + FailureText(failure) + " Wake-ups sent: " + std::to_string(wakeups) +
 +            // Only an emulated device counts these.
@@ -491,7 +505,7 @@
                                       ", connections taken: " + std::to_string(connections) + ", refused: " + std::to_string(refused) + ".");
              throw;
          }
-@@ -673,6 +687,21 @@
+@@ -896,6 +914,21 @@
  
          if (!legacy) client = OpenRapi(rapi);
          if (rapiAccess) rapiAccess->Set(RapiAccess::State::busy);
@@ -513,7 +527,7 @@
  
          const auto current = library.FindAssignment(key);
          if (assigned && (!current || current->profileId != assigned->profileId))
-@@ -691,11 +720,14 @@
+@@ -914,16 +947,19 @@
              connected.generation = made->generation;  // so FinishAssignment after pairing finds the new row
          }
          manager.Update([&](SyncStatus& status) { status.profile = confirmed->name; });
@@ -528,14 +542,29 @@
 -        // setup wizard; a guest connection stores "declined" so it isn't asked again.
 +        // Wait for the desktop's choice on each connection that needs a partnership.
          auto pairing = profile.ActiveSyncPairing(key);
-         if (legacy) pairing.clear();  // always a guest
          bool partnershipMissing = false, paired = false, guest = false;
-@@ -710,13 +742,16 @@
-                 pairing = profile.ActiveSyncPairing(key);
+         std::string pairingNote;
+         auto onHandheld = LegacyPartnership::none;
+-        if (legacy && !pairing.empty()) {
++        if (legacy) {
+             try {
+                 onHandheld = FindLegacyPartnership(client.get(), profile.PcId(), info.guid);
+             } catch (const std::exception& failure) {
+@@ -932,6 +968,7 @@
+                 pairing.clear();
+                 guest = true;
+                 pairingNote = failure.what();
++                leftOut(pairingNote);
              }
          }
+         if (pairing == "confirmed") {
+@@ -951,13 +988,17 @@
+             guest = true;
+             pairingNote = "Both partnerships on the handheld belong to other computers. Delete one there to sync Pocket Outlook.";
++            leftOut(pairingNote);
+         }
 -        if (pairing == "requested" && options.askPartnership && profile.DeviceValue(key, "activesync-pair").empty()) {
-+        if (!paired && !legacy && options.askPartnership) {
++        if (!paired && !guest && options.askPartnership) {
              const auto answer = manager.AskPartnership([this] { return pipes[0]->Ended() || pipes[1]->Ended(); });
              if (!answer) throw std::runtime_error("ActiveSync ended before the partnership question was answered.");
              if (!*answer) {
@@ -548,7 +577,7 @@
              }
          }
          if (pairing == "requested") {
-@@ -735,6 +770,7 @@
+@@ -979,6 +1020,7 @@
                  if (!automatic || !FrondRapiConnected(client.get())) throw;
                  pairingNote = "Couldn't set up a desktop partnership: " + std::string(failure.what());
                  profile.Log(key, "ActiveSync: " + pairingNote);
@@ -556,7 +585,15 @@
              }
          }
  
-@@ -747,6 +783,7 @@
+@@ -993,6 +1035,7 @@
+             replicates = false;
+             pairingNote = "Pocket Outlook didn't sync: " + std::string(failure.what());
+             profile.Log(key, "ActiveSync: " + pairingNote);
++            leftOut(pairingNote);
+         }
+ 
+         progress("files", 0, 0, {});
+@@ -1014,6 +1057,7 @@
              files = "File exchange failed: " + std::string(failure.what());
              profile.Log(key, "ActiveSync: " + files);
              if (!FrondRapiConnected(client.get())) throw std::runtime_error(files);
@@ -564,15 +601,25 @@
          }
  
          std::string outlook;
-@@ -762,6 +799,7 @@
-                     outlook = "Pocket Outlook sync failed: " + std::string(error.what());
+@@ -1034,6 +1078,7 @@
                      profile.Log(key, "ActiveSync: " + outlook);
+                     if (legacy && (pipes[0]->Ended() || pipes[1]->Ended())) throw std::runtime_error("Windows Mobile disconnected.");
                      if (!FrondRapiConnected(client.get())) throw std::runtime_error(outlook);
 +                    leftOut(outlook);
                  }
              }
          }
-@@ -769,7 +807,7 @@
+@@ -1044,14 +1089,16 @@
+             notes.files = noteFiles || !notes.memos.empty() ? noteFiles : std::set<std::string>();
+             files += ImportActiveSyncNotes(profile, library.ProfilePath(*confirmed), notes);
+         } catch (const std::exception& failure) {
+-            files += " Couldn't read the notes in the profile's files: " + std::string(failure.what());
++            const auto unread = "Couldn't read the notes in the profile's files: " + std::string(failure.what());
++            files += " " + unread;
+             profile.Log(key, "ActiveSync: " + files);
++            leftOut(unread);
+         }
+ 
          auto queue = profile.PendingInstalls(key);
          queue.erase(std::remove_if(queue.begin(), queue.end(), [](const auto& item) { return item.target != "cab"; }), queue.end());
          int sent = 0;
@@ -581,7 +628,7 @@
          // overlapping installs. The next queued CAB can be sent by the next sync.
          if (!queue.empty()) {
              const auto& item = queue.front();
-@@ -780,11 +818,13 @@
+@@ -1062,11 +1109,13 @@
                  profile.Log(key, "ActiveSync: " + item.fileName + ": " + error);
                  throw std::runtime_error(error);
              }
