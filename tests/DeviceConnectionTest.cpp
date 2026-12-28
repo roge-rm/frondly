@@ -687,7 +687,7 @@ bool mobilePassword() {
 
 // Windows Mobile 6 only takes it on its own screen.
 bool mobileUnlock(bool phone = false) {
-    TestProfile profile("Mobile unlock");
+    TestProfile profile(phone ? "Phone unlock" : "Mobile unlock");
     CHECK(!frondSync::ActiveSyncFilesFolder(profile.folder.toStdString(), true).empty());
     enum { unlocked, refused, cancelled, stopping };
     for (const int how : {unlocked, refused, cancelled, stopping}) {

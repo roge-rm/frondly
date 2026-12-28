@@ -164,7 +164,7 @@ void readWhileListening() {
     QTabBar* tabs{};
     for (auto* found : window.findChildren<QTabBar*>("sectionTabs"))
         if (found->accessibleName() == "Device sections") tabs = found;
-    CHECK(tabs && tabs->count() == 4);
+    CHECK(tabs && tabs->count() == 5);
     const auto tab = [&](const QString& name) {
         for (int i = 0; i < tabs->count(); ++i)
             if (tabs->tabText(i) == name) return i;
@@ -179,7 +179,7 @@ void readWhileListening() {
     };
     const auto rows = [&](const char* name) { return qobject_cast<QTableWidget*>(shown(name))->rowCount(); };
     const auto check = [&](int logged) {
-        CHECK(tabs->isTabEnabled(tab("Backups")) && tabs->isTabEnabled(tab("Sync log")) && !tabs->isTabEnabled(tab("Apps")));
+        CHECK(tabs->isTabEnabled(tab("Backups")) && tabs->isTabEnabled(tab("Sync log")) && !tabs->isTabEnabled(tab("Files")) && !tabs->isTabEnabled(tab("Apps")));
         tabs->setCurrentIndex(tab("Backups"));
         CHECK(rows("syncBackups") == 1 && !shown("backupRestore")->isEnabled());
         auto* device = qobject_cast<QComboBox*>(shown("syncBackupDevice"));
