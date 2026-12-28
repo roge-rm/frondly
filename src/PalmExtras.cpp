@@ -114,7 +114,11 @@ QByteArray palmExtras::voice(const frondSync::PalmDb& db) {
         if (n>data.size()-8 || n>4*1024*1024+4096-stream.size()) return {};
         stream.append(reinterpret_cast<const char*>(data.data()+8),n);
     }
-    if (!stream.startsWith("RIFF") || stream.mid(8,4)!="WAVE" ||
+    return decodeImaWave(stream);
+}
+
+QByteArray palmExtras::decodeImaWave(QByteArrayView stream) {
+    if (stream.size()<12 || !stream.startsWith("RIFF") || stream.mid(8,4)!="WAVE" ||
         qFromLittleEndian<quint32>(stream.constData()+4)!=stream.size()-8) return {};
     QByteArrayView encoded;
     bool format = false;

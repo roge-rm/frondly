@@ -4,6 +4,9 @@
 #include "HandheldCheck.h"
 
 #include <QDateTime>
+#include <QCryptographicHash>
+#include <QDir>
+#include <QSaveFile>
 #include <QJsonDocument>
 
 namespace frondSync {
@@ -48,6 +51,34 @@ void beginInstall(SyncProfile& profile, const InstallItem& item) {
     }
     std::string error;
     if (rules && !profile.SetDeviceValue({}, marker, item.sha256, &error)) throw std::runtime_error(error);
+}
+
+void SyncRules::keepNote(const std::string& path, const Bytes& object) const {
+    const auto policy = items[int(PimKind::memos)];
+    if (noteProfile.empty() || !policy.receive() || policy.preview || previewAll) return;
+
+    // RRA stores attributes, a terminated UTF-16 path and two flag bytes before the PWI.
+    size_t pos = 4;
+    while (pos+1 < object.size() && (object[pos] || object[pos+1])) pos += 2;
+    pos += 4;
+    if (pos >= object.size()) return;
+    const QByteArrayView bytes(reinterpret_cast<const char*>(object.data()+pos), object.size()-pos);
+    auto title = QString::fromStdString(path).section('\\',-1).chopped(4).left(48);
+    for (auto& c : title) if (!c.isLetterOrNumber() && c!='-') c = '_';
+    const auto digest = QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex();
+    QDir root(QString::fromStdString(noteProfile));
+    const auto folder = root.filePath("Note originals");
+    const auto fail = [] { throw std::runtime_error("Cannot keep a copy of the Pocket PC note."); };
+    if (QFileInfo(folder).isSymLink() || (!root.exists("Note originals") && !root.mkdir("Note originals"))) fail();
+    const auto name = folder+"/Note-"+title+"-"+QString::fromLatin1(digest)+".pwi";
+    if (QFileInfo(name).isSymLink()) fail();
+    if (QFileInfo::exists(name)) {
+        QFile file(name);
+        if (!file.open(QIODevice::ReadOnly) || file.size()!=bytes.size() || file.read(bytes.size())!=bytes) fail();
+        return;
+    }
+    QSaveFile file(name);
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes.data(),bytes.size())!=bytes.size() || !file.commit()) fail();
 }
 
 void SyncRules::load(SyncProfile& profile, const std::string& key, bool pocket, bool sendMemos) {

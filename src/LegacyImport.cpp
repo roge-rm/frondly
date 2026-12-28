@@ -11,6 +11,12 @@
 #include <QDataStream>
 #include <QStringConverter>
 #include <QSet>
+#include <QProcess>
+#ifdef Q_OS_LINUX
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+#include <QDirIterator>
 #include <QDir>
 #include <QFile>
 #include <QTemporaryDir>
@@ -232,7 +238,51 @@ Records interchange(QByteArray bytes, QString ext, QString& format) {
     return records;
 }
 
-void readSource(Row& base, QList<Row>& rows) {
+}
+
+// readpst -r writes a contacts and a calendar file in each Outlook folder.
+QList<Row> pstOutput(const QString& folder, const Row& source, qint64& budget, qsizetype remaining) {
+    QList<Row> result;
+    QDirIterator files(folder, QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
+                       QDirIterator::Subdirectories);
+    int entries = 0;
+    while (files.hasNext()) {
+        const auto info = files.nextFileInfo();
+        require(++entries <= 10000 && !info.isSymLink(), "Unexpected readpst output");
+        if (info.isDir()) continue;
+        const auto name = info.fileName();
+        if (name != "contacts" && name != "calendar") continue;
+        require(info.isFile() && info.size() <= 32*1024*1024 && info.size() <= budget, "PST preview too large");
+        if (!info.size()) continue;
+        budget -= info.size();
+        QFile file(info.absoluteFilePath());
+        require(file.open(QIODevice::ReadOnly), "Cannot open readpst output");
+        const auto data = file.read(info.size()+1);
+        require(data.size() == info.size() && file.error() == QFile::NoError, "Incomplete readpst output");
+        auto row = source;
+        row.status = "Preview only: " + QDir(folder).relativeFilePath(info.filePath());
+        Records records;
+        try {
+            QString format;
+            records = interchange(data, name == "contacts" ? "vcf" : "ics", format);
+        } catch (const QString& error) {
+            require(result.size() < remaining, "Too many preview rows");
+            row.status = "Skipped " + QDir(folder).relativeFilePath(info.filePath()) + ": " + error;
+            result << row;
+            continue;
+        }
+        for (auto& record : records) {
+            require(result.size() < remaining, "Too many preview rows");
+            row.preview = std::move(record);
+            result << row;
+        }
+    }
+    require(!result.isEmpty(), "No contacts or appointments found by readpst");
+    return result;
+}
+
+namespace {
+void readSource(Row& base, QList<Row>& rows, bool previewPst, qint64& budget) {
     QFileInfo info(base.path);
     require(!info.isSymLink(), "Skipped link");
     const auto ext = info.suffix().toLower();
@@ -242,7 +292,13 @@ void readSource(Row& base, QList<Row>& rows) {
         records = profileRecords(base.path,base.digest);
     } else {
         base.format = ext.toUpper();
-        require(info.isFile() && info.size() <= 32*1024*1024, "Unsupported file or over 32 MiB");
+        require(info.isFile(), "Unsupported file");
+        if (ext == "stg")
+            throw QString("Cannot read ActiveSync STG backups. Export the records from the original software.");
+        if (ext == "ost")
+            throw QString("Cannot read Outlook OST caches. Export contacts and appointments from Outlook.");
+        if (ext == "pst") base.format = "Outlook PST";
+        require(info.size() <= 32*1024*1024, "Over 32 MiB. Export smaller files first.");
         QFile file(base.path);
         require(file.open(QIODevice::ReadOnly), "Cannot read");
         const auto bytes = file.read(info.size()+1);
@@ -259,14 +315,51 @@ void readSource(Row& base, QList<Row>& rows) {
             const auto version = qFromLittleEndian<quint16>(bytes.constData()+10);
             base.format = "PST v" + QString::number(version);
             if (version == 14 || version == 15) base.format += " ANSI";
-            if (version >= 23) base.format += " Unicode";
+            if (version == 23 || version == 36) base.format += " Unicode";
+            if (ext == "pst" && previewPst) {
+                const QString tool = "/usr/bin/readpst";
+                require(QFileInfo(tool).isExecutable(), "Install pst-utils for a PST preview");
+                QTemporaryDir temp;
+                require(temp.isValid() && QDir(temp.path()).mkdir("output"), "Cannot prepare PST preview");
+                QFile copy(temp.filePath("source.pst"));
+                require(copy.open(QIODevice::NewOnly | QIODevice::WriteOnly) &&
+                        copy.write(bytes) == bytes.size() && copy.flush(), "Cannot copy PST");
+                copy.close();
+                QProcess process;
+#ifdef Q_OS_LINUX
+                process.setChildProcessModifier([] {
+                    const rlimit memory{512*1024*1024,512*1024*1024}, file{32*1024*1024,32*1024*1024}, core{0,0};
+                    if (setrlimit(RLIMIT_AS,&memory) || setrlimit(RLIMIT_FSIZE,&file) || setrlimit(RLIMIT_CORE,&core))
+                        _exit(1);
+                });
+#endif
+                process.setWorkingDirectory(temp.path());
+                process.setStandardInputFile(QProcess::nullDevice());
+                process.setStandardOutputFile(QProcess::nullDevice());
+                process.setStandardErrorFile(QProcess::nullDevice());
+                process.start(tool, {"-q","-j","0","-r","-t","ac","-cv","-o","output","source.pst"});
+                require(process.waitForStarted(2000), "Cannot start readpst");
+                if (!process.waitForFinished(15000)) {
+                    process.kill();
+                    process.waitForFinished();
+                    throw QString("PST preview timed out");
+                }
+                require(process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0,
+                        "readpst could not open this archive");
+                rows += pstOutput(temp.filePath("output"), base, budget, 50000-rows.size());
+                return;
+            }
+            if (ext != "pst") throw QString("Outlook archive. Export contacts and appointments from Outlook.");
+            throw QString("Select the PST file directly for a Linux preview, or export from Outlook.");
         }
-        if (ext == "pst" || ext == "ost" || ext == "stg" || bytes.startsWith("!BDN"))
-            throw QString("Unsupported archive, including locked copies");
+        if (ext == "pst" || bytes.startsWith("!BDN"))
+            throw QString("Incomplete or unrecognised Outlook archive header");
         if (ext == "vcf" || ext == "ics" || ext == "csv" || ext == "txt")
             records = interchange(bytes, ext, base.format);
         else if (bytes.startsWith(QByteArray("\0\1",2)) && ext != "pdb")
             records = archive(bytes, base.format);
+        else if (ext == "aba" || ext == "mpa" || ext == "tda" || ext == "dba")
+            throw QString("Unrecognised Palm Desktop archive. Export as vCard, iCalendar or text.");
         else {
             PalmDb db;
             std::string error;
@@ -320,7 +413,7 @@ void readSource(Row& base, QList<Row>& rows) {
 }
 }
 
-QList<Row> scan(const QStringList& paths) {
+QList<Row> scan(const QStringList& paths, bool previewPst) {
     QList<Row> rows;
     QStringList pending = paths;
     QSet<QString> seen, explicitPaths;
@@ -350,7 +443,10 @@ QList<Row> scan(const QStringList& paths) {
         }
         const auto before = rows.size();
         try {
-            readSource(base, rows);
+            const bool pst = previewPst && explicitPaths.contains(base.path) &&
+                             info.suffix().compare("pst",Qt::CaseInsensitive) == 0;
+            if (pst) previewPst = false;
+            readSource(base, rows, pst, budget);
             if (!base.series.isEmpty()) latest[base.series] = qMax(latest.value(base.series),base.modified);
             base.status = "No records";
         } catch (const QString& error) { base.status = error; }

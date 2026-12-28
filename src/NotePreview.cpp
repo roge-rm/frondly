@@ -1,7 +1,9 @@
 #include "NotePreview.h"
+#include "PalmExtras.h"
 #include "sync/PwiNote.h"
 #include <QPainter>
 #include <QDir>
+#include <QTemporaryDir>
 #include <QtEndian>
 
 namespace notes {
@@ -53,6 +55,43 @@ bool outsideBackup(const QString& path) {
     return false;
 }
 
+Export exportFolder(const QString& parent, const QString& name, const QByteArray& original, const Preview& note) {
+    const auto path = QDir(parent).canonicalPath();
+    if (parent.isEmpty() || path.isEmpty() || !outsideBackup(QDir(path).filePath("Note-XXXXXX"))) return {};
+    QTemporaryDir folder(QDir(path).filePath("Note-XXXXXX"));
+    if (!folder.isValid()) return {};
+    auto write = [&](const QString& file, const QByteArray& data) {
+        QFile out(folder.filePath(file));
+        return out.open(QIODevice::WriteOnly | QIODevice::NewOnly)
+            && out.write(data)==data.size() && out.flush();
+    };
+    auto suffix = QFileInfo(name).suffix().toLower();
+    if (suffix!="pwi" && suffix!="pdb" && suffix!="wav") suffix="bin";
+    if (!write("Original."+suffix,original)) return {};
+    if (!note.text.isEmpty() && !write("Text.txt",note.text.toUtf8())) return {};
+    Export result{folder.path()};
+    // Bound the total rendering work for notes with many large drawings.
+    qint64 pixels = 64 * 1024 * 1024;
+    int index = 0;
+    for (const auto& part : note.parts) {
+        const auto stem = QString("Part-%1").arg(++index,3,10,QChar('0'));
+        if (!part.wave.isEmpty()) {
+            if (part.wave==original) continue;
+            if (!audio(part.wave).rate) { ++result.skipped; continue; }
+            if (!write(stem+".wav",part.wave)) return {};
+        } else {
+            if (pixels<=0) { ++result.skipped; continue; }
+            const auto image = part.image();
+            pixels -= qint64(image.width())*image.height();
+            if (image.isNull() || pixels<0) { ++result.skipped; continue; }
+            QFile out(folder.filePath(stem+".png"));
+            if (!out.open(QIODevice::WriteOnly | QIODevice::NewOnly) || !image.save(&out,"PNG") || !out.flush()) return {};
+        }
+    }
+    folder.setAutoRemove(false);
+    return result;
+}
+
 QImage Part::image() const {
     QRect bounds;
     for (const auto& line : strokes) bounds |= line.boundingRect();
@@ -86,6 +125,10 @@ Audio audio(QByteArrayView d) try {
         i+=8;
         check(n<=d.size()-i && n+(n&1LL)<=d.size()-i);
         if (tag=="fmt ") {
+            if (word(d,i)==17) {
+                const auto pcm = palmExtras::decodeImaWave(d);
+                return pcm.isEmpty() ? Audio{} : audio(pcm);
+            }
             check(!a.rate && n>=16 && word(d,i)==1);
             a.channels=word(d,i+2);
             a.rate=size32(d,i+4);
@@ -178,9 +221,12 @@ Preview read(const QByteArray& data) {
                 auto item=block(0x67,word(page,28+j*2));
                 check(word(item,0)==0x67 && word(item,10)==id);
                 int start=40;
-                part.strokes << stroke(item,start,QPoint(word(item,12),word(item,14)),budget);
+                // Each page stroke has its own block. Skip an unknown jump without joining its neighbours.
+                try {
+                    part.strokes << stroke(item,start,QPoint(word(item,12),word(item,14)),budget);
+                } catch (Invalid&) { out.incomplete=true; }
             }
-            add(std::move(part));
+            if (!part.strokes.isEmpty()) add(std::move(part));
             check(d.size()-pos<=3);
         }
     } catch (Invalid&) { out.incomplete=true; }

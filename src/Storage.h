@@ -3,6 +3,7 @@
 #include <QDateTime>
 #include <QJsonObject>
 #include <QList>
+#include <QMap>
 #include <QStringList>
 #include <QIODevice>
 #include <memory>
@@ -17,6 +18,7 @@ struct Entry {
     QString description;
     bool resource=false;
 };
+using Progress = std::function<void(qint64,qint64)>;
 using Sink = std::function<void(QByteArrayView)>;
 struct Store {
     QString label;
@@ -24,7 +26,7 @@ struct Store {
     std::function<qint64()> available;
     std::function<QList<Entry>(QString)> list;
     std::function<void(QString,Sink)> read;
-    std::function<void(QString,QIODevice&,QDateTime)> create;
+    std::function<void(QString,QIODevice&,QDateTime,const Progress&)> create;
     std::function<void(QString)> mkdir, remove;
     std::function<void(QString,QString)> rename;
     std::function<void(QString)> validate;
@@ -45,9 +47,17 @@ void validName(QString);
 QString key(QString);
 QString id();
 QList<Entry> listing(Store&,QString);
-QByteArray fetch(Store&,QString,QIODevice* = nullptr,qint64 expected = -1);
-void send(Store&,QString,QString,const QByteArray& previous = {},QDateTime = {},const std::function<void()>& guard = {},QByteArray expected = {});
+QByteArray fetch(Store&,QString,QIODevice* = nullptr,qint64 expected = -1,const Progress& = {});
+void send(Store&,QString,QString,const QByteArray& previous = {},QDateTime = {},const std::function<void()>& guard = {},QByteArray expected = {},const Progress& = {});
 QString recover(Store&,QString,QString,QByteArray expected = {});
+QString exportName(const Entry&,bool databases);
+QByteArray download(Store&,QString,const Entry&,QString,bool replace,const Progress& = {});
+QString snapshot(Store&,QString,QString,const std::function<void(QString)>&,const Progress& = {});
+struct BackupFile { qint64 size; QByteArray digest; };
+using BackupFiles = QMap<QString,BackupFile>;
+BackupFiles backupFiles(QString);
+QString restoreFiles(QString,const BackupFiles&,QString,const Progress& = {});
+void restoreDialog(QWidget*,QString);
 struct EditMarker {
     QString path;
     QByteArray digest;

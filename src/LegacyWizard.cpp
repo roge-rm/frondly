@@ -3,6 +3,7 @@
 #include "SyncWindow.h"
 
 #include <QFileDialog>
+#include <QCheckBox>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -43,6 +44,11 @@ void AppWindow::importDesktop() {
     });
     add(tr("Remove from list"), [&] { delete list->takeItem(list->currentRow()); });
 
+    auto* pst = new QCheckBox(tr("Preview the first selected PST file with readpst (no import)"));
+    layout->addWidget(pst);
+#ifndef Q_OS_LINUX
+    pst->hide();
+#endif
     auto* page = new QVBoxLayout(&preview);
     auto* name = new QLineEdit;
     name->setPlaceholderText(tr("New profile name"));
@@ -53,9 +59,16 @@ void AppWindow::importDesktop() {
     auto* summary = new QLabel;
     page->addWidget(summary);
     auto count = [&] {
-        int checked = 0;
-        for (auto* item : items) checked += item->checkState(0) == Qt::Checked;
-        summary->setText(tr("%1 selected out of %2").arg(checked).arg(items.size()));
+        int checked = 0, available = 0, previews = 0;
+        for (qsizetype i = 0; i < items.size(); ++i) {
+            const auto& row = rows.at(i);
+            if (row.record || row.document) {
+                ++available;
+                checked += items.at(i)->checkState(0) == Qt::Checked;
+            } else if (row.preview) ++previews;
+        }
+        summary->setText(tr("%1 of %2 selected, %3 preview only, %4 skipped")
+            .arg(checked).arg(available).arg(previews).arg(items.size() - available - previews));
         wizard.button(QWizard::FinishButton)->setEnabled(checked && !name->text().trimmed().isEmpty());
     };
     connect(name, &QLineEdit::textChanged, &wizard, count);
@@ -67,7 +80,7 @@ void AppWindow::importDesktop() {
         items.clear();
         QStringList paths;
         for (int i = 0; i < list->count(); ++i) paths << list->item(i)->text();
-        rows = legacy::scan(paths);
+        rows = legacy::scan(paths, pst->isChecked());
         QMap<QString,QTreeWidgetItem*> groups;
         for (const auto& row : rows) {
             auto*& group = groups[row.path];
@@ -79,8 +92,8 @@ void AppWindow::importDesktop() {
             }
             QStringList fields;
             QString kind;
-            if (row.record) {
-                const auto& r = *row.record;
+            if (row.record || row.preview) {
+                const auto& r = row.record ? *row.record : *row.preview;
                 kind = QString::fromLatin1(frondSync::PimKindName(r.kind));
                 if (r.secret) fields << tr("Private");
                 else {
@@ -91,6 +104,7 @@ void AppWindow::importDesktop() {
             }
             auto* item = new QTreeWidgetItem(group,{kind,{},row.status,fields.join(", ").simplified().left(500)});
             items << item;
+            item->setToolTip(2,row.status.toHtmlEscaped());
             item->setToolTip(3,fields.join("\n").left(4000).toHtmlEscaped());
             if (row.record || row.document) {
                 group->setFlags(group->flags() | Qt::ItemIsAutoTristate);

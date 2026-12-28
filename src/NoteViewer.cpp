@@ -68,6 +68,20 @@ void show(QWidget* parent, const QString& name, const QByteArray& original, cons
     tools.addStretch();
     tools.addWidget(&save);
     tools.addWidget(&copy);
+    QPushButton bundle(QObject::tr("Export to folder…"));
+    tools.addWidget(&bundle);
+    QObject::connect(&bundle, &QPushButton::clicked, &dialog, [&] {
+        const auto parentFolder = QFileDialog::getExistingDirectory(&dialog, QObject::tr("Save original and previews in a new folder"));
+        if (parentFolder.isEmpty()) return;
+        const auto result = exportFolder(parentFolder, name, original, note);
+        if (result.folder.isEmpty()) {
+            QMessageBox::warning(&dialog, name, QObject::tr("Cannot save the note. Choose a writable folder outside the backup."));
+            return;
+        }
+        auto message = QObject::tr("Saved in %1").arg(result.folder);
+        if (note.incomplete || result.skipped) message += QObject::tr("\nSome content may appear only in the original.");
+        QMessageBox::information(&dialog, name, message);
+    });
     QImage image;
     auto resize = [&] {
         if (image.isNull()) return;

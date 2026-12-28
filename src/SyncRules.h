@@ -23,7 +23,8 @@ constexpr bool largeRemoval(int count, int linked) {
 }
 
 struct SyncRules {
-    std::string scope;
+    std::string scope, noteProfile;
+    void keepNote(const std::string& path, const Bytes& object) const;
     bool coordinated{}, previewAll{};
     std::array<Rule,5> items{};
     std::function<std::string(const std::string&,int)> ask;

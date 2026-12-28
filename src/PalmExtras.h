@@ -10,6 +10,7 @@ struct Expenses {
     QByteArray csv() const;
 };
 Expenses expenses(const frondSync::PalmDb& db);
+QByteArray decodeImaWave(QByteArrayView stream);
 QByteArray voice(const frondSync::PalmDb& db);
 QImage drawing(const frondSync::Bytes& bytes, QString& title);
 void show(QWidget* parent, const QString& name, const QByteArray& bytes);

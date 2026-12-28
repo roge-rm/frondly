@@ -16,6 +16,12 @@ These results include earlier Linux builds and read-only checks on the current d
 | HP iPAQ h4350, Pocket PC 2003, CE 4.20.0 build 14053 | [Pocket PC 2003](connect.md#pocket-pc-2003) | Guest files, partnership, contacts, calendar, tasks, typed notes, CAB install and reconnect | Read-only capture verified 38 files. One folder could not be listed. No full restore. |
 | HP iPAQ rx5915, French Windows Mobile 5, OS 5.1.195, AKU 2.6.0 | [USB cable or PPP](connect.md#windows-mobile) | Password prompt, partnership, Outlook changes, file transfer, CAB install and reconnect | PPP sometimes needed a port reset. No full restore. |
 
+## Browsing a connected handheld
+
+In **Devices**, choose the handheld, open **Files** and click **Connect to browse storage…**. Start HotSync on a Palm. Its internal databases and any cards available through VFS appear separately. On Pocket PC and Windows Mobile, look for the card in the top folder.
+
+The [storage browser](files-and-apps.md#browse-storage) read the top folder and all 1,314 entries in the Windows folder on a real rx5915 over USB. A small system file copied back and verified. This checked the file operations only. Navigation and multiple selection were tested with simulated storage. Card access still needs hardware checks.
+
 ## Infrared through Pollen
 
 Use [Infrared via Pollen](connect.md#infrared-via-pollen). These checks used Linux and a real Pollen bridge. The USB or Wi-Fi connection is between Pollen and the computer.

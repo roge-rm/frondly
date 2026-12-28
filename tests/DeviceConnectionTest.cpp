@@ -328,23 +328,24 @@ bool txRecovery() {
     Bytes file;
     InstallItem item;
     CHECK(db.Write(file) && store.QueueInstall(dan.key.toStdString(), "Test.pdb", file, item, error));
-    for (int pass = 0; pass < 3; ++pass) {
+    for (int pass = 0; pass < 5; ++pass) {
         session.stopped = false;
         CHECK(session.listen(profile.target(dan)));
         NetworkPalm palm(0x1234, "Dan");
         palm.databases = {"TXData"};
         palm.recordCount = 87;
-        if (pass < 2) {
+        if (pass < 3) {
             palm.stallAtRecord = 86;
             CHECK(until([&] { return palm.held || session.stopped; }, 15000));
             if (!palm.held) qWarning() << status().Describe().c_str() << palm.count(dlpReadRecord) << session.connection.leftOut();
             CHECK(palm.held && palm.count(dlpReadRecord) == 87);
             if (!pass) session.connection.requestStop();
+            if (pass == 2) palm.socket.abort();
             CHECK(until([&] { return session.stopped; }, pass ? 25000 : stopMs));
             if (pass) CHECK(failed());
         } else {
             CHECK(until([&] { return session.stopped; }, 15000));
-            CHECK(succeeded() && palm.ended && palm.count(dlpReadRecord) == 87 && session.connection.leftOut().isEmpty());
+            CHECK(succeeded() && palm.ended && palm.count(dlpReadRecord) == (pass == 3 ? 87 : 0) && session.connection.leftOut().isEmpty());
         }
         CHECK(palm.count(dlpCreateDB) == (pass == 0) && store.InstallQueue(true).empty());
     }
@@ -1433,6 +1434,7 @@ QStringList memos(PocketPcSimulator& device) {
 bool pocketPcOriginal() {
     using frondSync::PimKind;
     OutlookSession session("Mixed note");
+    session.rulesId = "mixed";
     auto raw = handheldNote("Drawing", "Business");
     const auto start = raw.indexOf("{\\pwi");
     CHECK(start>0);
@@ -1443,6 +1445,11 @@ bool pocketPcOriginal() {
     } else {
         raw.append(QByteArray::fromHex("8300dd000c008300"));
     }
+    frondSync::SyncRules preview;
+    preview.noteProfile = session.profile.folder.toStdString();
+    preview.items[int(PimKind::memos)].preview = true;
+    preview.keepNote("Test.pwi",{raw.begin(),raw.end()});
+    CHECK(!QDir(session.profile.folder + "/Note originals").exists());
     session.device.addRecord(PocketPcSimulator::notes,raw);
     const auto before = session.device.storedRecords(PocketPcSimulator::notes);
     CHECK(session.sync() && before==session.device.storedRecords(PocketPcSimulator::notes));
@@ -1452,6 +1459,11 @@ bool pocketPcOriginal() {
         CHECK(before==session.device.storedRecords(PocketPcSimulator::notes));
         CHECK(session.store.PimRecords(PimKind::memos).empty());
     }
+    QDir archive(session.profile.folder + "/Note originals");
+    const auto files = archive.entryList({"*.pwi"}, QDir::Files);
+    CHECK(files.size()==1);
+    QFile original(archive.filePath(files.first()));
+    CHECK(original.open(QIODevice::ReadOnly) && original.readAll()==raw.mid(start));
     return true;
 }
 
@@ -3669,6 +3681,7 @@ bool storageSession(bool palm) {
             storage::fetch(s,"/First",&buffer);
             passed=s.databases && rows.first().description.contains("TEST") && buffer.data().startsWith("First");
         } else {
+            storage::require(storage::listing(s,"/My Documents").size()==1026,"Incomplete large folder");
             storage::send(s,"/My Documents/Été.txt",temp.filePath("sample"));
             s.rename("/My Documents/Été.txt","/My Documents/After.txt");
             QBuffer buffer;
@@ -3689,9 +3702,11 @@ bool storageSession(bool palm) {
         CHECK(session.connection.start(DeviceConnection::Mode::activeSync,target,{},local,local).isEmpty());
         MobileSimulator device(19990);
         device.listDocuments=true;
+        for (int i=0;i<1025;++i)
+            device.files[QString("\\My Documents\\Item%1").arg(i)]="X";
         device.files["\\My Documents\\Photo"]="Picture";
         CHECK(until([&]{return session.stopped;}));
-        CHECK(device.files.size()==1 && !device.operations.contains(0x59));
+        CHECK(device.files.size()==1026 && !device.operations.contains(0x59));
     }
     CHECK(passed && succeeded());
     return true;
@@ -3805,6 +3820,7 @@ int main(int argc, char** argv) {
     frondSync::SyncOptions options;
     options.root = data.path().toStdString();
     frondSync::SyncManager::Get().Configure(options);
+    if (app.arguments().contains("--tx-retry")) return txRecovery() ? 0 : 1;
     if (app.arguments().contains("--ir")) {
         if (!pollenFrames() || !infraredEndpoint()) return 1;
 #if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)

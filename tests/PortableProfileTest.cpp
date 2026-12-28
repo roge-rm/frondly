@@ -50,6 +50,10 @@ int main(int argc, char** argv) {
         CHECK(store.SetDeviceValue("frondly:desktop-pim", "state-v1",
                                    R"({"version":1,"sources":{"test":"omit"},"links":{}})"));
         const auto path = QString::fromStdString(library.ProfilePath(info));
+        CHECK(QDir(path).mkdir("Note originals"));
+        QFile mixed(path + "/Note originals/mixed.pwi");
+        CHECK(mixed.open(QIODevice::WriteOnly) && mixed.write("ink")==3);
+        mixed.close();
         CHECK(QDir(path).mkdir("Files"));
         QFile file(path + "/Files/test.txt");
         CHECK(file.open(QIODevice::WriteOnly) && file.write("example") == 7);
@@ -119,6 +123,8 @@ int main(int argc, char** argv) {
     QFile file(QString::fromStdString(library.ProfilePath(*info)) + "/Files/test.txt");
     CHECK(file.open(QIODevice::ReadOnly) && file.readAll() == "example");
     CHECK(store.LoadBackup("palm:1:A", "Install", saved) && saved == bytes);
+    QFile mixed(QString::fromStdString(library.ProfilePath(*info)) + "/Note originals/mixed.pwi");
+    CHECK(mixed.open(QIODevice::ReadOnly) && mixed.readAll()=="ink");
     QFile offline(QString::fromStdString(library.ProfilePath(*info)) + "/Offline/Dated/1-note.pwi");
     CHECK(offline.open(QIODevice::ReadOnly) && offline.readAll() == "raw");
     QFile settings(QString::fromStdString(library.ProfilePath(*info)) + "/Devices.json");

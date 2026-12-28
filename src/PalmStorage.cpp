@@ -48,9 +48,12 @@ struct Volume {
         QList<Entry> out;
         opened(p.isEmpty()?"/":p,2,[&](QByteArray h){
             quint32 cursor=0;
+            QSet<quint32> visited;
             while (cursor!=UINT32_MAX) {
+                require(!visited.contains(cursor) && visited.size()<50000,"Invalid Palm folder cursor");
+                visited.insert(cursor);
                 auto b=call(0x51,h+number(cursor)+number(8192));
-                if (b.isEmpty()) break;
+                require(b.size()>=8,"Incomplete Palm folder listing");
                 const auto next=value(b),count=value(b,4);
                 require(next!=cursor && out.size()+count<=50000,"Invalid Palm folder listing");
                 cursor=next;
@@ -82,22 +85,26 @@ struct Volume {
             while (left) {
                 auto n=std::min(left,8192u);
                 call(0x47,h+number(n));
+                QByteArray chunk;
                 while (n) {
                     Bytes data;
                     require(link.Receive(data,20000) && !data.empty() && data.size()<=n,"Incomplete Palm card read");
-                    sink({reinterpret_cast<const char*>(data.data()),qsizetype(data.size())});
+                    chunk.append(reinterpret_cast<const char*>(data.data()),qsizetype(data.size()));
                     n-=data.size();
                     left-=data.size();
                 }
+                // Drain the full DLP reply before offering cancellation.
+                sink(chunk);
             }
         });
     }
-    void create(QString p,QIODevice& src,QDateTime date) const {
+    void create(QString p,QIODevice& src,QDateTime date,const Progress& progress) const {
         call(0x43,ref+pathBytes(p));
         opened(p,5,[&](QByteArray h){
             while (!src.atEnd()) {
                 const auto chunk=src.read(8192);
                 require(!chunk.isEmpty(),"Cannot read source file");
+                if (progress) progress(src.pos(),src.size());
                 call(0x46,h+number(chunk.size()));
                 Bytes reply;
                 uint16_t error;
@@ -199,7 +206,7 @@ Stores palm(DlpClient& dlp,PacketLink& link,const SysInfo& sys,std::vector<DbInf
         s.validate=pathBytes;
         s.list=[v](QString p){return v.list(p);};
         s.read=[v](QString p,Sink sink){v.read(p,sink);};
-        s.create=[v](QString p,QIODevice& f,QDateTime date){v.create(p,f,date);};
+        s.create=[v](QString p,QIODevice& f,QDateTime date,const Progress& progress){v.create(p,f,date,progress);};
         s.mkdir=[v](QString p){v.call(0x50,v.ref+pathBytes(p));};
         s.remove=[v](QString p){v.call(0x48,v.ref+pathBytes(p));};
         s.rename=[v](QString a,QString b){

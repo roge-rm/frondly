@@ -188,6 +188,8 @@ QString exportProfile(QString root, qint64 id, QString parent, bool includeBacku
     write(temp.filePath("Devices.json"), QJsonDocument(QJsonObject{
         {"devices", devices}, {"assignments", assignments}}).toJson());
     files.append(fingerprint(temp.filePath("Devices.json"), "Devices.json"));
+    if (QDir(path + "/Note originals").exists())
+        copyTree(path + "/Note originals", temp.filePath("Note originals"), "Note originals", files);
     if (QDir(path + "/Files").exists()) copyTree(path + "/Files", temp.filePath("Files"), "Files", files);
     for (auto folder : dated) {
         require(VerifyBackup(folder), "Cannot verify " + folder);
@@ -286,7 +288,7 @@ QString importProfile(QString root, QString source, QString newName, qint64& id)
     for (const auto& value : files) {
         const auto item = value.toObject();
         const auto name = item.value("path").toString();
-        require(name == "profile.db" || name == "Devices.json" || name.startsWith("Files/") || name.startsWith("Offline/"));
+        require(name == "profile.db" || name == "Devices.json" || name.startsWith("Files/") || name.startsWith("Note originals/") || name.startsWith("Offline/"));
         auto path = source;
         for (auto leaf : name.split('/')) {
             require(safe(leaf));

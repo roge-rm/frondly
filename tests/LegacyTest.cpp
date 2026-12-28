@@ -132,6 +132,28 @@ int main(int argc,char** argv) {
         CHECK(!legacy::scan({input.filePath("table.dat")}).first().record);
     }
     CHECK(legacy::scan({input.filePath("Bob/data.pst")}).first().format == "PST v23 Unicode");
+    CHECK(put("cache.OST",QByteArray("!BDN0000SM\x17\0",12)));
+    CHECK(put("broken.PST","!BDN"));
+    CHECK(put("unknown.dba","bad"));
+    const auto skipped = legacy::scan({input.filePath("Bob/data.stg"),input.filePath("cache.OST"),
+                                       input.filePath("broken.PST"),input.filePath("unknown.dba")});
+    CHECK(skipped.size() == 4 && skipped[0].status.contains("ActiveSync") &&
+          skipped[1].status.contains("OST") && skipped[2].status.contains("header") &&
+          skipped[3].status.contains("Palm Desktop"));
+    for (const auto& row : skipped) CHECK(!row.record && !row.selected && !row.preview && !row.document);
+    const auto pst = legacy::scan({input.filePath("Bob/data.pst")}, true);
+    CHECK(pst.size() == 1 && !pst.first().selected && !pst.first().preview && !pst.first().record);
+    CHECK(QFile::copy(input.filePath("Alice/test.vcf"),output.filePath("contacts")));
+    CHECK(QFile::copy(input.filePath("Alice/calendar.ics"),output.filePath("calendar")));
+    qint64 budget = 10000;
+    const auto view = legacy::pstOutput(output.path(), pst.first(), budget, 2);
+    CHECK(view.size() == 2 && budget < 10000);
+    CHECK(view.at(0).preview && view.at(1).preview && view.at(0).preview->kind != view.at(1).preview->kind);
+    for (const auto& row : view) CHECK(!row.record && !row.selected && row.path == pst.first().path && row.format == pst.first().format);
+    bool refused = false;
+    try { legacy::pstOutput(output.path(), pst.first(), budget, 1); }
+    catch (const QString&) { refused = true; }
+    CHECK(refused);
     CHECK(put("Bob/doc.pwi","changed"));
     CHECK(!legacy::save(root.path(),"Retry",rows,id).isEmpty() && library.Profiles().empty());
 }

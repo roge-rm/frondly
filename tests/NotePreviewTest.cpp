@@ -48,6 +48,8 @@ int main(int argc, char** argv) {
         voice.records.push_back(sound);
     }
     const auto pcm = notes::audio(palmExtras::voice(voice));
+    CHECK(notes::audio(stream).samples==pcm.samples);
+    CHECK(!notes::audio(stream.chopped(1)).rate);
     CHECK(pcm.milliseconds()==63 && pcm.samples.size()==1010);
     CHECK(pcm.samples.left(6).toHex()=="00000d000b00");
     voice.records[1].data[56]=89;
@@ -96,6 +98,17 @@ int main(int argc, char** argv) {
     CHECK(diagonal.pixelColor(4,7).red()<128 && diagonal.pixelColor(4,4)==Qt::white);
     CHECK(original==page);
     for (int i=0;i<page.size();++i) CHECK(notes::read(page.left(i)).parts.isEmpty());
+    auto jumped = page;
+    const int pageAt = jumped.lastIndexOf(QByteArray::fromHex("8300dd000800"));
+    CHECK(pageAt>0);
+    jumped[pageAt+8] = 2;
+    jumped[pageAt+36] = char(0xe0);
+    auto second = page.right(54);
+    second[2] = char(0xe0);
+    jumped[jumped.size()-4] = 0x10;
+    jumped += second;
+    const auto partial=notes::read(jumped);
+    CHECK(partial.incomplete && partial.parts.size()==1 && partial.parts.first().strokes==parsed.parts.first().strokes);
     auto wave = QByteArray::fromHex("52494646641f000057415645666d74201000000001000100401f0000401f00000100080064617461401f0000")
         + QByteArray(8000,char(128));
     CHECK(notes::audio(wave).milliseconds()==1000);
@@ -106,6 +119,24 @@ int main(int argc, char** argv) {
     auto recording = notes::read(mixed);
     CHECK(recording.incomplete && recording.parts.size()==1 && recording.parts.first().wave==wave);
     CHECK(notes::read(mixed.chopped(30)).parts.isEmpty());
+
+    auto bundle = recording;
+    bundle.text = QString::fromUtf8("Café");
+    bundle.parts += parsed.parts;
+    bundle.parts.append(notes::Part{});
+    CHECK(notes::exportFolder(root.filePath("dated/sub"),"file.pwi",mixed,bundle).folder.isEmpty());
+    auto saved = notes::exportFolder(root.path(),"../../file.PWI",mixed,bundle);
+    CHECK(!saved.folder.isEmpty() && saved.skipped==1);
+    auto readFile = [&](QString name) {
+        QFile file(QDir(saved.folder).filePath(name));
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray{};
+    };
+    CHECK(readFile("Original.pwi")==mixed && readFile("Text.txt")==bundle.text.toUtf8());
+    CHECK(readFile("Part-001.wav")==wave);
+    CHECK(QImage::fromData(readFile("Part-002.png"))==diagonal);
+    auto again = notes::exportFolder(root.path(),"file.PWI",mixed,recording);
+    CHECK(!again.folder.isEmpty() && again.folder!=saved.folder);
+    CHECK(readFile("Original.pwi")==mixed);
 
     // Optional private h4350 examples in the order listed in the handoff.
     if (argc==2 && QDir(argv[1]).exists()) {
@@ -133,6 +164,9 @@ int main(int argc, char** argv) {
                 QFile reference(samples.filePath("memo.s16"));
                 CHECK(reference.open(QIODevice::ReadOnly));
                 CHECK(tone.samples==reference.readAll());
+                saved = notes::exportFolder(root.path(),name,data,notes::read(palmExtras::voice(sample)));
+                CHECK(!saved.folder.isEmpty() && readFile("Original.pdb")==data);
+                CHECK(readFile("Part-001.wav")==palmExtras::voice(sample));
             }
         }
         return 0;
@@ -154,6 +188,9 @@ int main(int argc, char** argv) {
                     CHECK(image.save(QDir(qEnvironmentVariable("FRONDLY_NOTE_IMAGES")).filePath(QString::number(n+1)+".png")));
             }
             CHECK(p.parts.last().image().size()==QSize(426,238));
+            saved = notes::exportFolder(root.path(),file.fileName(),bytes,p);
+            CHECK(!saved.folder.isEmpty() && readFile("Original.pwi")==bytes);
+            CHECK(QImage::fromData(readFile("Part-005.png")).size()==QSize(426,238));
         }
         if (i==3) CHECK(notes::audio(bytes).milliseconds()==3376);
         CHECK(file.seek(0) && file.readAll()==bytes);

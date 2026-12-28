@@ -203,9 +203,12 @@ To check a handheld, select it in **Devices** first. Choose **Compare device…*
 
 ### Notes, recordings and expenses
 
+When a Pocket PC sends a complete note with ink, formatting or sound during memo sync, Frondly keeps a copy in `Note originals` in the profile. Choose **Personal data**, **Profile tools**, **Open Pocket PC note…** to view it. Previewing a sync doesn't save a copy. Profile exports include the originals, so keep them private.
+
 Choose a file or database from the first backup and click **View…**. Save exports outside the backup under a new name. The viewer leaves the original alone.
 
-- For a Pocket PC or Windows Mobile handheld, look for `.pwi` and `.wav` files. Select a drawing or recording by paragraph. Use the zoom menu or **Export PNG…** for drawings. **Export original…** saves the whole file, including parts the viewer can't show. The preview shows text and drawings separately and leaves out formatting.
+- For a Pocket PC or Windows Mobile handheld, look for `.pwi` and `.wav` files. Select a drawing or recording by paragraph. Use the zoom menu or **Export PNG…** for drawings. **Export original…** saves the whole file, including parts the viewer can't show. The preview shows text and drawings separately and leaves out formatting. A drawing with an unsupported pen movement can appear incomplete.
+- **Export to folder…** saves the original and available previews together in a new folder outside the backup. Look for `Text.txt` and numbered PNG and WAV files. Keep the original for formatting and any parts the viewer skips.
 - For Palm Note Pad, open `npadDB` and choose a note by number. For Voice Memo, select the recording's database. Frondly can play and export some 8 kHz mono recordings as WAV files.
 - For Palm Expense, open `ExpenseDB` and choose **Export CSV…**. Type, payment and currency use the handheld's numeric codes. The CSV prefixes values starting with a spreadsheet formula character with an apostrophe. Private Palm expenses and drawings are skipped.
 

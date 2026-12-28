@@ -58,6 +58,8 @@ If a collection disappears, check that it is still enabled in Evolution. Once yo
 
 For Nextcloud, try the account DAV address, such as `https://cloud.example.org/remote.php/dav/`. For Radicale, you can use a collection address such as `https://dav.example.org/dan/calendar/`. Remote servers need HTTPS. A server running on this computer can use HTTP on localhost.
 
+If the server goes offline or a collection is missing, check the server and your access first. Reconnect the saved source when the collection is available again. In a local Radicale test, a pending contact edit survived a server restart, lost permissions and a missing address book. It synced once when access returned. This check didn't use Thunderbird, Kontact or Nextcloud.
+
 Tasks need a collection that accepts VTODO and memos need one that accepts VJOURNAL. If the server lists only VEVENT, the collection appears under Calendar alone.
 
 Local Thunderbird address books and calendars, local Kontact folders and mail stay in those apps. To sync local records, copy them to a shared collection first. Check the copy before removing anything.
@@ -93,7 +95,10 @@ Check the source paths in the preview, especially if two people used the same co
 - The experimental Palm Desktop reader handles Windows 1.0 address, memo, task and simple datebook tables in .dat, .bak, .aba, .mpa, .tda and .dba files. It assumes Windows-1252 and uses the computer's time zone. Export repeating calendars separately.
 - Use vCard for contacts, iCalendar for simple events and tasks or Frond CSV for all four kinds. English Outlook contact CSV supports names, company, job title, business address, email, phones, web page, notes, categories and privacy. Check the skipped columns in the Format column. Text files use UTF-8, UTF-16 with a byte order mark or a Windows-1252 fallback. Select a .txt file directly to import it as a memo.
 - Pocket Word and Notes files stay in Offline/Documents in the new profile. Portable profiles contribute personal records only.
-- Outlook PST and OST files and ActiveSync STG backups need an export from a program that can open them. Frondly leaves them alone.
+- On Linux, install pst-utils, select a trusted Outlook .pst file directly and tick **Preview the first selected PST file with readpst (no import)**. Frondly runs /usr/bin/readpst on a temporary copy for up to 15 seconds. The experimental preview looks for contacts and appointments. It can miss records or lose fields, including privacy settings. Frondly skips this preview for PST files found in a folder scan.
+- To import from Outlook PST or OST files or ActiveSync STG backups, export the records first with a program that can open them.
+
+The selected count covers records you can import. Preview-only and skipped rows are counted separately. An unreadable file gets one row. Hold the pointer over **Result** to see the full reason.
 
 Exact duplicates start unticked. If you untick the selected copy, tick the one you want instead. Deleted and archived records stay out. The wizard reads up to 32 MiB per ordinary file, 128 MiB per batch and 50,000 preview rows. Choose smaller folders for larger collections.
 

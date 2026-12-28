@@ -736,7 +736,7 @@
          }
          manager.Update([&](SyncStatus& status) { status.profile = confirmed->name; });
 +        if (check.assigned) check.assigned(handheld);
-+        if (check.rules) check.rules->start(profile,key,legacy,options.sendMemos.value_or(true));
++        if (check.rules) { check.rules->noteProfile = library.ProfilePath(*confirmed); check.rules->start(profile,key,legacy,options.sendMemos.value_or(true)); }
 +        const auto sendNotes = check.rules && legacy ? std::optional(rule(PimKind::memos).send()) : options.sendMemos;
 +        const auto leftOut = [&](const std::string& text) {
 +            if (check.leftOut) check.leftOut(text, false);
@@ -2272,7 +2272,20 @@
          if (kind.notes) InBatches(others, [&](uint32_t id) { SameNumber(id); });
          InBatches(others, [&](uint32_t id) { Match(id); });
          if (kind.notes)
-@@ -346,11 +356,11 @@
+@@ -290,6 +300,12 @@
+         auto note = ReadRraNote(object, unknown);
+         if (!note) return error = "It has no name.", std::nullopt;
+         const auto link = links.find(object.id);
++        if (!object.cut && RraNoteIsKept(*note) && RraNoteIsShown(RraNotePath(*note)) &&
++            action != PimAction::desktopOverwrites) {
++            const auto local = link == links.end() ? std::optional<PimRecord>{} : profile.FindPimRecord(link->second.record);
++            if (auto rules = activeRules(); rules && (!local || !local->secret))
++                rules->keepNote(RraNotePath(*note), object.data);
++        }
+         const bool linked = link != links.end() && link->second.readable;
+         if (linked && !RraNoteHasText(*note)) KeepRraNoteText(*note, link->second.raw);
+         else if (!linked && (NoteOf(*note).empty() || (RraNoteIsFile(RraNotePath(*note)) && !WasLinked(object.id, *note)))) {
+@@ -346,11 +362,11 @@
                      wanted.push_back(id);
                      continue;
                  }
@@ -2813,3 +2826,27 @@
 +        if (transport == Transport::network || transport == Transport::infrared) return;
      }
  }
+--- a/SynceRapi.c
++++ b/SynceRapi.c
+@@ -363,5 +363,5 @@
+     if (!rapi_context_begin_command(rapi, 0x09) || !rapi_buffer_write_string(rapi->send_buffer, pattern) ||
+         !rapi_buffer_write_uint32(rapi->send_buffer, flags) || !LegacyCall(client) ||
+-        !rapi_buffer_read_uint32(reply, &count) || count > 1024 ||
++        !rapi_buffer_read_uint32(reply, &count) || count > 50000 ||
+         count > Remaining(reply) / (entryWords * sizeof(uint32_t))) return false;
+     if (!count) return LegacyFolderExists(client, pattern);
+@@ -604,5 +604,5 @@
+     if (client->legacy) return LegacyList(client, pattern, entry, context);
+     RapiContext* rapi = &client->rapi;
+-    // CeFindAllFiles requests the name, attributes and full size.
++    // Each entry needs four words and at least a UTF-16 terminator.
+     const uint32_t flags = 0xb1;
+     uint32_t status, count;
+@@ -612,5 +612,6 @@
+         !rapi_buffer_read_uint32(rapi->recv_buffer, &rapi->last_error) ||
+         !rapi_buffer_read_uint32(rapi->recv_buffer, &status) ||
+-        !rapi_buffer_read_uint32(rapi->recv_buffer, &count) || count > 1024)
++        !rapi_buffer_read_uint32(rapi->recv_buffer, &count) || count > 50000 ||
++        count > Remaining(rapi->recv_buffer) / 18)
+         return false;
+     if (rapi->last_error) return rapi->last_error == ERROR_FILE_NOT_FOUND && !count;

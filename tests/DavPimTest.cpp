@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <QCoreApplication>
 #include <QMap>
 #include <QStringList>
@@ -13,6 +14,62 @@ using namespace frondly::pim;
 using frondSync::PimKind;
 
 namespace {
+
+// tests/radicale.py supplies the temporary server and checks both writes.
+void radicale(quint16 port) {
+    const QUrl home(QString("http://127.0.0.1:%1/lab/").arg(port));
+    for (const bool contact : {true, false}) {
+        const auto url = home.resolved(QUrl(contact ? "people/" : "notes/"));
+        auto provider = makeDavProvider(url, "lab", "example");
+        QString account;
+        QList<Collection> books;
+        CHECK(provider->collections(account, books).status == Status::ok);
+        const auto kind = contact ? PimKind::contacts : PimKind::memos;
+        const auto book = std::find_if(books.begin(), books.end(), [kind](const auto& b) { return b.kind == kind; });
+        CHECK(book != books.end() && book->writable);
+        Snapshot snapshot;
+        CHECK(provider->snapshot(*book, snapshot).status == Status::ok && snapshot.complete);
+        CHECK(snapshot.records.size() == 1 && snapshot.records.first().supported);
+        auto record = snapshot.records.first();
+        auto& field = record.record.fields[contact ? "note" : "text"];
+        CHECK(field == "From desktop");
+        field = "From Frondly";
+        WriteRequest change{WriteRequest::Operation::update, record.record, record.id, record.revision, {}};
+        RemoteRecord saved;
+        CHECK(provider->write(*book, change, saved).status == Status::ok);
+        CHECK(provider->write(*book, change, saved).status == Status::conflict);
+        CHECK(provider->snapshot(*book, snapshot).status == Status::ok && snapshot.complete);
+        CHECK(snapshot.records.size() == 1 && snapshot.records.first().record.fields.at(contact ? "note" : "text") == field);
+    }
+    // Keep a linked profile and a pending local edit across the server changes.
+    auto provider = makeDavProvider(home.resolved(QUrl("people/")), "lab", "example");
+    SlotSync sync(*provider);
+    sync.run(1, 0);
+    sync.edit({{"note", "Pending"}});
+    const auto ticket = sync.preview(true).ticket;
+    auto step = [](const char* name) {
+        std::puts(name);
+        std::fflush(stdout);
+        CHECK(std::getchar() == '\n');
+    };
+    for (const auto phase : {"offline", "denied", "missing"}) {
+        step(phase);
+        Snapshot snapshot;
+        const auto status = provider->snapshot(sync.source.collection, snapshot).status;
+        CHECK(status != Status::ok && !snapshot.complete);
+        if (QByteArray(phase) == "denied") CHECK(status == Status::unauthorized);
+        Preview preview;
+        CHECK(previewSync(sync.profile, sync.source, *provider, true, preview).status != Status::ok);
+        CHECK(!preview.deletions);
+        Outcome outcome;
+        CHECK(applySync(sync.profile, sync.source, *provider, true, ticket, outcome).status != Status::ok);
+        CHECK(!outcome.completed && sync.only().fields.at("note") == "Pending");
+    }
+    step("restored");
+    sync.run(0, 1);
+    sync.run(0, 0);
+    CHECK(sync.only().fields.at("note") == "Pending");
+}
 
 void provider() {
     Server server;
@@ -347,6 +404,13 @@ void sharedCalendar() {
 
 int main(int argc, char** argv) {
     QCoreApplication application(argc, argv);
+    if (argc == 3 && QString::fromLocal8Bit(argv[1]) == "--radicale") {
+        const auto port = QString::fromLocal8Bit(argv[2]).toUShort();
+        CHECK(port);
+        radicale(port);
+        return 0;
+    }
+    CHECK(argc == 1);
     discovery();
     paged();
     provider();

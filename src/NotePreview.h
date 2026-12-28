@@ -15,6 +15,11 @@ struct Preview {
     QList<Part> parts;
     bool incomplete{};
 };
+struct Export {
+    QString folder;
+    int skipped{};
+};
+Export exportFolder(const QString& parent, const QString& name, const QByteArray& original, const Preview& note);
 struct Audio {
     int rate{}, channels{}, bits{};
     QByteArray samples;

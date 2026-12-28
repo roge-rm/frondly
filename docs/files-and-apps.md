@@ -11,13 +11,20 @@ These are tabs on the handheld's page in **Devices**. They can't be used while t
 1. On **Devices**, pick a handheld with a profile. Open **Files** and click **Connect to browse storage…**.
 2. Start HotSync on a Palm, or connect your Pocket PC or Windows Mobile handheld. Check the handheld name before opening its files.
 3. Choose the storage and double-click a folder to open it. On Windows Mobile and Pocket PC, look for the card in the top folder.
-4. Drag files from your computer into the list or click **Send…**. To copy a file back, select it and click **Save as…**.
+4. Use **Back**, **Forward** and **Up** to change folders. Click a heading to sort the list.
+5. Drag files from your computer into the list or click **Send…**. To copy a file back, select it and click **Save as…**. To copy several files, select them with Ctrl or Shift and click **Save copies…**. Choose a folder without matching names. Click **Stop** to cancel a file transfer. Frondly finishes the current read or write, and keeps completed files. On uploads the progress bar starts again while Frondly checks the copy. Once the file has its final name, Frondly finishes checking it. For Palm databases, **Stop after this file** lets the current database finish.
+
+To back up a card, open its top folder and choose **Back up folder…**. You can also start in a subfolder. Frondly checks each copy, then saves a dated folder under `Storage/<device hash>/Backups` in your sync folder. The window shows the full path. Open `Files` there to see the copies. The file `manifest.json` lists the folders, file sizes and SHA-256 checksums.
+
+Leave the card in place until the backup finishes. Cancelling discards the unfinished backup. These copies are separate from automatic backups. Keep them private and remove old ones yourself.
+
+To recover files without connecting the handheld, choose **Personal data**, **Profile tools**, **Recover a folder backup…**. Open the dated folder’s `manifest.json`. Select files with Ctrl or Shift, click **Copy selected…** and pick a folder outside the backup. Frondly checks the copies against the manifest and puts them in a new `Recovered-…` folder. If a check fails, it discards the unfinished copies.
 
 This connection leaves contacts, appointments and other syncs alone. Close the window when you're done. You can make folders. Choose **Enable edits…** to rename items or delete individual files. Frondly puts a temporary file in the folder to check for a card swap and removes it when you leave or refresh. Deleting a file keeps a recovery copy on your computer. The window shows where it went.
 
-For a Palm, choose **Internal databases** to save one database or install new ones. The list shows the creator, type and backup status reported by the Palm. **Confirmed** means Frondly read the installed contents back. For **Sent, unconfirmed**, check the Palm before trying again. Use **Apps** to replace an existing database or install something that needs a reset. Sending a PRC to a card copies the file there.
+For a Palm, choose **Internal databases** to save databases or install new ones. The list shows the creator, type and backup status reported by the Palm. **Confirmed** means Frondly read the installed contents back. For **Sent, unconfirmed**, check the Palm before trying again. Use **Apps** to replace an existing database or install something that needs a reset. Sending a PRC to a card copies the file there.
 
-Palm cards need VFS over HotSync. Windows Mobile doesn't report free space or file times through the current connection. Frondly checks the copy before renaming it. A broken connection can leave a file called `frondly-….part`. Check it and the recovery copies before removing it.
+Palm cards need VFS over HotSync. Windows Mobile doesn't report free space or file times through the current connection. Frondly checks the copy before renaming it. Stopping an upload or losing the connection can leave a file called `frondly-….part`. Check it and the recovery copies before removing it.
 
 ## Sync folders
 
@@ -25,6 +32,8 @@ Palm cards need VFS over HotSync. Windows Mobile doesn't report free space or fi
 2. Click **Pair this folder…** and choose a folder on your computer.
 3. Choose **All files**, **Photos**, **Recordings** or **Music** and a direction. To skip names, enter patterns separated by semicolons, for example `*.bak;Cache`.
 4. Select the pair and click **Sync pair**. Repeat for other folders. Pairs run when you click this button.
+
+To keep a dated copy before applying changes, choose **Rules…** and tick **Back up the whole handheld folder before applying changes**. This includes subfolders and files excluded from sync. If the backup fails, the pair stops. Keep the card in place throughout.
 
 Subfolders are included. Click **Rules…** to change the direction or turn a pair off. **Copy file deletions** starts off. Turn it on to remove the other copy of a previously synced file if that copy hasn't changed. Check **Show Details** before accepting. Removed files have a recovery copy. Empty folders stay. If both copies changed, the window lists both recovery paths. Compare the files and put the version you want on both sides.
 

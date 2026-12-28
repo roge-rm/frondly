@@ -35,6 +35,7 @@ foreach(source IN ITEMS
         "${frond_sync}/PocketOutlookSync.cpp"
         "${frond_sync}/PimSync.cpp"
         "${frond_sync}/SyncManager.cpp"
+        "${frond_sync}/SynceRapi.c"
         "${frond_sync}/Link.cpp"
         "${frond_sync}/PalmConduit.cpp"
         "${frond_sync}/PalmConduitProcess.h")
@@ -78,7 +79,7 @@ add_library(frond-sync STATIC
     "${frond_sync}/SqliteBuild.c"
     "${adapted}/SyncManager.cpp"
     "${frond_sync}/SyncStore.cpp"
-    "${frond_sync}/SynceRapi.c"
+    "${adapted}/SynceRapi.c"
     "${frond_sync}/Wbxml.cpp"
 )
 target_include_directories(frond-sync PUBLIC "${frond_common}" PRIVATE "${frond_sync}" src)

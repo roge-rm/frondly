@@ -1,4 +1,5 @@
 #include "RulesWindow.h"
+#include "NotePreview.h"
 #include "AppWindow.h"
 #include "Storage.h"
 #include "BackupPolicy.h"
@@ -508,6 +509,22 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     const auto apps = tr("Apps");
     const auto log = tr("Sync log");
     profileMenu->addAction(tr("Browse dated backups…"), this, [this] { browseBackup(); });
+    profileMenu->addAction(tr("Open Pocket PC note…"), this, [this] {
+        const auto info = library.FindProfile(profiles->selectedProfileId());
+        if (!info) return;
+        const auto folder = QString::fromStdString(library.ProfilePath(*info))+"/Note originals";
+        const auto path = QFileDialog::getOpenFileName(this,tr("Open Pocket PC note"),
+            QDir(folder).exists() ? folder : QString(),tr("Pocket PC notes (*.pwi)"));
+        if (path.isEmpty()) return;
+        QFile file(path);
+        if (file.open(QIODevice::ReadOnly)) {
+            const auto bytes = file.read(16*1024*1024+1);
+            if (!bytes.isEmpty() && bytes.size()<=16*1024*1024 && bytes.size()==file.size())
+                return notes::show(this,QFileInfo(path).fileName(),bytes);
+        }
+        QMessageBox::warning(this,tr("Pocket PC note"),tr("Cannot read the note. The size limit is 16 MiB."));
+    });
+    profileMenu->addAction(tr("Recover a folder backup…"), this, [this] { storage::restoreDialog(this,root); });
     profileMenu->addAction(backups, this, [this, backups] { showProfileTool(1, backups); });
     profileMenu->addAction(apps, this, [this, apps] { showProfileTool(2, apps); });
     profileMenu->addAction(log, this, [this, log] { showProfileTool(3, log); });

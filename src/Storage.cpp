@@ -8,6 +8,8 @@
 #include <QSaveFile>
 #include <QStorageInfo>
 #include <QUuid>
+#include <QTemporaryDir>
+#include <QTemporaryFile>
 
 namespace storage {
 void require(bool ok, QString reason) {
@@ -76,10 +78,13 @@ Store local(QString base) {
         require(f.open(QIODevice::ReadOnly), "Cannot read "+p);
         pump(f,out);
     };
-    s.create=[=](QString p,QIODevice& src,QDateTime date){
+    s.create=[=](QString p,QIODevice& src,QDateTime date,const Progress& progress){
         QFile f(location(base,p));
         require(f.open(QIODevice::WriteOnly|QIODevice::NewOnly),"Cannot create "+p);
-        pump(src,[&](auto b){require(f.write(b.data(),b.size())==b.size(),f.errorString());});
+        pump(src,[&](auto b){
+            if (progress) progress(src.pos(),src.size());
+            require(f.write(b.data(),b.size())==b.size(),f.errorString());
+        });
         require(f.flush(),f.errorString());
         if (date.isValid()) f.setFileTime(date,QFileDevice::FileModificationTime);
     };
@@ -122,10 +127,13 @@ Store mobile(FrondRapi* client) {
         } catch (...) { FrondRapiCloseFile(client,h); throw; }
         require(FrondRapiCloseFile(client,h),"Close failed: "+p);
     };
-    s.create=[=](QString p,QIODevice& src,QDateTime){
+    s.create=[=](QString p,QIODevice& src,QDateTime,const Progress& progress){
         auto h=FrondRapiCreate(client,win(p).utf16());
         require(h!=UINT32_MAX,"Cannot create "+p);
-        try { pump(src,[&](auto b){require(FrondRapiWrite(client,h,b.data(),b.size()),"Write failed: "+p);}); }
+        try { pump(src,[&](auto b){
+            if (progress) progress(src.pos(),src.size());
+            require(FrondRapiWrite(client,h,b.data(),b.size()),"Write failed: "+p);
+        }); }
         catch (...) { FrondRapiCloseFile(client,h); throw; }
         require(FrondRapiCloseFile(client,h),"Close failed: "+p);
     };
@@ -135,11 +143,12 @@ Store mobile(FrondRapi* client) {
     return s;
 }
 
-QByteArray fetch(Store& s,QString p,QIODevice* dest,qint64 expected) {
+QByteArray fetch(Store& s,QString p,QIODevice* dest,qint64 expected,const Progress& progress) {
     QCryptographicHash hash(QCryptographicHash::Sha256);
     qint64 count=0;
     s.read(p,[&](QByteArrayView b){
         count+=b.size();
+        if (progress) progress(count,expected);
         require(count<=UINT32_MAX && (expected<0 || count<=expected),"File grew: "+p);
         hash.addData(b);
         if (dest) require(dest->write(b.data(),b.size())==b.size(),dest->errorString());
@@ -147,6 +156,133 @@ QByteArray fetch(Store& s,QString p,QIODevice* dest,qint64 expected) {
     require(expected<0 || count==expected,"Incomplete file: "+p);
     return hash.result().toHex();
 }
+QString exportName(const Entry& e,bool databases) {
+    require(!e.folder,"Choose files only.");
+    auto name=e.name;
+    if (databases) {
+        name.replace(QRegularExpression(R"re([<>:"/\\|?*])re"),"_");
+        name+=e.resource?".prc":".pdb";
+    }
+    validName(name);
+    return name;
+}
+
+QByteArray download(Store& s,QString dir,const Entry& e,QString to,bool replace,const Progress& progress) {
+    require(!e.folder && !QFileInfo(to).isSymLink(),"Choose a regular file.");
+    QTemporaryFile batch(QFileInfo(to).absolutePath()+"/.transfer-XXXXXX");
+    QSaveFile single(to);
+    require(replace ? single.open(QIODevice::WriteOnly) : batch.open(),"Cannot open "+to);
+    QFileDevice& output=replace?static_cast<QFileDevice&>(single):static_cast<QFileDevice&>(batch);
+    const auto digest=fetch(s,dir+"/"+e.name,&output,s.databases?-1:e.size,progress);
+    require(output.flush(),"Cannot finish "+to);
+    if (e.modified.isValid()) output.setFileTime(e.modified,QFileDevice::FileModificationTime);
+    require(!QFileInfo(to).isSymLink(),"Destination changed");
+    if (replace) require(single.commit(),"Cannot save "+to);
+    QFile saved(replace?to:batch.fileName());
+    QCryptographicHash check(QCryptographicHash::Sha256);
+    require(saved.open(QIODevice::ReadOnly) && check.addData(&saved) && check.result().toHex()==digest,
+            "Cannot verify "+to);
+    saved.close();
+    if (!replace) {
+        batch.close();
+        require(batch.rename(to),"Cannot create "+to);
+        batch.setAutoRemove(false);
+    }
+    return digest;
+}
+
+QString snapshot(Store& s,QString root,QString base,const std::function<void(QString)>& progress,const Progress& bytes) {
+    require(!s.databases && QDir().mkpath(base),"Cannot open backup folder.");
+    QTemporaryDir stage(base+"/.partial-XXXXXX");
+    require(stage.isValid(),"Cannot start backup.");
+    const auto files=stage.path()+"/Files";
+    require(QDir().mkdir(files),"Cannot create backup folder.");
+    QJsonArray entries;
+    std::function<void(QString,int)> walk=[&](QString path,int depth) {
+        require(depth<=64,"Too many nested folders.");
+        const auto rows=listing(s,root+path);
+        for (const auto& e:rows) {
+            const auto child=path+"/"+e.name;
+            validPath(child);
+            progress(child);
+            require(entries.size()<100000,"Too many backup entries.");
+            QJsonObject item{{"path",child},{"folder",e.folder}};
+            if (e.folder) {
+                require(QDir().mkdir(files+child),"Cannot create "+child);
+                entries.append(item);
+                walk(child,depth+1);
+            } else {
+                item["sha256"]=QString::fromLatin1(download(s,root+path,e,files+child,false,bytes));
+                item["bytes"]=QFileInfo(files+child).size();
+                entries.append(item);
+            }
+        }
+        const auto after=listing(s,root+path);
+        require(rows.size()==after.size(),"Folder changed during backup.");
+        QHash<QString,Entry> index;
+        for (const auto& e:after) index.insert(e.name,e);
+        for (const auto& e:rows) {
+            const auto it=index.constFind(e.name);
+            require(it!=index.cend() && it->folder==e.folder && it->size==e.size && it->modified==e.modified,
+                    "Folder changed during backup.");
+        }
+    };
+    walk({},0);
+    progress({});
+    const auto stamp=QDateTime::currentDateTimeUtc().toString("yyyyMMdd-HHmmss'Z'");
+    const auto data=QJsonDocument(QJsonObject{{"store",s.label},{"folder",root},{"utc",stamp},{"entries",entries}}).toJson();
+    require(data.size()<=64*1024*1024,"Backup manifest too large. Back up a smaller folder.");
+    QSaveFile manifest(stage.path()+"/manifest.json");
+    require(manifest.open(QIODevice::WriteOnly) && manifest.write(data)==data.size() && manifest.commit(),
+            "Cannot save backup manifest.");
+    const auto dest=base+"/"+stamp+"-"+id().left(8);
+    require(QDir().rename(stage.path(),dest),"Cannot finish backup.");
+    stage.setAutoRemove(false);
+    return dest;
+}
+BackupFiles backupFiles(QString folder) {
+    QFile f(location(folder,"/manifest.json"));
+    require(f.open(QIODevice::ReadOnly) && f.size()<=64*1024*1024,"Cannot read the backup manifest.");
+    const auto entries=QJsonDocument::fromJson(f.readAll()).object().value("entries");
+    require(entries.isArray() && entries.toArray().size()<=100000,"Invalid folder backup.");
+    BackupFiles files;
+    QSet<QString> seen;
+    for (const auto row:entries.toArray()) {
+        const auto item=row.toObject();
+        const auto path=item["path"].toString();
+        validPath(path);
+        require(!seen.contains(key(path)) && item["folder"].isBool(),"Invalid backup entry.");
+        seen.insert(key(path));
+        if (item["folder"].toBool()) continue;
+        const auto size=item["bytes"].toInteger(-1);
+        const auto digest=item["sha256"].toString().toLatin1();
+        require(size>=0 && size<=UINT32_MAX && digest.size()==64 && QByteArray::fromHex(digest).toHex()==digest,
+                "Invalid file details for "+path);
+        files.insert(path,{size,digest});
+    }
+    return files;
+}
+
+QString restoreFiles(QString folder,const BackupFiles& selected,QString dest,const Progress& progress) {
+    require(!selected.isEmpty() && QFileInfo(dest).isDir(),"Choose files and a destination.");
+    auto store=local(location(folder,"/Files"));
+    QTemporaryDir stage(dest+"/.recover-XXXXXX");
+    require(stage.isValid(),"Cannot create a recovery folder.");
+    for (auto i=selected.cbegin();i!=selected.cend();++i) {
+        const auto path=i.key();
+        validPath(path);
+        const auto parent=path.left(path.lastIndexOf('/'));
+        const auto out=stage.path()+path;
+        require(QDir().mkpath(stage.path()+parent),"Cannot create folder for "+path);
+        const Entry e{path.section('/',-1),i->size};
+        require(download(store,parent,e,out,false,progress)==i->digest,"Backup checksum failed for "+path);
+    }
+    const auto saved=dest+"/Recovered-"+id().left(8);
+    require(QDir().rename(stage.path(),saved),"Cannot finish recovery.");
+    stage.setAutoRemove(false);
+    return saved;
+}
+
 static QString parent(QString p) { return p.left(p.lastIndexOf('/')); }
 static QString temp(QString p) {
     // Exercise at least the destination name length before moving an existing file.
@@ -155,7 +291,7 @@ static QString temp(QString p) {
     while (name.size()+5<leaf.size()) name+='x';
     return parent(p)+"/"+name+".part";
 }
-void send(Store& s,QString path,QString source,const QByteArray& previous,QDateTime date,const std::function<void()>& guard,QByteArray expected) {
+void send(Store& s,QString path,QString source,const QByteArray& previous,QDateTime date,const std::function<void()>& guard,QByteArray expected,const Progress& progress) {
     require(!s.locked,"Read-only storage");
     validPath(path);
     const auto stage=temp(path), old=temp(path);
@@ -177,13 +313,15 @@ void send(Store& s,QString path,QString source,const QByteArray& previous,QDateT
     }
     require(exists==!previous.isEmpty(),"Destination changed: "+path);
     if (guard) guard();
-    s.create(stage,f,date);
+    // Cancellation is safe until the first rename. Leave an interrupted
+    // stage alone if the card may have changed.
+    s.create(stage,f,date,progress);
     bool complete=false;
     for (const auto& e:listing(s,parent(path))) {
         if (e.name==stage.section('/',-1)) complete=!e.folder && e.size==f.size();
         if (!exists) require(key(e.name)!=key(path.section('/',-1)),"Destination appeared: "+path);
     }
-    require(complete && fetch(s,stage,nullptr,f.size())==digest,"Incomplete transfer: "+stage);
+    require(complete && fetch(s,stage,nullptr,f.size(),progress)==digest,"Incomplete transfer: "+stage);
     if (guard) guard();
     if (exists) {
         require(fetch(s,path)==previous,"Destination changed: "+path);
@@ -218,7 +356,7 @@ void EditMarker::begin(Store& s,QString dir) {
     QBuffer bytes;
     bytes.setData(id().toLatin1());
     bytes.open(QIODevice::ReadOnly);
-    s.create(file,bytes,{});
+    s.create(file,bytes,{},{});
     path=file;
     digest=QCryptographicHash::hash(bytes.data(),QCryptographicHash::Sha256).toHex();
     check(s);
@@ -300,7 +438,7 @@ QJsonObject pairFolders(Store& s,QString base,QString pc,QString dir,QString mod
         QBuffer buf;
         buf.setData(token.toLatin1());
         buf.open(QIODevice::ReadOnly);
-        store->create(root+marker,buf,{});
+        store->create(root+marker,buf,{},{});
         verify(*store,root,token);
     }
     return {{"pc",pc},{"remote",dir},{"mode",mode},{"exclude",exclude},{"id",token},{"store",s.label}};
@@ -350,6 +488,11 @@ QString sync(Store& s,QJsonObject pair,QString base,FolderPreview* preview,const
         hashes=doc.object();
         prev.close();
     }
+    QString backup;
+    if (!preview && approved && !approved->changes.isEmpty() && pair["backup"].toBool()) {
+        backup=snapshot(s,root,base+"/Backups",[&](QString path){if (path.isEmpty()) guard();});
+        guard();
+    }
     Tree left,right;
     const auto patterns=pair["exclude"].toString().split(';',Qt::SkipEmptyParts);
     const auto include=pair["include"].toString().split(';',Qt::SkipEmptyParts);
@@ -384,6 +527,7 @@ QString sync(Store& s,QJsonObject pair,QString base,FolderPreview* preview,const
     if (approved) require(approved->fingerprint==digest.result(),"Folders changed. Preview again.");
     int count=0;
     QStringList report;
+    if (!backup.isEmpty()) report<<"Verified backup: "+backup;
     for (auto it=all.cbegin();it!=all.cend();++it) {
         const auto k=it.key(), path=it->relative;
         const auto l=left.value(k),r=right.value(k);
