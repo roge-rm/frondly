@@ -4,7 +4,7 @@
 
 [Set it up](#set-it-up) · [Deletions](#deletions) · [What gets skipped](#what-gets-skipped) · [Evolution or GNOME](#evolution-or-gnome) · [Thunderbird or Kontact](#thunderbird-or-kontact) · [Google Contacts or Calendar](#google-contacts-or-calendar)
 
-This works on Linux. Contacts, calendar, tasks and memos can each stay in Frondly or sync with one collection somewhere else, which is an address book, calendar, task list or memo list.
+For Windows, Mac and Microsoft 365 test builds see [Desktop hosts](desktop-hosts.md). The instructions below cover Linux. Contacts, calendar, tasks and memos can each stay in Frondly or sync with one collection somewhere else, which is an address book, calendar, task list or memo list.
 
 ## Set it up
 
@@ -18,35 +18,49 @@ Start with a test address book or calendar.
 
 <img src="img/desktop-preview.png" alt="The desktop sync preview, with a contact changed in both places and five other changes" width="640">
 
-This doesn't sync the handheld. Sync it from **Devices** afterwards, then run the desktop sync again to send its edits back.
+To include a handheld, choose [Sync everything](connect.md#sync-everything) in **Devices**. It checks your desktop sources before and after the handheld sync.
+
+### Reconnect a saved source
+
+Choose the profile and kind of record, check **Current source** and click **Reconnect saved source…**. For DAV, enter your password again if asked. For Google, sign in to the same account. Frondly checks the saved collection and opens a preview if there are changes. This keeps the links to records you've already synced.
+
+If you lose the connection, wait for the service to come back and reconnect. If you were using **Sync everything**, you can also choose **Retry unfinished sync**. Use **Load collections** and **Use source** when you want to change collections.
 
 ## Deletions
 
-Frondly only deletes records if you tick **Include deletions**, or pick a choice that deletes in the preview.
+For a manual desktop sync, tick **Include deletions** or pick a choice that deletes in the preview. **Sync everything** automatically shows a preview when a desktop sync would delete records.
 
 Before deleting a large share of your records, or when the desktop list comes back empty, it asks first. **Sync without deleting** keeps those records and syncs the rest.
 
 ## What gets skipped
 
 - Private and archived records.
-- Tasks with a due time or an alarm.
-- Events over more than one day, events with guests, and recurring events in another time zone.
-- Records past the Palm's text, date, size or category limits. If a profile only has Windows Mobile handhelds, these are kept.
+- Tasks with an unsupported alarm or repeat rule.
+- Multi-day all-day events, meetings with guests, changed occurrences and recurring events in another time zone.
+
+Palm limits apply when you sync that handheld. See [Record details](record-details.md) for the fields each device can use.
 
 ## Evolution or GNOME
 
-Choose **Evolution and GNOME** for collections stored in Evolution Data Server on this computer.
+Choose **Evolution and GNOME** for local collections stored in Evolution Data Server on this computer. Click **Load collections** for each kind of record. Check that you chose the same address book, calendar, task list or memo list you use in Evolution or GNOME.
+
+If a collection disappears, check that it is still enabled in Evolution. Once you can open it there, reconnect the saved source in Frondly. For a remote calendar or address book, use DAV instead.
 
 - Finish editing in Evolution before syncing. In local calendars and some address books, a sync can overwrite an edit made after Frondly's last check.
 - Deleting a record on the handheld leaves the Evolution copy in place.
 
 ## Thunderbird or Kontact
 
-Frondly syncs with the CardDAV or CalDAV server these use. Choose **CardDAV and CalDAV**, then enter the server URL and username from Thunderbird or Kontact. Frondly asks for the password and keeps it until you close it.
+1. In Thunderbird or Kontact, open the properties of the address book or calendar you want to sync. Copy its CardDAV or CalDAV URL. For an account with several collections, you can also use the DAV address from the server.
+2. In Frondly, choose **CardDAV and CalDAV**. Enter the URL and username separately. Click **Load collections** and enter the password when asked. Frondly keeps it until you close the app or reconnect.
+3. Choose the same collection in both apps. If two names match, check the address beside each name. A read-only collection can send records to Frondly.
+4. Make a test contact or appointment in the desktop app. Wait for it to reach the server. Run **Sync everything**, check the handheld, then edit the record there. Sync again and refresh the desktop app. You should see one copy with your edit.
 
-Remote servers have to use HTTPS. If you don't have a server, you can run one on your computer, like Radicale, which is what I tested with.
+For Nextcloud, try the account DAV address, such as `https://cloud.example.org/remote.php/dav/`. For Radicale, you can use a collection address such as `https://dav.example.org/dan/calendar/`. Remote servers need HTTPS. A server running on this computer can use HTTP on localhost.
 
-Tasks need a task collection. Memos need a collection that supports journal entries.
+Tasks need a collection that accepts VTODO and memos need one that accepts VJOURNAL. If the server lists only VEVENT, the collection appears under Calendar alone.
+
+Local Thunderbird address books and calendars, local Kontact folders and mail stay in those apps. To sync local records, copy them to a shared collection first. Check the copy before removing anything.
 
 ## Google Contacts or Calendar
 
@@ -68,3 +82,19 @@ Some things have to be done in Google itself:
 - deleting recurring events or changing their times
 
 Frondly also skips Google events with attachments, single changed dates of a recurring event, and times that a clock change makes ambiguous.
+
+## Recover old desktop data
+
+In Personal data, open Profile tools and choose Recover desktop data. Add files or folders. You can include a portable Frondly profile to combine records from two sources. Each import makes a new profile with sync paused. Leave the handheld disconnected.
+
+Check the source paths in the preview, especially if two people used the same computer. Clear a file's tick box to leave out all its records. Check the mapped fields and dates before importing. For private records the preview hides the field values. To recover two users separately, run the wizard once per user.
+
+- Palm Desktop, J-Pilot and pilot-link folders can contain classic and Garnet PDBs. For complete copies of the same database in one folder with matching creation times, the newest modification time wins. J-Pilot changes in a matching .pc3 file need a separate export. Check the base records before selecting them.
+- The experimental Palm Desktop reader handles Windows 1.0 address, memo, task and simple datebook tables in .dat, .bak, .aba, .mpa, .tda and .dba files. It assumes Windows-1252 and uses the computer's time zone. Export repeating calendars separately.
+- Use vCard for contacts, iCalendar for simple events and tasks or Frond CSV for all four kinds. English Outlook contact CSV supports names, company, job title, business address, email, phones, web page, notes, categories and privacy. Check the skipped columns in the Format column. Text files use UTF-8, UTF-16 with a byte order mark or a Windows-1252 fallback. Select a .txt file directly to import it as a memo.
+- Pocket Word and Notes files stay in Offline/Documents in the new profile. Portable profiles contribute personal records only.
+- Outlook PST and OST files and ActiveSync STG backups need an export from a program that can open them. Frondly leaves them alone.
+
+Exact duplicates start unticked. If you untick the selected copy, tick the one you want instead. Deleted and archived records stay out. The wizard reads up to 32 MiB per ordinary file, 128 MiB per batch and 50,000 preview rows. Choose smaller folders for larger collections.
+
+Use Review imported profile to open the profile folder. DesktopImport.json lists the inputs, results and selections. Keep it private. You can export the records before resuming sync. To undo the batch, delete the new profile. This also removes any later edits in it.

@@ -13,14 +13,18 @@
 
 struct MobileSimulator {
     QTcpSocket control, rapi;
+    QList<uint32_t> operations;
+    int cutOnCall{-1};  // One-based, before the reply.
     int versions{0}, folders{0}, lists{0}, others{0};
     bool failFolder{};  // The device can't make its sync folder.
+    QByteArray platform, model;
     QByteArray documents;  // its documents folder, empty if it doesn't say
     bool syncing{};     // The device says it is in the middle of a Pocket Outlook sync.
     int asked{0};       // how often it said whether it is
     std::function<void()> syncStarted;
     bool silent{};      // The device stops answering.
     QMap<QString, QByteArray> files;
+    bool listDocuments{};
     QString program;    // the last one started
     // The last number of its information record. 0 is no password, 0xffffffff is for its own unlock screen, and the low
     // byte of any other is the key for one the desktop sends.
@@ -39,7 +43,8 @@ struct MobileSimulator {
                 known = true;
                 const uint32_t minor = lockState == UINT32_MAX ? 2 : 1;
                 QByteArray info = QByteArray(16, '\xab') + words({5, minor, 3}) + QByteArray("S\0a\0m\0\0\0", 8) + QByteArray(20, '\0') +
-                                  words({0, 0}) + '\0' + words({0, lockState});
+                                  words({uint32_t(platform.size())}) + platform + words({uint32_t(model.size())}) + model +
+                                  '\0' + words({0, lockState});
                 control.write(words({4, uint32_t(info.size())}) + info);
             }
             if (lockState == UINT32_MAX) {
@@ -57,6 +62,12 @@ struct MobileSimulator {
                 const auto call = word(4);
                 const auto body = calls.mid(8, int(word(0)) - 4);
                 calls.remove(0, 4 + int(word(0)));
+                operations.append(call);
+                if (operations.size() == cutOnCall) {
+                    rapi.abort();
+                    control.abort();
+                    return;
+                }
                 rapi.write(answer(call, body));
             }
         });
@@ -121,7 +132,28 @@ struct MobileSimulator {
             }
             case 0x43: ++versions; return words({8, 0, 1});
             case 0x28: ++folders; return failFolder ? words({8, 5, 0}) : words({8, 0, 1});
-            case 0x1a: ++lists; return words({12, 0, 1, 0});
+            case 0x1a: {
+                ++lists;
+                const auto pattern = text(body);
+                if (listDocuments && pattern.endsWith("\\*")) {
+                    const auto prefix = pattern.chopped(1);
+                    QMap<QString,int> children;
+                    for (auto it=files.begin(); it!=files.end(); ++it) {
+                        if (!it.key().startsWith(prefix)) continue;
+                        const auto tail = it.key().mid(prefix.size());
+                        children[tail.section('\\',0,0)] = tail.contains('\\') ? -1 : it.value().size();
+                    }
+                    QByteArray rows;
+                    for (auto it=children.begin(); it!=children.end(); ++it) {
+                        QByteArray name(reinterpret_cast<const char*>(it.key().utf16()),(it.key().size()+1)*2);
+                        rows += words({uint32_t(name.size()),it.value()<0 ? 16u : 32u,0,uint32_t(std::max(0,it.value()))}) + name;
+                    }
+                    return words({uint32_t(12+rows.size()),0,1,uint32_t(children.size())}) + rows;
+                }
+                if (pattern != "\\pim.vol" || !files.contains(pattern)) return words({12, 0, 1, 0});
+                const QByteArray name("p\0i\0m\0.\0v\0o\0l\0\0\0", 16);
+                return words({44, 0, 1, 1, 16, 0x20, 0, uint32_t(files.value(pattern).size())}) + name;
+            }
             case 0x59: if (syncStarted) syncStarted(); return words({8, 0, 0});
             case 0x16: {
                 const auto path = text(body);
@@ -139,6 +171,12 @@ struct MobileSimulator {
             }
             case 0x18: files[open] += body.mid(8, number(body, 4)); return words({12, 0, 1, number(body, 4)});
             case 0x19: return words({8, 0, 1});
+            case 0x2b: {
+                const auto from = text(body), to = text(body.mid(4 + number(body,0)));
+                if (!files.contains(from) || files.contains(to)) return words({8,5,0});
+                files[to] = files.take(from);
+                return words({8,0,1});
+            }
             case 0x2d: return files.remove(text(body)) ? words({8, 0, 1}) : words({8, 2, 0});
             case 0x2a: program = text(body); return words({24, 0, 1, 0, 0, 0, 0});
             default: ++others; return words({8, 0, 1});

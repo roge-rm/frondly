@@ -1,91 +1,43 @@
 # Frondly
 
-Frondly syncs old Palm and Windows Mobile handhelds with a current computer, so your contacts, calendar, tasks and memos are the same on both. It also copies files, installs apps and backs up a Palm every time you HotSync. You don't need Palm Desktop or ActiveSync.
+Frondly syncs contacts, appointments, tasks and memos between a Linux computer and Palm OS, Pocket PC 2003 and Windows Mobile handhelds. You can also take a copy of an old handheld before you decide what to sync, without installing Palm Desktop or ActiveSync.
 
-Tested on Linux, Windows and MacOS builds have not been tested or packaged yet.
+<img src="docs/img/devices.png" alt="Frondly’s Devices page with a Palm and a Windows Mobile handheld after a sync" width="640">
 
-<img src="docs/img/devices.png" alt="The Devices page with a Palm and a Windows Mobile handheld, after a sync that sent 28 records to Pocket Outlook" width="640">
+[Quick start](#quick-start) · [Handhelds](#handhelds) · [Install](#install-frondly) · [Backups](#back-up-a-handheld) · [Sync](#sync-your-records) · [Recovery](#recover-old-data) · [Files and apps](#copy-files-and-install-apps) · [Screenshots](#screenshots) · [Build](#build-from-source)
 
-The records in the pictures are made up and the handhelds are simulated.
+## Quick start
 
----
-
-## What's in it
-
-| | Palm | Windows Mobile |
-|---|---|---|
-| Contacts, calendar and tasks | Yes | Yes, through Pocket Outlook |
-| Memos | Yes | Plain-text notes in the [sync folder](docs/files-and-apps.md#copy-files-to-windows-mobile). On [Pocket PC 2003](docs/connect.md#pocket-pc-2003), typed notes in any folder |
-| [Files](docs/files-and-apps.md) | PRC and PDB databases | A folder that syncs both ways |
-| [App installs](docs/files-and-apps.md#install-apps) | PRC and PDB | CAB |
-| [Backups](docs/files-and-apps.md#back-up-and-restore-a-palm) | Every HotSync | No |
-| [OneNote](docs/onenote.md), on Linux | No | Plain-text notes |
-
-### Your records
-
-<img src="docs/img/contacts.png" alt="The Personal data page with a list of contacts and their categories" width="640">
-
-- Add, edit and delete anything from the handheld in **Personal data**. Changes go over on the next sync.
-- **Import…** and **Export…** work with CSV for everything, vCard for contacts, iCalendar for the calendar and tasks, and text for memos.
-- Put two handhelds on the same profile and they get the same records.
-- Removing a handheld from **Devices** keeps its profile. **Delete…** beside the profile deletes it for good, including the backups and queued apps.
-
-### Files, apps and backups
-
-<img src="docs/img/apps.png" alt="The Apps tab of a Windows Mobile handheld, with one CAB sent and two queued" width="640">
-
-Pick a handheld in **Devices** and use its tabs. There's more in [Files, apps and backups](docs/files-and-apps.md).
-
-- **Apps** queues PRC, PDB and CAB files for the next sync. It can also get them out of many Windows installers.
-- **Files** opens a folder that syncs with one on Windows Mobile. Delete a file on one side and it's deleted on the other.
-- **Backups** has the databases saved from a Palm. Export one, or put them all back after a reset.
-
-### Desktop calendars and address books
-
-On Linux, a profile can sync with Evolution, Google, or a CardDAV or CalDAV server. Thunderbird and Kontact can use the same server.
-
-<img src="docs/img/desktop-preview.png" alt="The desktop sync preview, with a contact changed in both places and five other changes" width="640">
-
-You see what happens to each record before anything changes, and pick which side to keep if both changed. Try it with a test address book or calendar first. [The desktop sync page](docs/desktop-sync.md) has the setup and what gets skipped.
-
-### OneNote
-
-Also on Linux, plain-text notes sync between OneNote Mobile and OneNote 2007 or 2010 in Wine. A note has to start on the handheld, and after that you can edit it on either side.
-
-<img src="docs/img/onenote.png" alt="The OneNote page set to the connected handheld, with a notebook section chosen" width="640">
-
-OneNote may need a few fixes to run in Wine, those are on [the OneNote page](docs/onenote.md) with the rest of the setup.
-
----
+1. [Install Frondly](#install-frondly) from the [apt repo](https://hunke.ws/apt/) or download the [Debian or Fedora package](https://github.com/roge-rm/frondly/releases/latest).
+2. In **Devices**, click **Add device…**. Choose your [handheld and connection](#handhelds), give it a name and set **Sync profile** to **Read-only, choose later**.
+3. Click **Connect read-only…**. On a Palm, start HotSync. On a Pocket PC or Windows Mobile handheld, unlock it if asked.
+4. Click **Back up now…** and choose a private folder. Check `Inventory.txt` in the new folder for anything Frondly couldn’t read. You can [browse the copy](#recover-old-data) with the handheld unplugged or [set up sync](#sync-your-records).
 
 ## Handhelds
 
-| Handheld | How it connects | What I've tested |
+| Handheld | How to connect | What you can sync |
 |---|---|---|
-| Palm OS | USB cable on Linux, serial cradle, or Network HotSync | Palm TX, over USB |
-| Windows Mobile 5, and others with the same kind of ActiveSync | USB cable on Linux, or a network connection, which can run over USB | HP iPAQ rx5915, with a USB cable and with PPP over USB |
-| Pocket PC 2003 | USB cable on Linux | HP iPAQ h4350 |
+| Palm OS | [USB cable](docs/connect.md#palm-with-a-usb-cable), [serial cradle](docs/connect.md#palm-with-a-serial-cradle), [Network HotSync](docs/connect.md#palm-over-a-network) or [infrared](docs/connect.md#infrared-via-pollen) | Contacts, calendar, tasks and memos |
+| [Pocket PC 2003 and 2003 SE](docs/connect.md#pocket-pc-2003) | USB cable or infrared | Pocket Outlook contacts, calendar, tasks and typed notes, including notes outside the sync folder |
+| [Windows Mobile 5 and 6](docs/connect.md#windows-mobile) | USB cable or ActiveSync over IP, including a network connection over USB | Pocket Outlook contacts, calendar and tasks, plus plain-text notes in the sync folder |
 
-I have all three of these myself and tested them on Linux. The USB cable only works with HP iPAQs so far. On Pocket PC 2003, [some details stay on the handheld](docs/connect.md#pocket-pc-2003).
+I’ve synced a Palm TX, an HP iPAQ h4350 and an HP iPAQ rx5915 on Linux. I’ve also tried read-only USB backups on a Zire 72 and a Sony CLIÉ TG50. My TX sometimes freezes during a Wi-Fi backup, so I use USB.
 
-My TX freezes partway through a HotSync over Wi-Fi and I don't know why yet, so use the USB cable if you have one.
+The [handheld guide](docs/handhelds.md) lists the models, drivers, skipped files and simulator checks. I haven’t tried a physical serial cradle, a Windows Mobile 6 handheld or a Pocket PC 2003 SE handheld. Let me know how you get on with other models and cables.
 
-I haven't been able to test these, so let me know how it goes if you try one:
+### Use infrared
 
-- Other Palms and Pocket PCs
-- A Palm on a serial cradle
-- Frondly on Windows or macOS
-- Google with a real account
+[Made a Pollen bridge?](https://github.com/roge-rm/pollen) Connect it to the computer by USB or Wi-Fi, choose **Infrared via Pollen** and point the handheld at it. On a Palm use **Local** HotSync. For Wi-Fi you’ll need Pollen’s certificate fingerprint and IR key. See [Set up infrared](docs/connect.md#infrared-via-pollen).
 
----
+I’ve backed up a Palm IIIxe, Sony CLIÉ SL10, Palm TX and iPAQ h4350 this way. I also tried a memo on the IIIxe and a contact on the h4350 in both directions. Automatic merging over infrared has only been tested with simulated handhelds. Allow plenty of time for a large backup. The TX took about 97 minutes for 25 MB.
 
-## Installing
+## Install Frondly
 
-The packages are for Debian 13 and Fedora 44 and 45, on 64-bit PCs. For anything else, [build it from source](docs/build.md).
+The packages are for 64-bit Intel and AMD PCs. [Windows and Mac builds](docs/desktop-hosts.md) are experimental. The Windows tests used simulated connections. I haven’t built it on a Mac yet.
 
-### Debian
+### Debian 13
 
-The easiest way is my [apt repo](https://hunke.ws/apt/), so it updates with the rest of the system:
+Add my apt repo to get updates with the rest of the system.
 
 ```sh
 sudo curl -fsSLo /etc/apt/keyrings/hunke.asc https://hunke.ws/apt/hunke.asc
@@ -94,33 +46,86 @@ sudo apt update
 sudo apt install frondly
 ```
 
-### Fedora
+### Fedora 44 and 45
 
-Get the RPM for your version and `frondly-release-key.asc` from [Releases](https://github.com/roge-rm/frondly/releases) (the `.deb` is there too). Import the key, then install the RPM. This one is for Fedora 45:
+Download the RPM for your Fedora version and `frondly-release-key.asc` from [Releases](https://github.com/roge-rm/frondly/releases/latest). In the download folder, import the key and install the RPM. For Fedora 44, change `fc45` to `fc44`.
 
 ```sh
 sudo rpmkeys --import frondly-release-key.asc
-sudo dnf install ./frondly-0.7.0-1.fc45.x86_64.rpm
+sudo dnf install ./frondly-0.8.0-1.fc45.x86_64.rpm
 ```
 
-## First sync
+## Back up a handheld
 
-1. Open Frondly and click **Add device…** on the **Devices** page.
-2. Under **Handheld**, pick **Palm**, **Windows Mobile** or **Pocket PC 2003**, and give it a name.
-3. Pick the connection. A serial cradle needs its **Serial port**, and a network connection needs the IPv4 addresses of the computer and the handheld.
-4. Pick **New profile…** under **Sync profile**, name it and click **Save**. Your records and backups are kept in the profile.
+A [read-only backup](docs/connect.md#make-a-read-only-backup) leaves the handheld’s changes pending for its next sync. On a Palm, HotSync may say the operation was interrupted at the end. Check the result in Frondly.
 
-On a Palm, click **Listen for HotSync** and start HotSync on the handheld.
+| Handheld | What’s in the copy | What to check |
+|---|---|---|
+| Palm | Internal databases and applications as PDB and PRC files | Some databases refuse a backup. Keep the list of skipped items. |
+| Pocket PC and Windows Mobile | Documents, original notes and accessible files in Application Data | A file copy can miss Outlook records. Sync those through a partnership. |
 
-On Windows Mobile, click **Connect** and choose **Yes** when Frondly asks to set up a partnership. **Connect as guest** only does files and apps.
+Keep the whole backup folder together. It can contain private records. Back up cards separately.
 
-If Frondly isn't allowed to use a port, it shows you the command that fixes it. If nothing happens at all, check out [Connect your handheld](docs/connect.md).
+For [dated backups](docs/connect.md#back-up-before-syncing), select a device with a profile and click **Backups…**. Set how many days or syncs to wait between copies. If a required backup skips something, Frondly stops before writing changes. On my h4350 it couldn’t list `\Application Data`. Check the inventory before changing the schedule.
 
----
+## Sync your records
 
-## Building
+1. In **Devices**, click **Edit…** and choose **New profile…** under **Sync profile**. Give it a name and click **Save**. Two handhelds can share a profile.
+2. Open **Sync rules and history…**. For example, copy contacts both ways, bring memos in from the handheld and leave the calendar off. Clear **Copy deletions** to keep the other copy when you delete a record.
+3. On a Palm click **Listen for HotSync** and start HotSync on the handheld. On a Pocket PC or Windows Mobile handheld click **Connect** and accept a partnership for Pocket Outlook. **Connect as guest** handles files and apps.
+4. Open **Personal data** to check or edit your records. Changes go back on the next sync according to your [rules](docs/connect.md#sync-rules-and-history).
 
-You need CMake 3.20 or later, Git, a C++17 compiler and Qt 6.5 or later with Widgets, Network and XML. Add Qt Serial Port for serial cradles and USB cables.
+If Frondly needs permission to use a port it shows the command to run. See [Connect your handheld](docs/connect.md) for USB drivers, IP addresses, passwords and what to do if the wrong handheld connects.
+
+[Record details](docs/record-details.md) explains private records, overnight appointments and fields that only one handheld can store. To undo a change on the computer, open [Sync history](docs/connect.md#undo-a-change). The next sync can carry that edit back to the handheld.
+
+### Include a desktop calendar or address book
+
+On Linux you can [set up Evolution, Google, CardDAV or CalDAV](docs/desktop-sync.md). Thunderbird and Kontact can use the same server. Start with a test calendar or address book. Google has only been checked with simulated replies.
+
+Choose the profile in **Sync sources**. In **Devices**, tick **Preview changes when syncing everything** and click **Sync everything**. Frondly brings in desktop changes, syncs the handheld and sends handheld edits back to the desktop sources. If both copies changed, you can choose which to keep.
+
+If a connection drops, [Retry unfinished sync](docs/connect.md#if-a-sync-stops) can finish the desktop part after you’ve unplugged the handheld.
+
+### Use OneNote Mobile
+
+On Linux, [OneNote Mobile](docs/onenote.md) can sync plain text with OneNote 2007 or 2010 running in Wine. Start a note on the handheld, then edit it on either side. The guide includes the Wine setup.
+
+## Recover old data
+
+| What you have | Where to start |
+|---|---|
+| A dated backup | In **Personal data**, open **Profile tools** and [browse dated backups](docs/connect.md#browse-and-recover-a-dated-backup). Compare two dates or recover selected records to a new profile. |
+| Drawings or recordings | [View a note](docs/connect.md#notes-recordings-and-expenses), export a drawing as PNG or save a supported recording as WAV. Keep the original for formatting and anything the viewer can’t show. |
+| A reset Palm | [Restore a Palm backup](docs/files-and-apps.md#back-up-and-restore-a-palm) or [restore one database or application](docs/connect.md#palm-databases-and-applications). |
+| Palm Desktop, J-Pilot or pilot-link files, or an Outlook export | Choose **Profile tools** and [Recover desktop data…](docs/desktop-sync.md#recover-old-desktop-data). Check the preview. The new profile starts with sync paused. The Palm Desktop table reader is experimental. PST, OST and STG files need a separate export first. |
+| A profile on another computer | [Export the profile](docs/connect.md#move-your-profiles) with the backups you want, then import it on the new computer. |
+
+For individual records, **Import…** and **Export…** support CSV, vCard for contacts, iCalendar for events and tasks, and text for memos.
+
+Removing a handheld from **Devices** keeps its profile. **Delete…** beside the profile removes it permanently, including its backups and queued apps.
+
+## Copy files and install apps
+
+- In **Files**, [browse storage](docs/files-and-apps.md#browse-storage) to save a Palm database or copy files. Palm cards need VFS over HotSync.
+- [Pair a folder](docs/files-and-apps.md#sync-folders) for photos, recordings, music or all files. Click **Sync pair** to run it. Copying deletions starts off. In the separate [Windows Mobile sync folder](docs/files-and-apps.md#copy-files-to-windows-mobile), deletions can travel both ways.
+- In **Apps**, [queue a PRC, PDB or CAB](docs/files-and-apps.md#install-apps) for the next sync. Frondly can also [extract handheld apps from many Windows installers](docs/files-and-apps.md#run-a-windows-installer).
+
+## Screenshots
+
+These use made-up records and simulated handhelds.
+
+| Contacts and categories | Desktop changes and conflicts |
+|---|---|
+| <img src="docs/img/contacts.png" alt="Contacts listed by category in Personal data" width="640"> | <img src="docs/img/desktop-preview.png" alt="Preview of a contact edited in both places and five other changes" width="640"> |
+
+| Windows Mobile apps | OneNote Mobile |
+|---|---|
+| <img src="docs/img/apps.png" alt="One CAB sent and two queued" width="640"> | <img src="docs/img/onenote.png" alt="A connected handheld and its OneNote notebook section" width="640"> |
+
+## Build from source
+
+You need CMake 3.20 or later, Git, a C++17 compiler and Qt 6.5 or later with Widgets, Network and XML. Add Qt Serial Port for serial cradles and USB, and Qt Multimedia for audio playback. See [Build from source](docs/build.md) for Linux packages, libslirp, desktop sync, installer helpers and OneNote.
 
 ```sh
 tools/fetch-frond.sh
@@ -128,10 +133,6 @@ cmake -S . -B build
 cmake --build build
 ```
 
-Desktop sync, OneNote and Windows installers need a few more packages. Those are in [Build from source](docs/build.md), along with building on Windows.
-
----
-
 ## Licence
 
-Frondly uses the sync engine and desktop code from [Frond](https://github.com/roge-rm/frond), my PDA emulator. Both are GPLv3. See [LICENSE](https://github.com/roge-rm/frondly/blob/main/LICENSE).
+Frondly uses the sync engine and desktop code from [Frond](https://github.com/roge-rm/frond), my PDA emulator. Both are licensed under [GPLv3](LICENSE).

@@ -6,6 +6,8 @@
 #include <string>
 
 #include "sync/SyncStore.h"
+#include "Rescue.h"
+#include "SyncRules.h"
 
 namespace frondSync {
 
@@ -29,6 +31,10 @@ struct HandheldCheck {
     // Called when a part of the sync was left out and the rest went on, with a line for the user.
     // backupOnly is true when only backups were left out.
     std::function<void(const std::string&, bool backupOnly)> leftOut;
+    RescueDestination rescue{};
+    BackupPlan backup{};
+    std::function<bool()> includePrivate{};
+    std::shared_ptr<SyncRules> rules{};
 };
 
 constexpr int handheldKeepAliveMs = 3000;

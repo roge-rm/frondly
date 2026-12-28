@@ -17,6 +17,8 @@
 #include <memory>
 
 #include "Theme.h"
+#include "NotePreview.h"
+#include <QInputDialog>
 
 namespace {
 enum Device { connectedHandheld, emulator };
@@ -92,6 +94,21 @@ OneNotePage::OneNotePage(QWidget* parent) : QWidget(parent) {
     status->setWordWrap(true);
     status->setTextInteractionFlags(Qt::TextSelectableByMouse);
     content->addWidget(status);
+    exportNote = new QPushButton(tr("Export skipped mobile note…"));
+    exportNote->hide();
+    content->addWidget(exportNote, 0, Qt::AlignLeft);
+    connect(exportNote, &QPushButton::clicked, this, [this] {
+        QStringList ids;
+        for (auto id : originals.keys()) ids.append(QString::number(id));
+        const auto id = QInputDialog::getItem(this, tr("Export original"), tr("Mobile note number"), ids, 0, false);
+        if (id.isEmpty() || !originals.contains(id.toUInt())) return;
+        notes::saveCopy(*this, tr("OneNote Mobile"), "OneNote-Mobile-" + id + ".bin", originals.value(id.toUInt()));
+    });
+    auto clear = [this] { ++sourceGeneration; originals.clear(); exportNote->hide(); };
+    connect(device, &QComboBox::currentIndexChanged, this, clear);
+    connect(socket, &QLineEdit::textChanged, this, clear);
+    connect(prefix, &QLineEdit::textChanged, this, clear);
+    connect(section, &QComboBox::currentIndexChanged, this, clear);
     content->addStretch();
 
     QSettings settings;
@@ -154,6 +171,11 @@ bool OneNotePage::usesHandheld() const {
 bool OneNotePage::usesEmulator() const { return device->currentIndex() == emulator; }
 
 void OneNotePage::setHandheld(std::shared_ptr<frondSync::RapiAccess> connected, bool expected) {
+    if (!usesEmulator() && (expected || (connected && connected != handheld))) {
+        ++sourceGeneration;
+        originals.clear();
+        exportNote->hide();
+    }
     handheld = std::move(connected);
     handheldExpected = expected;
     updateSection();
@@ -225,7 +247,7 @@ void OneNotePage::syncNotes(const oneNote::Choices& picked) {
         device->currentIndex() == connectedHandheld ? handheld : nullptr, socket->text(), choices[index]};
     const auto result = std::make_shared<oneNote::Result>();
     worker = QThread::create([target, picked, result] { *result = oneNote::sync(target, picked); });
-    connect(worker, &QThread::finished, this, [this, result] {
+    connect(worker, &QThread::finished, this, [this, result, generation = sourceGeneration] {
         worker->deleteLater();
         worker = nullptr;
         QStringList lines;
@@ -237,6 +259,8 @@ void OneNotePage::syncNotes(const oneNote::Choices& picked) {
             lines.append(tr("Wine returned no page timestamp."));
         status->setText(lines.join(u'\n'));
         theme::reveal(status);
+        if (generation == sourceGeneration) originals = result->originals;
+        exportNote->setVisible(!originals.isEmpty());
         versions = result->versions;
         conflicts->setVisible(!versions.isEmpty());
         undecided = result->interrupted;
@@ -244,6 +268,8 @@ void OneNotePage::syncNotes(const oneNote::Choices& picked) {
         setBusy(false);
         if (finished) finished();
     });
+    originals.clear();
+    exportNote->hide();
     status->setText(tr("Syncing OneNote notes…"));
     conflicts->hide();
     interrupted->hide();

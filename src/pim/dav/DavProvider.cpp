@@ -13,6 +13,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QScopedValueRollback>
+#include <QRegularExpression>
 #include <QSet>
 #include <QThread>
 #include <QTimer>
@@ -57,6 +58,7 @@ struct Entry {
     QString href;
     QMap<QString, QDomElement> props;
     int responseStatus{0};
+    bool privilegesDenied{};
 };
 
 Error multistatus(const QByteArray& bytes, QList<Entry>& result)
@@ -80,8 +82,10 @@ Error multistatus(const QByteArray& bytes, QList<Entry>& result)
             if (propstat.namespaceURI() != QLatin1String(dav) || propstat.localName() != QStringLiteral("propstat"))
                 continue;
             const auto code = statusNumber(namespacedChild(propstat, dav, "status").text());
-            if (code < 200 || code >= 300) continue;
             const auto properties = namespacedChild(propstat, dav, "prop");
+            if (code == 403 && !namespacedChild(properties, dav, "current-user-privilege-set").isNull())
+                entry.privilegesDenied = true;
+            if (code < 200 || code >= 300) continue;
             for (auto property = properties.firstChildElement(); !property.isNull(); property = property.nextSiblingElement())
                 entry.props.insert(property.namespaceURI() + '|' + property.localName(), property);
         }
@@ -174,6 +178,7 @@ struct HttpResponse {
     QUrl url;
     Error error;
     bool sent{true};
+    QByteArray links{};
 };
 
 // The server never saw the request.
@@ -222,7 +227,7 @@ public:
     {
         QObject::connect(&network_, &QNetworkAccessManager::authenticationRequired, &network_,
                          [this](QNetworkReply* reply, QAuthenticator* authenticator) {
-            if (username_.isEmpty() || !safeUrl(reply->url()) || !sameOrigin(endpoint_, reply->url())) return;
+            if (username_.isEmpty() || !safeUrl(reply->url().adjusted(QUrl::RemoveQuery)) || !sameOrigin(endpoint_, reply->url())) return;
             authenticator->setUser(username_);
             authenticator->setPassword(password_);
         });
@@ -264,7 +269,7 @@ HttpResponse DavProvider::request(const QByteArray& method, QUrl url, const QByt
             outcome.error = stop;
             return outcome;
         }
-        if (!trusted(url)) {
+        if (!trusted(method == "PROPFIND" ? url.adjusted(QUrl::RemoveQuery) : url)) {
             outcome.error = {Status::failed, translate("The DAV URL must use HTTPS or an HTTP loopback address and stay on the configured server.")};
             return outcome;
         }
@@ -304,6 +309,7 @@ HttpResponse DavProvider::request(const QByteArray& method, QUrl url, const QByt
         outcome.sent = !notSent(reply->error());
         outcome.status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         outcome.etag = reply->rawHeader("ETag");
+        outcome.links = reply->rawHeader("Link");
         const auto next = reply->attribute(QNetworkRequest::RedirectionTargetAttribute).toUrl();
         const auto encoding = reply->rawHeader("Content-Encoding").trimmed().toLower();
         const auto networkError = reply->error();
@@ -324,7 +330,7 @@ HttpResponse DavProvider::request(const QByteArray& method, QUrl url, const QByt
         }
         if (!next.isEmpty()) {
             // Only discovery can follow redirects. The exact resource address is part of a write or read acknowledgement.
-            if (method != "PROPFIND") {
+            if (method != "PROPFIND" || url.hasQuery()) {
                 outcome.error = {Status::failed, translate("The DAV resource redirected away from its stored address.")};
                 return outcome;
             }
@@ -354,11 +360,45 @@ HttpResponse DavProvider::request(const QByteArray& method, QUrl url, const QByt
 
 Error DavProvider::find(const QUrl& url, QByteArray depth, const QByteArray& body, QList<Entry>& result, QUrl* effective)
 {
-    const auto response = request("PROPFIND", url, body, "application/xml; charset=utf-8", depth);
-    if (response.error.status != Status::ok) return response.error;
-    if (response.status != 207) return {Status::failed, translate("The DAV server did not return a collection response.")};
-    if (effective) *effective = response.url;
-    return multistatus(response.body, result);
+    // Accept continuation queries only on the original collection. A partial list can't prove a deletion.
+    QUrl page = url, base;
+    QSet<QUrl> visited;
+    qsizetype bytes = 0;
+    const Error incomplete{Status::retryLater, translate("The DAV listing was incomplete. Sync again.")};
+    for (int n = 0; n < 128; ++n) {
+        if (visited.contains(page)) return incomplete;
+        visited.insert(page);
+        const auto response = request("PROPFIND", page, body, "application/xml; charset=utf-8", depth);
+        if (response.error.status != Status::ok) return response.error;
+        bytes += response.body.size();
+        if (response.status != 207 || bytes > maximumResponse) return incomplete;
+        if (!n) {
+            base = response.url;
+            if (effective) *effective = base;
+        }
+        const auto start = result.size();
+        if (auto error = multistatus(response.body, result); error.status != Status::ok) return error;
+        if (n && result.size() == start) return incomplete;
+        if (response.links.isEmpty()) return {};
+        static const QRegularExpression link(
+            R"link(\s*<([^<>]+)>\s*;\s*rel\s*=\s*(?:"([^"]+)"|([a-z]+))\s*(,|$))link",
+            QRegularExpression::CaseInsensitiveOption);
+        const auto header = QString::fromLatin1(response.links);
+        QUrl next;
+        for (qsizetype pos = 0; pos < header.size();) {
+            const auto match = link.match(header, pos, QRegularExpression::NormalMatch, QRegularExpression::AnchorAtOffsetMatchOption);
+            if (!match.hasMatch()) return incomplete;
+            pos = match.capturedEnd();
+            if (pos == header.size() && match.captured(4) == ",") return incomplete;
+            if (!(match.captured(2) + match.captured(3)).split(' ').contains("next", Qt::CaseInsensitive)) continue;
+            if (!next.isEmpty()) return incomplete;
+            next = base.resolved(QUrl::fromEncoded(match.captured(1).toLatin1(), QUrl::StrictMode));
+            if (!next.isValid() || !next.hasQuery() || next.adjusted(QUrl::RemoveQuery) != base) return incomplete;
+        }
+        if (next.isEmpty()) return {};
+        page = next;
+    }
+    return incomplete;
 }
 
 bool hasPrivilege(const QDomElement& privileges, const char* name)
@@ -390,7 +430,7 @@ void addCollections(const QUrl& base, const QList<Entry>& entries, QList<Collect
             }
             auto name = label;
             if (name.isEmpty()) name = url.path(QUrl::FullyDecoded);
-            result.append({id, name, kind, writable, deletable});
+            result.append({id, name, kind, writable && !entry.privilegesDenied, deletable && !entry.privilegesDenied});
         };
         if (!namespacedChild(type, cardDav, "addressbook").isNull()) add(PimKind::contacts);
         if (namespacedChild(type, calDav, "calendar").isNull()) continue;
@@ -428,11 +468,12 @@ Error DavProvider::discover(const QUrl& url, QList<Collection>& result, bool& re
         collect(effective, entry.props.value(key(cardDav, "addressbook-home-set")), homes);
         collect(effective, entry.props.value(key(calDav, "calendar-home-set")), homes);
     }
+    Error missing;
     for (const auto& principal : principals) {
         QList<Entry> entries;
         QUrl actual;
         error = find(principal, "0", discoveryBody, entries, &actual);
-        if (error.status != Status::ok) continue;
+        if (error.status != Status::ok) { missing = error; continue; }
         for (const auto& entry : entries) {
             collect(actual, entry.props.value(key(cardDav, "addressbook-home-set")), homes);
             collect(actual, entry.props.value(key(calDav, "calendar-home-set")), homes);
@@ -444,8 +485,9 @@ Error DavProvider::discover(const QUrl& url, QList<Collection>& result, bool& re
         QUrl actual;
         error = find(home, "1", discoveryBody, entries, &actual);
         if (error.status == Status::ok) addCollections(actual, entries, result);
+        else missing = error;
     }
-    return {};
+    return result.isEmpty() ? missing : Error{};
 }
 
 Error DavProvider::collections(QString& accountId, QList<Collection>& result)
@@ -464,7 +506,7 @@ Error DavProvider::collections(QString& accountId, QList<Collection>& result)
             if (error.status != Status::ok && latest.status == Status::ok) latest = error;
         }
     }
-    if (!recognized) return latest;
+    if (!recognized || (result.isEmpty() && latest.status != Status::ok)) return latest;
     if (result.isEmpty()) return {Status::failed, translate("No address books, calendars or task lists were found at this DAV URL.")};
     accountId = urlId(directory(endpoint_)) + '|' + QString::fromLatin1(QUrl::toPercentEncoding(username_));
     return {};
@@ -513,7 +555,7 @@ Error DavProvider::snapshot(const Collection& collection, Snapshot& result)
     const auto previous = members_.constFind(collection.id);
     for (const auto& entry : entries) {
         const auto resource = linkedUrl(effective, entry.href);
-        if (resource.isEmpty() || entry.responseStatus >= 400)
+        if (resource.isEmpty() || (entry.responseStatus && (entry.responseStatus < 200 || entry.responseStatus >= 300)))
             return {Status::failed, translate("The DAV collection returned an incomplete resource listing.")};
         if (urlId(directory(resource)) == urlId(directory(url))) {
             sawCollection = !namespacedChild(entry.props.value(key(dav, "resourcetype")), dav, "collection").isNull();

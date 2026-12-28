@@ -200,13 +200,14 @@ bool readEventTimes(icalcomponent* item, PimRecord& record, DateTime& start, QSt
             end.time = end.local.time();
         }
     }
-    if (end.allDay != start.allDay || end.date != (start.allDay ? start.date.addDays(1) : start.date)
-        || (!start.allDay && end.time < start.time)
+    if (end.allDay != start.allDay || end.date < start.date || (start.allDay && end.date != start.date.addDays(1))
+        || (!start.allDay && end.date == start.date && end.time < start.time)
         || (endProp && !start.allDay && start.zone.isEmpty() != end.zone.isEmpty()))
         return fail(error, "The event spans a time range the handheld cannot store.");
     set(record, "date", start.date.toString(Qt::ISODate));
     if (!start.allDay) {
         set(record, "startTime", start.time.toString("HH:mm"));
+        if (end.date != start.date) set(record, "endDate", end.date.toString(Qt::ISODate));
         set(record, "endTime", end.time.toString("HH:mm"));
     }
     return true;
@@ -375,8 +376,9 @@ bool decodeItem(icalcomponent* item, PimKind kind, PimRecord& record, QString& e
         auto* due = property(item, ICAL_DUE_PROPERTY);
         if (due) {
             const DateTime deadline = dateTime(due);
-            if (!deadline.date.isValid() || !deadline.allDay)
+            if (!deadline.date.isValid() || (!deadline.allDay && !deadline.time.isValid()))
                 return fail(error, "The task has a deadline time the handheld cannot store.");
+            if (!deadline.allDay) set(record, "dueTime", deadline.time.toString("HH:mm"));
             set(record, "dueDate", deadline.date.toString(Qt::ISODate));
         }
         auto* priority = property(item, ICAL_PRIORITY_PROPERTY);
@@ -460,18 +462,19 @@ bool different(const PimRecord& before, const PimRecord& after, std::initializer
 
 bool writeEventTimes(icalcomponent* item, const PimRecord& desired, QString& error) {
     const QDate date = QDate::fromString(field(desired, "date"), Qt::ISODate);
+    const auto endDate = field(desired, "endDate").isEmpty() ? date : QDate::fromString(field(desired, "endDate"), Qt::ISODate);
     const QString rawStart = field(desired, "startTime");
     const QString rawEnd = field(desired, "endTime");
     const QTime start = QTime::fromString(rawStart, "HH:mm");
     const QTime end = rawEnd.isEmpty() ? start : QTime::fromString(rawEnd, "HH:mm");
     if (!date.isValid() || (!rawStart.isEmpty() && !start.isValid())
-        || (!rawEnd.isEmpty() && !end.isValid()) || (start.isValid() && end < start))
+        || (!rawEnd.isEmpty() && !end.isValid()) || !endDate.isValid() || endDate < date || (start.isValid() && endDate == date && end < start))
         return fail(error, "Enter a valid calendar date and time.");
     const QString startZone = dateTime(property(item, ICAL_DTSTART_PROPERTY)).tzid;
     auto* previousEnd = property(item, ICAL_DTEND_PROPERTY);
     const QString endZone = previousEnd ? dateTime(previousEnd).tzid : startZone;
     const QByteArray startLine = timeLine("DTSTART", date, start, startZone);
-    const QByteArray endLine = timeLine("DTEND", start.isValid() ? date : date.addDays(1), end, endZone);
+    const QByteArray endLine = timeLine("DTEND", start.isValid() ? endDate : date.addDays(1), end, endZone);
     if (startLine.isEmpty() || endLine.isEmpty() || !replaceProperty(item, startLine, ICAL_DTSTART_PROPERTY)
         || !replaceProperty(item, endLine, ICAL_DTEND_PROPERTY))
         return fail(error, "The updated event time cannot be written in its desktop time zone.");
@@ -610,14 +613,16 @@ bool writeAlarm(icalcomponent* item, const PimRecord& desired, QString& error) {
 }
 
 bool writeTask(icalcomponent* item, const PimRecord& desired, const PimRecord& before, QString& error) {
-    if (different(before, desired, {"dueDate"})) {
+    if (different(before, desired, {"dueDate", "dueTime"})) {
         const auto raw = field(desired, "dueDate");
         if (raw.isEmpty()) {
             removeProperty(item, ICAL_DUE_PROPERTY);
         } else {
             const auto date = QDate::fromString(raw, Qt::ISODate);
-            if (!date.isValid() || property(item, ICAL_DURATION_PROPERTY)
-                || !replaceProperty(item, "DUE;VALUE=DATE:" + dateValue(date), ICAL_DUE_PROPERTY))
+            const auto time = QTime::fromString(field(desired, "dueTime"), "HH:mm");
+            const auto zone = dateTime(property(item, ICAL_DUE_PROPERTY)).tzid;
+            if ((!field(desired, "dueTime").isEmpty() && !time.isValid()) || !date.isValid() || property(item, ICAL_DURATION_PROPERTY)
+                || !replaceProperty(item, timeLine("DUE", date, time, zone), ICAL_DUE_PROPERTY))
                 return fail(error, "The task's due date could not be written.");
         }
     }
@@ -746,7 +751,7 @@ QByteArray encodeICalendar(const PimRecord& record, const QString& stableUid,
     } else if (record.kind == PimKind::calendar) {
         if (different(before, record, {"location"}))
             setText(item, ICAL_LOCATION_PROPERTY, field(record, "location"));
-        const bool temporalChange = creating || different(before, record, {"date", "startTime", "endTime"});
+        const bool temporalChange = creating || different(before, record, {"date", "startTime", "endTime", "endDate"});
         if (temporalChange && !writeEventTimes(item, record, error)) return {};
         if (temporalChange || !sameRepeat(item, before, record)) {
             if (!writeRepeat(item, before, record, error)) return {};

@@ -79,6 +79,7 @@ class Server {
     bool deny{};             // Answers everything with 401.
     int requests{};
     QMap<QByteArray, QByteArray> redirects;
+    QMap<QByteArray, QByteArray> listings, links;
     bool calendar{};         // A calendar in place of the address book.
     QStringList writes;      // Method and condition of each write.
 
@@ -123,6 +124,13 @@ class Server {
             return socket->disconnectFromHost();
         }
         if (method == "PROPFIND") {
+            if (listings.contains(path)) {
+                const auto xml = listings.value(path);
+                socket->write("HTTP/1.1 207 Multi-Status\r\nConnection: close\r\nContent-Length: " +
+                              QByteArray::number(xml.size()) + "\r\n" +
+                              (links.contains(path) ? "Link: " + links.value(path) + "\r\n" : QByteArray{}) + "\r\n" + xml);
+                return socket->disconnectFromHost();
+            }
             QByteArray xml = "<d:multistatus xmlns:d=\"DAV:\" xmlns:a=\"urn:ietf:params:xml:ns:carddav\" "
                 "xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:response><d:href>/book/</d:href>"
                 "<d:propstat><d:prop><d:resourcetype><d:collection/>" + QByteArray(calendar ? "<c:calendar/>" : "<a:addressbook/>") + "</d:resourcetype></d:prop>"

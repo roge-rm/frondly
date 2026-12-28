@@ -8,6 +8,9 @@
 #include "sync/SyncStore.h"
 
 class QLabel;
+class QCheckBox;
+class QLockFile;
+class QSettings;
 class QListWidget;
 class QPushButton;
 class QStackedWidget;
@@ -49,7 +52,23 @@ class AppWindow : public QWidget {
     void refreshDeviceLabels();
     void editDevice(bool existing);
     void removeDevice();
-    void startConnection();
+    void browseBackup(QString folder = {}, QString other = {});
+    void startConnection(bool readOnly, frondSync::RestorePlan restore = {}, QString compare = {}, bool storageMode = false, bool includePrivate = false);
+    bool confirmBackup(const SavedDevice&);
+    void saveBeforeSources(const SavedDevice&);
+    void syncEverything(bool retry);
+    void nextDestination();
+    void finishRun(const QString& problem = {});
+    void updateRunControls(const SavedDevice&);
+    std::unique_ptr<QLockFile> run;
+    std::unique_ptr<QSettings> journal;
+    int phase{};
+    QStringList totals;
+    QCheckBox *automatic, *previewAll;
+    QPushButton *syncAll, *retrySync;
+    bool restoring{};
+    QString compareSource, compareTarget;
+    bool rescuing{};
     void updateStatus(const QString& text);
     void showResult(const QString& text, const QString& problem = {});
     void closeUnusedLink();
@@ -63,6 +82,10 @@ class AppWindow : public QWidget {
     void buildPasswordQuestion();
     void askPassword(const QString& name, int wrongTries);
     void buildUnlockMessage();
+    void exportProfile();
+    void importProfile();
+    void importDesktop();
+    void reviewProfile();
     void updateSources();
     bool busy() const;
     bool profileInUse() const;
@@ -90,8 +113,9 @@ class AppWindow : public QWidget {
     frondly::pim::SourcesPage* sources;
     OneNotePage* oneNotePage{};
     QLabel *title, *notice, *deviceName, *deviceDetails, *deviceStatus, *lastSync, *filesInfo;
-    QPushButton *add, *edit, *remove, *connectDevice, *disconnect, *openFolder;
+    QPushButton *add, *edit, *remove, *connectDevice, *withPrivate, *rescue, *rulesButton, *schedule, *disconnect, *openFolder, *browseFiles;
     QToolButton* profileTools;
+    QAction *exportAction, *reviewAction;
     QMessageBox *partnership, *handheldQuestion, *closeQuestion, *unlockMessage;
     QDialog* passwordQuestion;
     QLabel* passwordText;

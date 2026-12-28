@@ -1,3 +1,12 @@
+#include <QWizard>
+#include <QMenu>
+#include <QTreeWidget>
+#include "SyncRules.h"
+#include "BackupPolicy.h"
+#include "HandheldCheck.h"
+#include "Recovery.h"
+#include <QComboBox>
+#include <QCheckBox>
 #include <QAbstractItemView>
 #include <QApplication>
 #include <QComboBox>
@@ -22,6 +31,7 @@
 #include <memory>
 
 #include "AppWindow.h"
+#include "SyncFiles.h"
 #include "DavServer.h"
 #include "MobileSimulator.h"
 #include "PalmSimulator.h"
@@ -613,7 +623,68 @@ void closeDuringDesktopSync() {
     CHECK(apply() == 1 && server.writes.size() == 2 && apply() == 0);
 }
 
-// A category too long for a Palm. An older Pocket PC takes it, and a Palm's profile leaves it on the desktop.
+void exportDetails() {
+    QTemporaryDir folder;
+    QString error;
+    for (auto kind : {PimKind::contacts, PimKind::calendar, PimKind::tasks, PimKind::memos}) {
+        frondSync::PimRecord record;
+        record.kind = kind;
+        if (kind == PimKind::calendar)
+            record.fields = {{"date", "2027-01-05"}, {"endDate", "2027-01-06"}, {"startTime", "22:00"}, {"endTime", "02:15"}};
+        if (kind == PimKind::tasks) record.fields = {{"dueDate", "2027-01-05"}, {"dueTime", "14:20"}, {"complete", "0"}};
+        if (kind == PimKind::calendar || kind == PimKind::tasks) {
+            std::vector<frondSync::PimRecord> rows;
+            const auto path = folder.filePath("item.ics");
+            CHECK(frondSyncFiles::write(path, kind, {record}, error));
+            CHECK(frondSyncFiles::read(path, kind, rows, error) && rows.size() == 1 && rows.front().fields == record.fields);
+        }
+        record.category = "Work";
+        record.secret = record.archived = true;
+        record.extras["native"] = {0, 1, 255};
+        record.fields[kind == PimKind::memos ? "text" : "note"] = "東京";
+        const auto path = folder.filePath("item.csv");
+        std::vector<frondSync::PimRecord> rows;
+        CHECK(frondSyncFiles::write(path, kind, {record}, error));
+        CHECK(frondSyncFiles::read(path, kind, rows, error) && rows.size() == 1);
+        const auto& copy = rows.front();
+        CHECK(copy.secret && copy.archived && copy.category == record.category &&
+              copy.fields == record.fields && copy.extras == record.extras);
+    }
+}
+
+void editorDetails() {
+    Setup setup;
+    frondSync::PimRecord contact;
+    contact.kind = PimKind::contacts;
+    contact.fields = {{"firstName", "Anne"}, {"phoneLabel3", "6"}, {"note", "One\r\nTwo"},
+                      {"street2", std::string(40000, 's')}, {"birthday", "2035-05-01"}};
+    contact.category = " Work ";
+    contact.extras["palm-garnet.tail"] = {0, 1, 2};
+    std::string error;
+    CHECK(setup.store.SavePimRecord(contact, error));
+    setup.open();
+    setup.showPage(1);
+    QTableWidget* table = nullptr;
+    for (auto* candidate : setup.window->findChildren<QTableWidget*>("syncRecords"))
+        if (candidate->isVisible()) table = candidate;
+    CHECK(table && table->rowCount() == 1);
+    table->selectRow(0);
+    auto* edit = table->parentWidget()->findChild<QPushButton*>("recordEdit");
+    CHECK(edit && edit->isEnabled());
+    QTimer::singleShot(0, [] {
+        auto* editor = QApplication::activeModalWidget();
+        CHECK(editor);
+        editor->findChild<QLineEdit*>("firstName")->setText("Ann");
+        editor->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+    });
+    edit->click();
+    const auto saved = setup.store.FindPimRecord(contact.id);
+    contact.fields["firstName"] = "Ann";
+    CHECK(saved && saved->fields == contact.fields && saved->extras == contact.extras && saved->category == contact.category);
+    CHECK(setup.window->close());
+}
+
+// A long category stays in the profile with either handheld.
 void sourceLimits() {
     const QByteArray category = "CATEGORIES:Longer than a Palm category\r\n";
     for (const auto mode : {Mode::pocketPc, Mode::palmNetwork}) for (const auto kind : {PimKind::contacts, PimKind::calendar, PimKind::tasks, PimKind::memos}) {
@@ -648,17 +719,17 @@ void sourceLimits() {
             if (!dialog || dialog->windowTitle() != "Preview desktop sync") return;
             shown = true;
             auto* sync = button(*dialog, "Sync desktop changes");
-            CHECK(sync->isEnabled() == (mode == Mode::pocketPc));
+            CHECK(sync->isEnabled());
             if (sync->isEnabled()) QMetaObject::invokeMethod(sync, &QPushButton::click, Qt::QueuedConnection);
             else dialog->reject();
         });
         answer.start(10);
         button(*setup.window, "Preview desktop sync…")->click();
         const auto count = [&] { return setup.store.PimRecords(kind).size(); };
-        CHECK(until([&] { return shown && (mode == Mode::palmNetwork || count() == 1); }));
+        CHECK(until([&] { return shown && count() == 1; }));
         answer.stop();
         CHECK(until([&] { return button(*setup.window, "Preview desktop sync…")->isEnabled(); }));
-        CHECK(count() == (mode == Mode::pocketPc) && setup.window->close());
+        CHECK(count() == 1 && setup.window->close());
     }
 }
 
@@ -903,6 +974,211 @@ void oneNoteOnLink() {
 }
 
 // A CAB is only sent, and once. The row names the device that took it.
+#ifdef FRONDLY_POCKET_PC
+void everything() {
+    using Sim = PocketPcSimulator;
+    Sim device;
+    Setup setup(Mode::pocketPc);
+    auto second = setup.saved();
+    second.id = "two";
+    second.name = "Second";
+    CHECK(changeDevices(setup.folder.path(), second, DeviceChange::add));
+    Server meetings, tasks;
+    const auto configure = [&](Server& server, PimKind kind) {
+        server.calendar = true;
+        auto dav = makeDavProvider(server.url(), {}, {});
+        Source source;
+        QList<Collection> books;
+        CHECK(dav->collections(source.account, books).status == Status::ok);
+        for (const auto& book : books) if (book.kind == kind) source.collection = book;
+        source.provider = "dav";
+        source.settings = {{"endpoint", server.url().toString()}, {"username", ""}};
+        CHECK(storeSource(setup.profile, kind, source).status == Status::ok);
+    };
+    configure(meetings, PimKind::calendar);
+    configure(tasks, PimKind::tasks);
+    const auto meeting = [&](QByteArray name) {
+        meetings.put("/book/One.ics", "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Made up//EN\r\nBEGIN:VEVENT\r\n"
+            "UID:One\r\nDTSTAMP:20270101T000000Z\r\nSUMMARY:" + name +
+            "\r\nDTSTART:20270115T100000\r\nDTEND:20270115T110000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+    };
+    meeting("Planning");
+    const auto task = [](bool complete) {
+        frondSync::PimRecord local;
+        local.kind = PimKind::tasks;
+        local.fields = {{"summary","Tickets"}, {"complete",complete ? "1" : "0"}};
+        frondSync::RraRecord record;
+        frondSync::EditRraTask(record, local);
+        const auto bytes = frondSync::EncodeRraRecord(record);
+        return QByteArray(reinterpret_cast<const char*>(bytes.data()), qsizetype(bytes.size()));
+    };
+    auto id = device.addRecord(Sim::tasks, task(false));
+    auto open = [&] {
+        setup.open();
+        setup.window->setPocketPcOpen(device.opener());
+    };
+    open();
+    QTimer answer;
+    bool outage = false, desktopChoice = false, handheldChoice = false;
+    QObject::connect(&answer, &QTimer::timeout, [&] {
+        QMessageBox* box = nullptr;
+        for (auto* candidate : setup.window->findChildren<QMessageBox*>())
+            if (candidate->isVisible()) box = candidate;
+        if (auto* warning = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            warning && warning->windowTitle() == "Outlook changes") warning->button(QMessageBox::Yes)->click();
+        if (box && box->windowTitle() == "New handheld") button(*box, "Use this handheld")->click();
+        if (box && box->windowTitle() == "ActiveSync partnership") box->button(QMessageBox::Yes)->click();
+        if (auto* dialog = QApplication::activeModalWidget()) {
+            if (dialog->windowTitle() == "Preview desktop sync") {
+                for (auto* box : dialog->findChildren<QComboBox*>())
+                    box->setCurrentIndex(box->findText("Keep desktop"));
+                desktopChoice = true;
+                button(*dialog, "Sync desktop changes")->click();
+            } else if (dialog->windowTitle() == "Preview handheld sync") {
+                handheldChoice = true;
+                button(*dialog, "Use handheld")->click();
+            }
+        }
+        if (outage && device.recordWrites >= 2) tasks.down = true;
+    });
+    answer.start(5);
+    auto sync = [&](bool retry = false) {
+        auto& window = *setup.window;
+        button(window, retry ? "Retry unfinished sync" : "Sync everything")->click();
+        const bool ended = until([&] { return button(window, "Sync everything")->isVisible(); }, 12000);
+        if (!ended || (!outage && !shows(window, "Sync finished.")))
+            for (auto* label : window.findChildren<QLabel*>()) if (label->isVisible()) qWarning() << label->text();
+        CHECK(ended && shows(window, "Sync finished.") != outage);
+    };
+    sync();
+    CHECK(device.recordWrites == 1 && tasks.writes.size() == 1);
+    bool pending = false;
+    for (auto* list : setup.window->findChildren<QListWidget*>())
+        if (list->count() == 2 && list->item(1)->text().contains("Sync pending")) pending = true;
+    CHECK(pending);
+    device.changeRecord(Sim::tasks, id, task(true));
+    meeting("Review");
+    outage = true;
+    sync();
+    CHECK(device.recordWrites == 2 && tasks.down && tasks.writes.size() == 1);
+    outage = tasks.down = false;
+    CHECK(setup.window->close());
+    setup.window.reset();
+    open();
+    const int passes = device.replications;
+    Server replacement;
+    configure(replacement, PimKind::tasks);
+    button(*setup.window, "Retry unfinished sync")->click();
+    CHECK(shows(*setup.window, "Sync sources changed") && replacement.writes.isEmpty());
+    configure(tasks, PimKind::tasks);
+    sync(true);
+    CHECK(device.replications == passes && tasks.writes.size() == 2 && tasks.stored.first().body.contains("COMPLETED"));
+    sync();
+    CHECK(device.recordWrites == 2 && tasks.writes.size() == 2 && meetings.writes.isEmpty());
+
+    auto local = setup.store.PimRecords(PimKind::calendar).front();
+    local.fields["summary"] = "Office";
+    std::string error;
+    CHECK(setup.store.SavePimRecord(local, error));
+    meeting("Desktop");
+    const auto appointments = device.storedRecords(Sim::appointments);
+    frondSync::RraRecord record;
+    CHECK(frondSync::DecodeRraRecord({appointments.first().begin(), appointments.first().end()}, record, error));
+    // Change the subject on the handheld. Its zone isn't in the wire record.
+    for (auto& value : record.values)
+        if (value.id == 0x0037) value.data = frondSync::RraTextData("Pocket");
+    const auto bytes = frondSync::EncodeRraRecord(record);
+    device.changeRecord(Sim::appointments, appointments.firstKey(),
+                        QByteArray(reinterpret_cast<const char*>(bytes.data()), qsizetype(bytes.size())));
+    sync();
+    CHECK(desktopChoice && handheldChoice && meetings.stored.first().body.contains("SUMMARY:Pocket"));
+    CHECK(setup.store.PimRecords(PimKind::calendar).front().fields.at("summary") == "Pocket");
+    sync();
+    CHECK(meetings.writes.size() == 1 && tasks.writes.size() == 2 && device.recordWrites == 2);
+
+    // Reopen at each saved boundary with all the underlying ledgers up to date.
+    for (int phase = 0; phase <= 9; ++phase) {
+        CHECK(setup.window->close());
+        setup.window.reset();
+        QSettings journal(setup.folder.path() + "/SyncProgress.ini", QSettings::IniFormat);
+        journal.setValue(QString("sync/%1-%2/6f6e65/phase").arg(setup.info.id).arg(setup.store.PcId()), phase);
+        journal.sync();
+        const int before = device.replications;
+        open();
+        CHECK(button(*setup.window, "Retry unfinished sync")->isVisible());
+        sync(true);
+        CHECK((device.replications > before) == (phase <= 4));
+        CHECK(meetings.writes.size() == 1 && tasks.writes.size() == 2 && device.recordWrites == 2);
+    }
+
+    // The desktop copy must predate the provider edit even if the next provider fails.
+    QTemporaryDir copies;
+    BackupPolicy::save(setup.folder.path(), "one", {copies.path(), 1});
+    meeting("Later");
+    outage = tasks.down = true;
+    for (auto* check : setup.window->findChildren<QCheckBox*>())
+        if (check->text().startsWith("Sync everything when")) check->setChecked(true);
+    const int before = device.replications;
+    button(*setup.window, "Connect")->click();
+    button(*setup.window, "Connect")->click();
+    CHECK(until([&] { return button(*setup.window, "Retry unfinished sync")->isVisible(); }));
+    CHECK(device.replications == before && setup.store.PimRecords(PimKind::calendar).front().fields.at("summary") == "Later");
+    const QDir dir(BackupPolicy::folder(setup.folder.path(), "one"));
+    const auto list = dir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+    CHECK(list.size() == 1);
+    const auto backup = recovery::open(dir.filePath(list.front()));
+    bool original = false;
+    for (const auto& item : backup.items)
+        if (item.record && item.record->kind == PimKind::calendar) original |= item.record->fields.at("summary") == "Pocket";
+    CHECK(original);
+
+    // Simulate a lost acknowledgement after dispatch, before the queue receipt.
+    frondSync::HandheldCheck check;
+    check.rules = std::make_shared<frondSync::SyncRules>();
+    check.rules->coordinated = true;
+    int prompts = 0;
+    check.rules->ask = [&](const std::string& text, int) {
+        CHECK((text.find("wasn't confirmed") != std::string::npos) == (prompts > 0));
+        return ++prompts == 1 ? "apply" : "";
+    };
+    frondSync::SetHandheldCheck(check);
+    frondSync::InstallItem cab;
+    cab.id = 23;
+    cab.fileName = "Demo.cab";
+    cab.sha256 = "sample";
+    frondSync::beginInstall(setup.store, cab);
+    bool refused = false;
+    try { frondSync::beginInstall(setup.store, cab); }
+    catch (const std::runtime_error&) { refused = true; }
+    frondSync::SetHandheldCheck({});
+    CHECK(refused && prompts == 2);
+}
+#endif
+
+void syncRules() {
+    Setup setup(Mode::activeSync);
+    setup.open();
+    auto& window = *setup.window;
+    for (int direction : {3,1}) {
+        QTimer::singleShot(0,[&] {
+            auto* dialog = QApplication::activeModalWidget();
+            CHECK(dialog);
+            auto* box = dialog->findChild<QComboBox*>("direction0");
+            auto* preview = dialog->findChild<QCheckBox*>("preview0");
+            CHECK(box && preview && dialog->findChild<QComboBox*>("direction4"));
+            box->setCurrentIndex(direction);
+            if (direction == 1) CHECK(preview->isChecked() && !preview->isEnabled());
+            dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+        });
+        button(window,"Sync rules and history…")->click();
+        frondSync::SyncRules saved;
+        saved.scope = "frondly-rules:one";
+        saved.load(setup.store,"",false,true);
+        CHECK(int(saved.items[0].direction) == direction);
+    }
+    CHECK(window.close());
+}
+
 void appsQueue() {
     Setup setup(Mode::activeSync);
     std::string error;
@@ -948,6 +1224,47 @@ int main(int argc, char** argv) {
     for (const auto* name : {"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR"}) qputenv(name, QFile::encodeName(config.path()));
     QApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
+    if (app.arguments().contains("--legacy")) {
+        AppWindow window(0,config.path());
+        QFile memo(config.filePath("memo.txt"));
+        CHECK(memo.open(QIODevice::WriteOnly) && memo.write("Milk") == 4);
+        memo.close();
+        QTimer::singleShot(0,[&] {
+            auto* wizard = qobject_cast<QWizard*>(QApplication::activeModalWidget());
+            CHECK(wizard);
+            wizard->currentPage()->findChild<QListWidget*>()->addItem(memo.fileName());
+            wizard->next();
+            wizard->currentPage()->findChild<QLineEdit*>()->setText("Recovered");
+            auto* tree = wizard->currentPage()->findChild<QTreeWidget*>();
+            CHECK(tree && tree->topLevelItemCount() == 1);
+            CHECK(wizard->button(QWizard::FinishButton)->isEnabled());
+            tree->topLevelItem(0)->setCheckState(0,Qt::Unchecked);
+            CHECK(!wizard->button(QWizard::FinishButton)->isEnabled());
+            tree->topLevelItem(0)->setCheckState(0,Qt::Checked);
+            QTimer::singleShot(0,[] {
+                auto* message = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+                CHECK(message && message->text().contains("Sync is paused"));
+                message->accept();
+            });
+            wizard->accept();
+        });
+        for (auto* action : window.findChildren<QAction*>())
+            if (action->text() == "Recover desktop data…") {
+                action->trigger();
+                frondSync::SyncLibrary library;
+                std::string error;
+                CHECK(library.Open(config.path().toStdString(),error) && library.FindProfile("Recovered"));
+                return 0;
+            }
+        return 1;
+    }
+#ifdef FRONDLY_POCKET_PC
+    if (app.arguments().contains("--everything")) { everything(); return 0; }
+#endif
+    if (app.arguments().contains("--rules")) { syncRules(); return 0; }
+    exportDetails();
+    editorDetails();
+    if (app.arguments().contains("--details")) { sourceLimits(); return 0; }
     partialSync();
     readWhileListening();
     closeWithoutSync();
@@ -960,6 +1277,7 @@ int main(int argc, char** argv) {
     filesFolder();
     lockedWindowsMobile();
 #ifdef FRONDLY_POCKET_PC
+    everything();
     olderPocketPc();
     windowsMobileCable();
     passwordQuestion();

@@ -16,6 +16,8 @@
 #include <QUdpSocket>
 
 #include "PalmEndpoint.h"
+#include "PollenLink.h"
+#include "Rescue.h"
 #include "PocketPc.h"
 #include "sync/ActiveSync.h"
 
@@ -43,24 +45,34 @@ struct SyncTarget {
     uint32_t profilePcId{};
     Handheld expected;       // empty takes the first handheld, except on a Pocket PC's USB cable, which asks
     bool sendMemos{false};   // the profile's own memos go to a Pocket PC 2003
+    bool readOnly{};
+    frondSync::BackupPlan backup{};
+    bool restorePalm{};
+    bool includePrivate{};
+    std::string rulesId{};
+    bool coordinated{}, previewAll{};
 };
 
 class DeviceConnection : public QObject {
     Q_OBJECT
 
  public:
-    enum class Mode { palmNetwork, palmSerial, activeSync, palmUsb, pocketPc, windowsMobileUsb };
+    enum class Mode { palmNetwork, palmSerial, activeSync, palmUsb, pocketPc, windowsMobileUsb,
+                      palmIr, pocketPcIr, windowsMobileIr };
+    static bool infrared(Mode m) { return m == Mode::palmIr || m == Mode::pocketPcIr || m == Mode::windowsMobileIr; }
+    static bool legacy(Mode m) { return m == Mode::pocketPc || m == Mode::pocketPcIr; }
+    QString pollenStatus() const { return pollenPort ? pollenPort->status() : QString{}; }
     // A Pocket PC on a USB cable, before Windows Mobile 5 (pocketPc) or from it on (windowsMobileUsb).
     static bool usesPocketPcCable(Mode mode) { return mode == Mode::pocketPc || mode == Mode::windowsMobileUsb; }
     // Every kind of ActiveSync, over IP or a USB cable.
-    static bool usesActiveSync(Mode mode) { return mode == Mode::activeSync || usesPocketPcCable(mode); }
+    static bool usesActiveSync(Mode mode) { return mode == Mode::activeSync || usesPocketPcCable(mode) || mode == Mode::pocketPcIr || mode == Mode::windowsMobileIr; }
 
     explicit DeviceConnection(quint16 activeSyncPort = 990, QObject* parent = nullptr);
     ~DeviceConnection() override;
 
-    // On a Pocket PC's USB cable, serialPort is the USB port the handheld is plugged into, or empty for the only one there is.
+    // For a direct USB cable, serialPort is the USB port the handheld is plugged into, or empty for the only one there is.
     QString start(Mode mode, const SyncTarget& target, const QString& serialPort,
-                  const QHostAddress& host, const QHostAddress& device);
+                  const QHostAddress& host, const QHostAddress& device, PollenAddress pollen = {});
 #ifdef FRONDLY_PALM_USB
     // Where palmUsb looks for a Palm's ports instead of asking Linux. For the next start.
     void setUsbPorts(std::function<QList<PalmUsbPort>()> ports);
@@ -88,7 +100,7 @@ class DeviceConnection : public QObject {
     // Whether a handheld is syncing. Not while it connects, waits to be unlocked or waits for the answer to handheldQuestion.
     bool syncing() const;
     // Whether the handheld has connected since start.
-    bool answered() const { return !channels.empty() || (mode == Mode::palmUsb && palm.Running()) || (usesPocketPcCable(mode) && active && active->connections); }
+    bool answered() const { return (pollenPort && pollenPort->linked()) || !channels.empty() || (mode == Mode::palmUsb && palm.Running()) || (usesPocketPcCable(mode) && active && active->connections); }
     // Answers the open handheldQuestion.
     void answerHandheld(bool use);
     // Answers the open passwordQuestion. An empty one cancels. The text is wiped.
@@ -106,7 +118,12 @@ class DeviceConnection : public QObject {
     // False if the last sync left out more than backups.
     bool upToDate() const;
 
+    void answerRescue(quint64 id, const QString& parent);
+
  signals:
+    void rulePreview(quint64 id, const QString& summary, int choices);
+    void restorePreview(quint64 id, const QString& summary);
+    void rescuePreview(quint64 id, const QString& inventory);
     void statusChanged(const QString& status);
     void linkIsKept();
     void stopped();
@@ -133,6 +150,7 @@ class DeviceConnection : public QObject {
     };
 
     void poll();
+    bool pollInfrared();
     void pollUsb();
     bool pumpUsb();
     void endUsb();
@@ -163,6 +181,10 @@ class DeviceConnection : public QObject {
     QUdpSocket wakeup;
     QTimer timer;
     PalmEndpoint palm;
+    std::unique_ptr<PollenLink> pollenPort;
+    std::unique_ptr<::HandheldLink> infraredCe;
+    QElapsedTimer infraredClosing;
+    quint64 infraredSyncs{};
     std::shared_ptr<frondSync::ActiveSyncSession> active;  // shared with a Pocket PC's link
 #ifdef FRONDLY_POCKET_PC
     PocketPcOpen pocketPcOpen;
@@ -185,10 +207,14 @@ class DeviceConnection : public QObject {
 #endif
     std::unique_ptr<QThread> stopper;  // ends the engine for requestStop, which owns palm and active until then
     bool asked{false};
+    std::string chooseRescue(const std::string& inventory, const std::function<bool()>& alive, bool restore = false, int choices = 0);
+    quint64 rescueId{};
+    std::optional<QString> rescueParent;
 
     // Shared with the engine's thread.
     mutable std::mutex handheldMutex;
     std::condition_variable handheldAnswered;
+    bool checkFirst{};
     Handheld expected, connected, current;
     QString problem;
     bool behind{false};

@@ -73,7 +73,7 @@ QString cannotOpen(const QString& path, int error) {
 template <class Link>
 class FrondLink : public HandheldLink {
  public:
-    explicit FrondLink(std::shared_ptr<frondSync::ActiveSyncSession> session) : link(std::move(session), true) {}
+    explicit FrondLink(std::shared_ptr<frondSync::ActiveSyncSession> session, bool usb = true) : link(std::move(session), usb) {}
     void FromDevice(const uint8_t* data, size_t size, uint64_t nowNs) override { link.FromDevice(data, size, nowNs); }
     size_t ToDevice(uint8_t* data, size_t max, uint64_t nowNs) override { return link.ToDevice(data, max, nowNs); }
     bool PasswordOnWire() const override { return link.PasswordOnWire(); }
@@ -204,6 +204,11 @@ struct Log {
 };
 }
 
+std::unique_ptr<HandheldLink> infraredLink(bool newer, std::shared_ptr<frondSync::ActiveSyncSession> session) {
+    if (newer) return std::make_unique<FrondLink<frondNet::SerialSyncLink>>(std::move(session), false);
+    return std::make_unique<FrondLink<frondNet::LegacySyncLink>>(std::move(session), false);
+}
+
 HandheldKind handheldKind(bool newer) {
     using Transport = frondSync::ActiveSyncSession::Transport;
     HandheldKind kind;
@@ -227,27 +232,42 @@ QList<PocketPcPort> pocketPcPorts(const QString& folder) {
     for (const auto& name : QDir(folder).entryList(QDir::AllEntries | QDir::System | QDir::NoDotAndDotDot, QDir::Name)) {
         if (name.contains(':')) continue;
         const auto device = QFileInfo(folder + '/' + name).canonicalFilePath();
-        if (device.isEmpty() || read(device + "/idVendor").toInt(nullptr, 16) != vendor ||
-            read(device + "/idProduct").toInt(nullptr, 16) != product) continue;
-        PocketPcPort port;
-        port.socket = name;
-        port.newer = QFileInfo::exists(device + "/serial");
-        port.usb = QStringLiteral("/dev/bus/usb/%1/%2").arg(read(device + "/busnum").toInt(), 3, 10, QChar('0'))
-                       .arg(read(device + "/devnum").toInt(), 3, 10, QChar('0'));
-        const auto interface = QStringLiteral("%1/%2:%3.%4").arg(device, name, read(device + "/bConfigurationValue")).arg(port.interface);
-        const auto serial = QDir(interface).entryList({"ttyUSB*"}, QDir::Dirs);
-        if (!serial.isEmpty()) port.path = "/dev/" + serial.first();
-        ports.append(port);
+        if (device.isEmpty()) continue;
+        const auto vid = read(device + "/idVendor"), pid = read(device + "/idProduct");
+        if (vid.size() != 4 || pid.size() != 4 || !vid.toUInt(nullptr, 16) || !pid.toUInt(nullptr, 16)) continue;
+        const auto prefix = name + ':' + read(device + "/bConfigurationValue") + '.';
+        for (const auto& entry : QDir(device).entryList({prefix + "*"}, QDir::Dirs)) {
+            bool valid = false;
+            PocketPcPort port;
+            port.interface = entry.mid(prefix.size()).toInt(&valid);
+            if (!valid || port.interface < 0 || port.interface > 255) continue;
+            const auto interface = device + '/' + entry;
+            const auto driver = QFileInfo(interface + "/driver").canonicalFilePath();
+            if (QFileInfo(driver).fileName() != "ipaq") continue;
+            const auto serial = QDir(interface).entryList({"ttyUSB*"}, QDir::Dirs);
+            if (serial.size() != 1) continue;
+            port.path = "/dev/" + serial.first();
+            port.manual = port.interface || vid.toUInt(nullptr, 16) != vendor || pid.toUInt(nullptr, 16) != product;
+            port.socket = port.manual ? entry + " (" + vid + ':' + pid + ')' : name;
+            port.newer = QFileInfo::exists(device + "/serial");
+            port.usb = QStringLiteral("/dev/bus/usb/%1/%2").arg(read(device + "/busnum").toInt(), 3, 10, QChar('0'))
+                           .arg(read(device + "/devnum").toInt(), 3, 10, QChar('0'));
+            ports.append(port);
+        }
     }
     return ports;
 }
 
 std::optional<PocketPcPort> choosePocketPc(const QList<PocketPcPort>& ports, const QString& socket, bool newer, QString& problem) {
     std::optional<PocketPcPort> found;
-    bool other = false, elsewhere = false;
+    bool other = false, elsewhere = false, manual = false;
     for (const auto& port : ports) {
         const bool here = socket.isEmpty() || port.socket == socket;
-        if (port.newer != newer) {
+        if (port.manual && socket.isEmpty()) {
+            manual = true;
+            continue;
+        }
+        if (!port.manual && port.newer != newer) {
             other |= here;
         } else if (!here) {
             elsewhere = true;
@@ -260,10 +280,11 @@ std::optional<PocketPcPort> choosePocketPc(const QList<PocketPcPort>& ports, con
         }
     }
     if (found) problem.clear();
+    else if (manual) problem = tr("Choose the handheld’s USB port in Edit device, then connect again.");
     else if (other) problem = newer ? tr("The handheld on the USB cable is an older Pocket PC. Add it as Pocket PC 2003.")
                                     : tr("The handheld on the USB cable has a newer Windows Mobile. Add it as Windows Mobile.");
     else if (elsewhere) problem = tr("The handheld isn't in USB port %1. Choose its port in Edit device.").arg(socket);
-    else problem = newer ? tr("No Windows Mobile handheld is connected. Plug it in, turn it on and try again.")
+    else problem = newer ? tr("No Windows Mobile serial USB port found. For PPP or RNDIS, choose ActiveSync over IP. Otherwise check the ipaq driver.")
                          : tr("No older Pocket PC is connected. Plug it in, turn it on and try again.");
     return found;
 }
@@ -350,6 +371,11 @@ PocketPcFiles openPocketPc(const QString& socket, bool newer, const PocketPcStop
         if (stop.requested()) return fail({});
         found = choosePocketPc(system.ports(), socket, newer, problem);
         if (found) {
+            if (found->manual) {
+                if (lockedByProgram("/run/lock/LCK.." + QFileInfo(found->path).fileName())) return fail(portBusy(found->path));
+                files.noRestart = tr("Unplug the cable, plug it in and try again.");
+                break;
+            }
             files.usb = system.openUsb(found->usb);
             const int error = errno;
             const bool denied = files.usb < 0 && (error == EACCES || error == EPERM);
@@ -387,14 +413,14 @@ PocketPcFiles openPocketPc(const QString& socket, bool newer, const PocketPcStop
         // The serial port can have another number now.
         QString path;
         for (const auto& port : system.ports())
-            if (port.socket == found->socket && port.usb == found->usb && port.newer == newer) path = port.path;
+            if (port.socket == found->socket && port.usb == found->usb && (port.manual || port.newer == newer)) path = port.path;
         if (!path.isEmpty()) {
             // The driver can take a while here when the handheld doesn't answer.
             files.port = open(QFile::encodeName(path).constData(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
             const int error = errno;
             // The older kind has only the USB device for this, and the newer one may not have that.
-            const bool taken = files.port < 0 ? error == EBUSY : newer && flock(files.port, LOCK_EX | LOCK_NB);
-            if (files.port >= 0 && !taken && system.owns(found->socket, path, files.port) && rawPort(files.port)) {
+            const bool taken = files.port < 0 ? error == EBUSY : (newer || found->manual) && flock(files.port, LOCK_EX | LOCK_NB);
+            if (files.port >= 0 && !taken && system.owns(found->socket.section(':', 0, 0), path, files.port) && rawPort(files.port)) {
                 ioctl(files.port, TIOCEXCL);
                 if (stop.requested()) break;
                 return files;
@@ -491,7 +517,7 @@ QByteArray PocketPcLink::State::move(HandheldLink& link, frondSync::ActiveSyncSe
     if (!files.received.isEmpty()) receive(files.received.constData(), files.received.size());
     QElapsedTimer open, closing;
     open.start();
-    const int greetingLimit = files.woken ? std::max(kind.greetingMs, kind.wokenGreetingMs) : kind.greetingMs;
+    const int greetingLimit = files.woken ? std::max(kind.greetingMs, kind.wokenGreetingMs) : (!kind.greetingMs && !files.noRestart.isEmpty() ? greetingMs : kind.greetingMs);
     while (link.GetState() != HandheldLink::State::closed) {
         if (cut) return lost();
         pollfd ready{port, POLLIN, 0};

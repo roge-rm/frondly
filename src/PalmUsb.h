@@ -15,6 +15,10 @@ struct PalmUsbPort {
     QString device;  // the same for each port of one Palm, and new each time it connects
     int number{};
     QString path;
+    bool operator==(const PalmUsbPort& other) const {
+        return device == other.device && number == other.number && path == other.path;
+    }
+    QString socket() const { return device.section('/', -1).section('#', 0, 0); }
 };
 using PalmUsbPorts = std::function<QList<PalmUsbPort>()>;
 

@@ -14,7 +14,7 @@ namespace frondSync { class SyncLibrary; }
 
 struct SavedDevice {
     QString id, name, host, peer;
-    QString serialPort;  // for a Pocket PC on a USB cable its USB port, or empty for any
+    QString serialPort;  // USB socket for a cable, empty for any, or the serial port for a cradle
     DeviceConnection::Mode mode{DeviceConnection::Mode::palmNetwork};
     qint64 profileId{};
     uint32_t profilePcId{};

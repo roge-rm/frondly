@@ -5,6 +5,7 @@
 #include <QElapsedTimer>
 #include <QInputDialog>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QTemporaryDir>
@@ -78,6 +79,7 @@ struct Setup {
 void password() {
     Server server;
     Setup setup;
+    server.put("/book/a.vcf", card("a", "One"));
     setup.link(server, "dan");
     SourcesPage page;
     page.setProfile(setup.profile, "Home");
@@ -102,6 +104,47 @@ void password() {
     CHECK(until([&] { return start->isEnabled(); }) && asked == 3);
     start->click();
     CHECK(until([&] { return start->isEnabled(); }) && asked == 3);
+    auto* reconnect = button(page, "Reconnect saved source…");
+    server.down = true;
+    reconnect->click();
+    CHECK(until([&] { return reconnect->isEnabled(); }) && asked == 4);
+    CHECK(setup.count() == 1 && server.writes.isEmpty());
+    server.down = false;
+    reconnect->click();
+    CHECK(until([&] { return reconnect->isEnabled(); }) && asked == 5);
+    CHECK(shows(page, "To Frondly 0") && shows(page, "Link 0") && server.writes.isEmpty());
+    auto dav = makeDavProvider(server.url(), "dan", "right");
+    Preview shown;
+    CHECK(previewSync(setup.profile, setup.source, *dav, false, shown).status == Status::ok);
+    CHECK(shown.linked == 1 && !shown.hasChanges() && shown.conflicts.isEmpty());
+}
+
+void chooseCollection() {
+    Setup setup;
+    Server server;
+    const auto book = [](QByteArray name, QByteArray permissions) {
+        return "<d:response><d:href>/book/" + name + "/</d:href><d:propstat><d:prop>"
+            "<d:displayname>Family</d:displayname><d:resourcetype><d:collection/><a:addressbook/></d:resourcetype>"
+            "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>" + permissions + "</d:response>";
+    };
+    server.listings["/book/"] = "<d:multistatus xmlns:d=\"DAV:\" xmlns:a=\"urn:ietf:params:xml:ns:carddav\">" +
+        book("mine", {}) + book("shared", "<d:propstat><d:prop><d:current-user-privilege-set/></d:prop>"
+            "<d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat>") + "</d:multistatus>";
+    SourcesPage page;
+    page.setProfile(setup.profile, "Home");
+    auto* providers = page.findChild<QComboBox*>("pimProvider");
+    providers->setCurrentIndex(providers->findData("dav"));
+    page.findChild<QLineEdit*>("pimEndpoint")->setText(server.url().toString());
+    button(page, "Load collections")->click();
+    auto* books = page.findChild<QComboBox*>("pimCollection");
+    CHECK(until([&] { return books->isEnabled(); }) && books->count() == 2);
+    CHECK(books->itemText(0).contains("/mine/") && books->itemText(1).contains("/shared/"));
+    books->setCurrentIndex(1);
+    button(page, "Use source")->click();
+    std::optional<Source> selected;
+    CHECK(readSource(setup.profile, PimKind::contacts, selected).status == Status::ok);
+    CHECK(selected && selected->collection.id.endsWith("/shared/") && !selected->collection.writable &&
+          !selected->collection.deletable);
 }
 
 void lockedProfile() {
@@ -194,6 +237,7 @@ void largeDeletion() {
 
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
+    chooseCollection();
     password();
     lockedProfile();
     profileSwitchedWhileBusy();

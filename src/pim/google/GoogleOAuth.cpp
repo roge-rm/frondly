@@ -74,23 +74,27 @@ Error authorize(const OAuthClient& client, frondSync::PimKind kind,
                 int waitMilliseconds)
 {
     session = {};
-    const auto requested = scopes(kind);
-    if (requested.isEmpty()) return {Status::unsupported, tr("Google sync supports contacts and calendar.")};
+    auto requested = scopes(kind);
+    if (client.microsoft && !requested.isEmpty())
+        requested = {"User.Read", kind == frondSync::PimKind::contacts ? "Contacts.Read" : "Calendars.Read"};
+    if (requested.isEmpty()) return {Status::unsupported, tr("This source supports contacts and calendar.")};
     if (QThread::currentThread()->isInterruptionRequested())
-        return {Status::unauthorized, tr("Google sign-in was cancelled.")};
+        return {Status::unauthorized, tr("Sign-in was cancelled.")};
     QTcpServer server;
     server.setMaxPendingConnections(8);
     if (!server.listen(QHostAddress::LocalHost, 0))
-        return {Status::failed, tr("Could not open the local Google sign-in callback.")};
+        return {Status::failed, tr("Could not open the local sign-in callback.")};
     const QString state = nonce();
     const auto verifier = nonce();
     const auto challenge = base64(QCryptographicHash::hash(verifier.toLatin1(), QCryptographicHash::Sha256));
-    const QString host = QStringLiteral("127.0.0.1:%1").arg(server.serverPort());
+    const QString host = (client.microsoft ? QStringLiteral("localhost:%1") : QStringLiteral("127.0.0.1:%1")).arg(server.serverPort());
     const auto redirect = QStringLiteral("http://") + host + QStringLiteral("/oauth2callback");
-    const auto login = queryUrl(QUrl("https://accounts.google.com/o/oauth2/v2/auth"),
-        {{"client_id", client.id}, {"redirect_uri", redirect}, {"response_type", "code"},
-         {"scope", requested.join(' ')}, {"state", state}, {"code_challenge", QString::fromLatin1(challenge)},
-         {"code_challenge_method", "S256"}, {"access_type", "online"}, {"prompt", "select_account"}});
+    Parameters options{{"client_id", client.id}, {"redirect_uri", redirect}, {"response_type", "code"},
+        {"scope", requested.join(' ')}, {"state", state}, {"code_challenge", QString::fromLatin1(challenge)},
+        {"code_challenge_method", "S256"}, {"prompt", "select_account"}};
+    if (!client.microsoft) options.append(QPair<QString, QString>{"access_type", "online"});
+    const auto login = queryUrl(QUrl(client.microsoft ? "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+                                                      : "https://accounts.google.com/o/oauth2/v2/auth"), options);
     QEventLoop loop;
     QString code;
     bool denied = false;
@@ -108,7 +112,7 @@ Error authorize(const OAuthClient& client, frondSync::PimKind kind,
                     socket->disconnectFromHost();
                 };
                 if (raw.size() == 16384) {
-                    reply(false, tr("Google sign-in request was too large."));
+                    reply(false, tr("Sign-in request was too large."));
                     return;
                 }
                 if (!raw.contains("\r\n\r\n")) return;
@@ -126,27 +130,27 @@ Error authorize(const OAuthClient& client, frondSync::PimKind kind,
                 if (finished || hosts != 1 || !validHost || request.size() != 3 || request[0] != "GET" ||
                     !request[2].startsWith("HTTP/1.") || !target.isValid() || !target.isRelative() ||
                     !target.authority().isEmpty() || target.path() != "/oauth2callback" || target.hasFragment()) {
-                    reply(false, tr("Invalid Google sign-in callback."));
+                    reply(false, tr("Invalid sign-in callback."));
                     return;
                 }
                 const QUrlQuery query(target);
                 QHash<QString, QString> values;
                 for (const auto& [key, value] : query.queryItems(QUrl::FullyDecoded)) {
                     if (values.contains(key)) {
-                        reply(false, tr("Invalid Google sign-in callback."));
+                        reply(false, tr("Invalid sign-in callback."));
                         return;
                     }
                     values.insert(key, value);
                 }
                 if (values.value("state") != state || values.contains("code") == values.contains("error") ||
                     values.value("code").size() > 4096 || values.value("code").contains(QChar::Null)) {
-                    reply(false, tr("Invalid Google sign-in callback."));
+                    reply(false, tr("Invalid sign-in callback."));
                     return;
                 }
                 code = values.value("code");
                 denied = values.contains("error") || code.isEmpty();
                 finished = true;
-                reply(true, tr("Return to Frondly to finish Google sign-in."));
+                reply(true, tr("Return to Frondly to finish sign-in."));
                 loop.quit();
             };
             QObject::connect(socket, &QTcpSocket::readyRead, &loop, read);
@@ -162,7 +166,7 @@ Error authorize(const OAuthClient& client, frondSync::PimKind kind,
         if (QThread::currentThread()->isInterruptionRequested()) loop.quit();
     });
     interruption.start(200);
-    if (!openBrowser(login)) return {Status::failed, tr("Could not open the browser for Google sign-in.")};
+    if (!openBrowser(login)) return {Status::failed, tr("Could not open the browser for sign-in.")};
     if (!finished) loop.exec();
     // Returning drops the connections, so the pages still being sent go out first. A browser that is gone can't hold this up.
     const QDeadlineTimer sending(1000);
@@ -171,12 +175,14 @@ Error authorize(const OAuthClient& client, frondSync::PimKind kind,
     }
     server.close();
     if (!finished || denied || QThread::currentThread()->isInterruptionRequested())
-        return {Status::unauthorized, tr("Google sign-in expired or was cancelled. Try again.")};
+        return {Status::unauthorized, tr("Sign-in expired or was cancelled. Try again.")};
 
-    const auto reply = send({QUrl("https://oauth2.googleapis.com/token"), "POST",
-        {{"Content-Type", "application/x-www-form-urlencoded"}},
-        encodeParameters({{"code", code}, {"client_id", client.id}, {"client_secret", client.secret},
-                          {"redirect_uri", redirect}, {"code_verifier", verifier}, {"grant_type", "authorization_code"}})});
+    Parameters grant{{"code", code}, {"client_id", client.id}, {"redirect_uri", redirect},
+                     {"code_verifier", verifier}, {"grant_type", "authorization_code"}};
+    if (!client.microsoft) grant.append({"client_secret", client.secret});
+    const auto reply = send({QUrl(client.microsoft ? "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+                                                  : "https://oauth2.googleapis.com/token"), "POST",
+        {{"Content-Type", "application/x-www-form-urlencoded"}}, encodeParameters(grant)});
     const auto body = QJsonDocument::fromJson(reply.body).object();
     const auto token = body.value("access_token").toString();
     const int seconds = body.value("expires_in").toInt();
@@ -184,10 +190,10 @@ Error authorize(const OAuthClient& client, frondSync::PimKind kind,
     if (reply.status != 200 || token.isEmpty() || token.size() > 8192 || token.contains('\r') || token.contains('\n') ||
         body.value("token_type").toString().compare("Bearer", Qt::CaseInsensitive) != 0 ||
         seconds < 60 || seconds > 86400)
-        return {Status::unauthorized, tr("Google did not grant a usable sign-in. Check the OAuth app settings.")};
+        return {Status::unauthorized, tr("The service did not grant a usable sign-in. Check the OAuth app settings.")};
     for (const auto& scope : requested) {
         if (!granted.contains(scope))
-            return {Status::unauthorized, tr("Grant the requested Google permissions to sync this collection.")};
+            return {Status::unauthorized, tr("Grant the requested permissions to sync this collection.")};
     }
     session = {token, QDateTime::currentDateTimeUtc().addSecs(seconds - 30)};
     return {};

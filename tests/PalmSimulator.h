@@ -20,6 +20,8 @@ class PalmSimulator {
     bool ended{false};
     uint16_t endStatus{0};
     std::function<void(const QByteArray&)> send;
+    std::function<void()> disconnect;
+    int cutOnCall{-1};  // One-based, before the reply.
     int holdAt{-1};         // Never answers this request.
     bool held{};
     uint32_t topRate{9600};   // The serial rate it asks for.
@@ -27,6 +29,11 @@ class PalmSimulator {
     bool quietAtRate{};       // Stops answering once the rate has changed.
     std::vector<std::string> databases;  // Empty ones it lists.
     std::vector<std::string> locked;     // Listed too, but they can't be opened.
+    bool restoring{}, application{}, memo{};
+    QByteArray writtenMemo;
+    uint8_t product{1};
+    uint32_t freeRam{1024 * 1024};
+    int recordCount{}, stallAtRecord{-1};
     uint32_t modification{};             // Of every database.
 
     PalmSimulator(uint32_t userId, std::string name, bool serial) : userId(userId), name(std::move(name)), serial(serial) {}
@@ -65,7 +72,7 @@ class PalmSimulator {
         const auto id = input[1];
         const auto message = input.mid(6, size);
         input.remove(0, 6 + size);
-        if (uint8_t(id) == 0xff) {
+        if (uint8_t(id) == 0xff && calls.empty()) {
             send(QByteArray::fromHex(message[0] == '\x12' ? "01ff0000000192" : "01ff0000000193"));
             return true;
         }
@@ -108,6 +115,11 @@ class PalmSimulator {
         std::vector<DlpArg> args;
         if (!DlpParseRequest(Bytes(message.begin(), message.end()), function, args)) return {};
         calls.push_back(function);
+        if (int(calls.size()) == cutOnCall && disconnect) {
+            held = true;
+            disconnect();
+            return {};
+        }
         if (function == holdAt) {
             held = true;
             return {};
@@ -116,7 +128,15 @@ class PalmSimulator {
             for (int shift = 24; shift >= 0; shift -= 8) out.push_back(uint8_t(value >> shift));
         };
         switch (function) {
-            case dlpReadSysInfo: return DlpResponse(function, 0, {{0x20, {3, 0x50, 0, 0, 0, 0, 0, 0, 0, 0}}});
+            case dlpReadSysInfo: return DlpResponse(function, 0, {{0x20, {3, 0x50, 0, 0, 0, 0, 0, 0, 0, 1, product}}});
+            case dlpReadStorageInfo: {
+                Bytes data(24);
+                data[3] = 1;
+                data[4] = 26;
+                put32(data, freeRam);
+                data.resize(30);
+                return DlpResponse(function, 0, {{0x20, data}});
+            }
             case dlpReadUserInfo: {
                 Bytes data;
                 put32(data, userId);
@@ -141,8 +161,9 @@ class PalmSimulator {
                 if (index >= all.size()) return DlpResponse(function, dlpErrNotFound, {});
                 const auto& database = all[index];
                 Bytes data{0, uint8_t(index), 0, 1, uint8_t(44 + database.size() + 1), 0, 0, 8};
-                put32(data, 0x44415441);  // DATA
-                put32(data, 0x54455354);  // TEST
+                if (application) data[7] |= dbResource;
+                put32(data, application ? FourCc("appl") : FourCc("DATA"));
+                put32(data, memo ? FourCc("memo") : FourCc("TEST"));
                 data.resize(4 + 14);
                 put32(data, modification);
                 data.resize(4 + 43);
@@ -158,7 +179,46 @@ class PalmSimulator {
                     return DlpResponse(function, dlpErrNotFound, {});
                 return DlpResponse(function, 0, {{0x20, {1}}});
             }
-            case dlpReadOpenDBInfo: return DlpResponse(function, 0, {{0x20, {0, 0}}});
+            case dlpCreateDB: {
+                const auto& data = args.at(0).data;
+                if (restoring) databases.emplace_back(data.begin() + 14, data.end() - 1);
+                return DlpResponse(function, 0, {{0x20, {1}}});
+            }
+            case dlpWriteRecord: {
+                if (memo && !restoring) {
+                    writtenMemo = raw(args.at(0).data).mid(8);
+                    return DlpResponse(function, 0, {{0x20, {0,0,0,1}}});
+                }
+                if (!restoring) return DlpResponse(function, 0, {});
+                const auto& data = args.at(0).data;
+                if (data.size() != 8 + 0x7bcc || data[5] != recordCount + 1 ||
+                    !std::all_of(data.begin() + 8, data.end(), [](auto b) { return b == 0x55; }))
+                    return DlpResponse(function, dlpErrSize, {});
+                Bytes uid;
+                put32(uid, ++recordCount);
+                return DlpResponse(function, 0, {{0x20, uid}});
+            }
+            case dlpReadOpenDBInfo:
+                return DlpResponse(function, 0, {{0x20, {uint8_t(recordCount >> 8), uint8_t(recordCount)}}});
+            case dlpReadResource:
+                return DlpResponse(function, 0, {{0x20, {'c','o','d','e',0,1,0,0,0,2,0x4e,0x75}}});
+            case dlpReadRecord: {
+                // The TX stopped replying at index 86 after two 31,710-byte DLP replies.
+                const int index = get16(message, 6);
+                if (index >= recordCount) return DlpResponse(function, dlpErrNotFound, {});
+                if (memo && index == stallAtRecord) return DlpResponse(function, dlpErrNotFound, {});
+                if (memo) return DlpResponse(function, 0, {{0x20, {0,0,0,uint8_t(index + 1),0,uint8_t(index),
+                                                                   0,5,0,0,'K','e','e','p',0}}});
+                if (index == stallAtRecord) {
+                    held = true;
+                    return {};
+                }
+                Bytes data;
+                put32(data, index + 1);
+                data.insert(data.end(), {uint8_t(index >> 8), uint8_t(index), 0x7b, 0xcc, 0, 0});
+                data.resize(10 + 0x7bcc, 0x55);
+                return DlpResponse(function, 0, {{0x20, data}});
+            }
             case dlpReadAppBlock:
             case dlpReadSortBlock: return DlpResponse(function, dlpErrNotFound, {});
             case dlpEndOfSync:

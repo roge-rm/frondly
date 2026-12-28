@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Frondly VERSION 0.7.0 LANGUAGES C CXX)
+project(Frondly VERSION 0.8.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,18 +16,25 @@ endif()
 
 find_package(Git REQUIRED)
 find_package(Threads REQUIRED)
-find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Network Xml OPTIONAL_COMPONENTS SerialPort)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Network Xml OPTIONAL_COMPONENTS SerialPort Multimedia)
 
 # Apply the desktop changes to build copies so the fetched Frond tree stays usable as-is.
 set(adapted "${CMAKE_CURRENT_BINARY_DIR}/frond-adapted")
 set(adaptation_patch "${CMAKE_CURRENT_SOURCE_DIR}/cmake/frondly.patch")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${adaptation_patch}")
 foreach(source IN ITEMS
+        "${frond_desktop}/SyncFiles.cpp"
         "${frond_desktop}/SyncWindow.cpp"
         "${frond_desktop}/SyncWindow.h"
         "${frond_desktop}/InstallerRunner.cpp"
         "${frond_sync}/ActiveSync.cpp"
+        "${frond_sync}/ActiveSyncFiles.cpp"
         "${frond_sync}/HotSync.cpp"
+        "${frond_sync}/AirSync.cpp"
+        "${frond_sync}/PocketOutlookRecord.cpp"
+        "${frond_sync}/PocketOutlookSync.cpp"
+        "${frond_sync}/PimSync.cpp"
+        "${frond_sync}/SyncManager.cpp"
         "${frond_sync}/Link.cpp"
         "${frond_sync}/PalmConduit.cpp"
         "${frond_sync}/PalmConduitProcess.h")
@@ -44,32 +51,38 @@ if(NOT patch_result EQUAL 0)
 endif()
 
 add_library(frond-sync STATIC
+    src/SyncRules.cpp
+    src/Rescue.cpp
+    src/Storage.cpp src/PalmStorage.cpp
+    src/Recovery.cpp
+    src/PalmRestore.cpp
+    src/PortableProfile.cpp
     "${adapted}/Link.cpp"
     "${frond_common}/zip/miniz.c"
     "${adapted}/ActiveSync.cpp"
-    "${frond_sync}/ActiveSyncFiles.cpp"
+    "${adapted}/ActiveSyncFiles.cpp"
     "${frond_sync}/ActiveSyncPartnership.cpp"
-    "${frond_sync}/AirSync.cpp"
+    "${adapted}/AirSync.cpp"
     "${frond_sync}/Dlp.cpp"
     "${adapted}/HotSync.cpp"
     "${frond_sync}/InstallerFiles.cpp"
     "${adapted}/PalmConduit.cpp"
     "${frond_sync}/PalmDb.cpp"
     "${frond_sync}/PimRecord.cpp"
-    "${frond_sync}/PimSync.cpp"
+    "${adapted}/PimSync.cpp"
     "${frond_sync}/PocketOutlookNote.cpp"
-    "${frond_sync}/PocketOutlookRecord.cpp"
-    "${frond_sync}/PocketOutlookSync.cpp"
+    "${adapted}/PocketOutlookRecord.cpp"
+    "${adapted}/PocketOutlookSync.cpp"
     "${frond_sync}/PwiNote.cpp"
     "${frond_sync}/Rra.cpp"
     "${frond_sync}/SqliteBuild.c"
-    "${frond_sync}/SyncManager.cpp"
+    "${adapted}/SyncManager.cpp"
     "${frond_sync}/SyncStore.cpp"
     "${frond_sync}/SynceRapi.c"
     "${frond_sync}/Wbxml.cpp"
 )
 target_include_directories(frond-sync PUBLIC "${frond_common}" PRIVATE "${frond_sync}" src)
-target_link_libraries(frond-sync PRIVATE Threads::Threads)
+target_link_libraries(frond-sync PRIVATE Threads::Threads Qt6::Core)
 
 # Pocket PCs and Windows Mobile on a USB cable.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -91,10 +104,23 @@ add_library(frondly-pim STATIC src/pim/PimContactSlots.cpp src/pim/PimDesktopSyn
 target_include_directories(frondly-pim PUBLIC src)
 target_link_libraries(frondly-pim PUBLIC frond-sync Qt6::Core)
 include(cmake/PimProviders.cmake)
+if(WIN32 OR APPLE)
+    if(WIN32)
+        target_sources(frondly-pim PRIVATE src/pim/native/Outlook.cpp)
+        target_link_libraries(frondly-pim PRIVATE ole32 oleaut32 uuid)
+    else()
+        enable_language(OBJCXX)
+        set_target_properties(frondly-pim PROPERTIES OBJCXX_STANDARD 17)
+        target_sources(frondly-pim PRIVATE src/pim/native/Apple.mm)
+        set_source_files_properties(src/pim/native/Apple.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        target_link_libraries(frondly-pim PRIVATE "-framework Contacts" "-framework EventKit" "-framework Foundation")
+    endif()
+endif()
 
 qt_add_executable(frondly WIN32 MACOSX_BUNDLE
     src/main.cpp
-    src/AppWindow.cpp
+    src/BackupPolicy.cpp
+    src/AppWindow.cpp src/LegacyImport.cpp src/LegacyWizard.cpp src/RulesWindow.cpp src/StorageWindow.cpp src/BackupBrowser.cpp src/NotePreview.cpp src/NoteViewer.cpp src/PalmExtras.cpp
     src/Theme.cpp
     src/DeviceSetup.cpp
     src/DeviceConnection.cpp
@@ -109,7 +135,7 @@ qt_add_executable(frondly WIN32 MACOSX_BUNDLE
     "${adapted}/InstallerRunner.cpp"
     "${adapted}/SyncWindow.cpp"
     "${adapted}/SyncWindow.h"
-    "${frond_desktop}/SyncFiles.cpp"
+    "${adapted}/SyncFiles.cpp"
 )
 set_target_properties(frondly PROPERTIES
     AUTOMOC ON
@@ -136,10 +162,18 @@ if(TARGET Qt6::SerialPort)
 else()
     message(STATUS "Qt Serial Port is unavailable. Building with network connections.")
 endif()
+if(APPLE)
+    set_target_properties(frondly PROPERTIES MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/Info.plist.in")
+endif()
+function(frondly_windows_target target)
+    target_sources(${target} PRIVATE packaging/windows/frondly.rc)
+    target_include_directories(${target} PRIVATE packaging/windows)
+    target_link_options(${target} PRIVATE -Wl,--wrap=rename)
+endfunction()
 if(MINGW)
     target_include_directories(frond-sync BEFORE PRIVATE "${frond_common}/winshim")
     target_compile_definitions(frond-sync PRIVATE _FILE_OFFSET_BITS=64)
-    target_link_options(frondly PRIVATE -Wl,--wrap=rename)
+    frondly_windows_target(frondly)
     target_link_libraries(frondly PRIVATE msi)
 endif()
 
@@ -181,6 +215,20 @@ install(FILES
 option(FRONDLY_TEST_CONNECTION "Build the focused connection regression test" OFF)
 if(FRONDLY_TEST_CONNECTION)
     enable_testing()
+    add_executable(test-legacy tests/LegacyTest.cpp src/LegacyImport.cpp "${adapted}/SyncFiles.cpp")
+    target_include_directories(test-legacy PRIVATE "${frond_desktop}")
+    add_executable(test-portable tests/PortableProfileTest.cpp)
+    add_executable(test-storage tests/StorageTest.cpp src/StorageWindow.cpp)
+    add_executable(test-notes tests/NotePreviewTest.cpp src/NotePreview.cpp src/PalmExtras.cpp)
+    add_executable(test-policy tests/BackupPolicyTest.cpp src/BackupPolicy.cpp)
+    foreach(test IN ITEMS test-legacy test-storage test-portable test-policy test-notes)
+        target_include_directories(${test} PRIVATE src)
+        target_link_libraries(${test} PRIVATE frond-sync Qt6::Widgets)
+        if(MINGW)
+            target_link_options(${test} PRIVATE -Wl,--wrap=rename)
+        endif()
+        add_test(NAME ${test} COMMAND ${test})
+    endforeach()
     add_executable(test-connection tests/DeviceConnectionTest.cpp src/DeviceConnection.cpp src/PalmUsb.cpp src/PocketPc.cpp src/DeviceConnection.h)
     set_target_properties(test-connection PROPERTIES AUTOMOC ON)
     target_include_directories(test-connection PRIVATE src)
@@ -193,7 +241,12 @@ if(FRONDLY_TEST_CONNECTION)
         target_link_options(test-connection PRIVATE -Wl,--wrap=rename)
     endif()
     add_test(NAME device-connection COMMAND test-connection)
-    # Both HotSync tests listen on the same port.
+    add_test(NAME device-storage COMMAND test-connection --storage)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test(NAME device-ir COMMAND test-connection --ir)
+        set_tests_properties(device-ir device-storage PROPERTIES RESOURCE_LOCK hotsync-port)
+    endif()
+    # Tests sharing the HotSync port must take turns.
     set_property(TEST device-connection APPEND PROPERTY RESOURCE_LOCK hotsync-port)
     add_executable(test-devices tests/DeviceSetupTest.cpp src/DeviceSetup.cpp src/DeviceConnection.cpp src/PalmUsb.cpp src/PocketPc.cpp src/DeviceConnection.h)
     set_target_properties(test-devices PROPERTIES AUTOMOC ON)
@@ -264,11 +317,11 @@ if(FRONDLY_TEST_PIM)
         target_link_libraries(test-sources-page PRIVATE frondly-pim Qt6::Widgets Qt6::Network)
         add_test(NAME sources-page COMMAND test-sources-page)
         set_tests_properties(sources-page PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen TIMEOUT 300)
-        add_executable(test-app-window tests/AppWindowTest.cpp src/AppWindow.cpp src/Theme.cpp src/DeviceSetup.cpp
+        add_executable(test-app-window tests/AppWindowTest.cpp src/BackupPolicy.cpp src/AppWindow.cpp src/LegacyImport.cpp src/LegacyWizard.cpp src/RulesWindow.cpp src/StorageWindow.cpp src/BackupBrowser.cpp src/NotePreview.cpp src/NoteViewer.cpp src/PalmExtras.cpp src/Theme.cpp src/DeviceSetup.cpp
             src/DeviceConnection.cpp src/PalmUsb.cpp src/PocketPc.cpp src/DeviceConnection.h src/pim/PimSourcesPage.cpp
             src/onenote/ConnectedHandheld.cpp src/onenote/OneNoteCodec.cpp src/onenote/OneNotePage.cpp
             src/onenote/OneNoteSync.cpp "${adapted}/InstallerRunner.cpp"
-            "${adapted}/SyncWindow.cpp" "${adapted}/SyncWindow.h" "${frond_desktop}/SyncFiles.cpp")
+            "${adapted}/SyncWindow.cpp" "${adapted}/SyncWindow.h" "${adapted}/SyncFiles.cpp")
         set_target_properties(test-app-window PROPERTIES AUTOMOC ON)
         target_compile_definitions(test-app-window PRIVATE FRONDLY_STANDALONE)
         target_include_directories(test-app-window PRIVATE src "${adapted}" "${frond_desktop}")
@@ -286,8 +339,10 @@ if(FRONDLY_TEST_PIM)
             target_link_libraries(test-app-window PRIVATE msi)
         endif()
         add_test(NAME app-window COMMAND test-app-window)
+        add_test(NAME app-recovery COMMAND test-app-window --legacy)
+        add_test(NAME app-rules COMMAND test-app-window --rules)
         # Most of its time goes to flushing hundreds of small databases to the disk, minutes on a busy one.
-        set_tests_properties(app-window PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen TIMEOUT 600 RESOURCE_LOCK hotsync-port)
+        set_tests_properties(app-window app-recovery app-rules PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen TIMEOUT 600 RESOURCE_LOCK hotsync-port)
     endif()
     if(FRONDLY_PIM_GOOGLE AND TARGET PkgConfig::FRONDLY_ICAL)
         add_executable(test-google-pim tests/GooglePimTest.cpp)
@@ -295,3 +350,42 @@ if(FRONDLY_TEST_PIM)
         add_test(NAME google-pim COMMAND test-google-pim)
     endif()
 endif()
+
+if(TARGET Qt6::Multimedia)
+    foreach(viewer IN ITEMS frondly test-app-window test-notes)
+        if(TARGET ${viewer})
+            target_link_libraries(${viewer} PRIVATE Qt6::Multimedia)
+        endif()
+    endforeach()
+endif()
+
+option(FRONDLY_TEST_HOST "Build the desktop host checks" OFF)
+if(FRONDLY_TEST_HOST)
+    enable_testing()
+    add_executable(test-host tests/HostTest.cpp)
+    target_link_libraries(test-host PRIVATE frondly-pim Qt6::Network)
+    if(TARGET Qt6::SerialPort)
+        target_link_libraries(test-host PRIVATE Qt6::SerialPort)
+    endif()
+    add_executable(test-migration tests/PortableProfileTest.cpp)
+    target_link_libraries(test-migration PRIVATE frondly-pim)
+    foreach(target IN ITEMS test-host test-migration)
+        if(MINGW)
+            frondly_windows_target(${target})
+        endif()
+        add_test(NAME ${target} COMMAND ${target})
+    endforeach()
+endif()
+
+add_library(frondly-pollen STATIC src/PollenLink.cpp)
+target_include_directories(frondly-pollen PRIVATE "${frond_common}" "${frond_sync}")
+target_link_libraries(frondly-pollen PRIVATE Qt6::Network)
+if(TARGET Qt6::SerialPort)
+    target_compile_definitions(frondly-pollen PRIVATE FRONDLY_SERIAL)
+    target_link_libraries(frondly-pollen PRIVATE Qt6::SerialPort)
+endif()
+foreach(client IN ITEMS frondly test-devices test-connection test-app-window test-conduits)
+    if(TARGET ${client})
+        target_link_libraries(${client} PRIVATE frondly-pollen)
+    endif()
+endforeach()

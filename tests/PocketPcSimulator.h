@@ -28,6 +28,8 @@
 class PocketPcSimulator {
  public:
     // Set before the port opens.
+    QByteArray platformName{"PocketPC"}, modelName{"Made Up 1000"};
+    uint8_t ceMajor{4}, ceMinor{20};
     QByteArray guid{QByteArray(16, '\xcd')}, name{"Sam"};
     std::atomic<bool> refuse990{false};  // as after a link that was cut
     std::atomic<bool> silent{false};     // never sends CLIENT
@@ -48,6 +50,15 @@ class PocketPcSimulator {
     std::atomic<bool> noTasks{false};      // doesn't offer them
     // How replication numbers them here.
     enum Type : uint32_t { appointments = 0x2711, contacts = 0x2712, tasks = 0x2713, notes = 0x2714 };
+
+    struct Operation {
+        enum Channel { rapiCall, replication, recordWrite } channel;
+        uint32_t code;
+    };
+    QList<Operation> operations() {
+        std::lock_guard lock(mutex);
+        return history;
+    }
 
     PocketPcSimulator() { worker = std::thread([this] { run(); }); }
     ~PocketPcSimulator() {
@@ -445,6 +456,7 @@ class PocketPcSimulator {
             if (command.in.size() < 4 + qsizetype(size)) return;
             const auto data = command.in.mid(4, size);
             command.in.remove(0, 4 + size);
+            history.append(Operation{Operation::replication, code});
             if (code == 0x6f) {
                 const auto types = offered();
                 auto reply = words({code, 0, 0, 0, 0, 0, 0, 0, uint32_t(types.size())});
@@ -509,6 +521,7 @@ class PocketPcSimulator {
             outlook[type][id] = type == notes ? storedNote(sent) : merged(outlook[type].value(id), sent);
             records.in.remove(0, whole);
             ++recordWrites;
+            history.append(Operation{Operation::recordWrite, type});
             say(0x65, words({type, asked, id, 0}));
         }
     }
@@ -520,9 +533,9 @@ class PocketPcSimulator {
     }
     // Its version, processor, partners (none), name, platform and model.
     QByteArray information() const {
-        const auto label = wide(name), platform = wide("PocketPC"), model = wide("Made Up 1000");
+        const auto label = wide(name), platform = wide(platformName), model = wide(modelName);
         const auto start = uint32_t(36);
-        const auto record = QByteArray::fromHex("0100000004140000") + words({0, 2577, 0, 0, start, start + uint32_t(label.size()),
+        const auto record = words({1, uint32_t(ceMajor) | uint32_t(ceMinor) << 8}) + words({0, 2577, 0, 0, start, start + uint32_t(label.size()),
                                 start + uint32_t(label.size() + platform.size())}) + label + platform + model;
         return words({uint32_t(record.size())}) + record;
     }
@@ -555,6 +568,7 @@ class PocketPcSimulator {
             const auto call = get32(rapi.in, 4);
             const auto body = rapi.in.mid(8, size - 4);
             rapi.in.remove(0, 4 + size);
+            history.append(Operation{Operation::rapiCall, call});
             const auto reply = words({0}) + answer(call, body);
             if (master < 0) return;
             rapi.out += words({uint32_t(reply.size())}) + reply;
@@ -650,6 +664,7 @@ class PocketPcSimulator {
         }
     }
 
+    QList<Operation> history;
     std::mutex mutex;
     std::atomic<bool> ending{false};
     int master{-1};

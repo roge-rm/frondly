@@ -352,6 +352,37 @@ QByteArray header(const HttpRequest& request, const QByteArray& name)
     return {};
 }
 
+void interruptedCalendar()
+{
+    int status = 401;
+    auto attached = event("files", "Receipts");
+    attached["attachments"] = QJsonArray{QJsonObject{{"title","Invoice"}}};
+    auto send = [&](const HttpRequest& request) -> HttpReply {
+        CHECK(request.method == "GET");
+        if (request.url.host() == "openidconnect.googleapis.com") return reply(200, {{"sub","one"}});
+        if (request.url.path().endsWith("/calendarList"))
+            return reply(200, {{"items", QJsonArray{QJsonObject{{"id","mine"},{"accessRole","owner"}}}}});
+        if (!QUrlQuery(request.url).hasQueryItem("pageToken"))
+            return reply(200, {{"items", QJsonArray{attached}}, {"nextPageToken", "second"}});
+        if (status != 200) return reply(status, {});
+        return reply(200, {{"items", QJsonArray{event("last","Last")}}});
+    };
+    for (auto expected : {Status::unauthorized, Status::unavailable, Status::ok}) {
+        auto provider = makeGoogleProvider("fixture", PimKind::calendar, send);
+        QString account;
+        QList<Collection> collections;
+        CHECK(provider->collections(account, collections).status == Status::ok && collections.size() == 1);
+        Snapshot snapshot;
+        CHECK(provider->snapshot(collections.first(), snapshot).status == expected);
+        if (status == 200) {
+            CHECK(snapshot.complete && snapshot.records.size() == 2);
+            CHECK(!snapshot.records.first().supported && snapshot.records.first().problem.contains("attachments"));
+            CHECK(snapshot.records.first().record.fields.at("summary") == "Receipts");
+        } else CHECK(!snapshot.complete && snapshot.records.isEmpty());
+        status = status == 401 ? 429 : 200;
+    }
+}
+
 void repeats()
 {
     auto native = event("repeat", "Initial");
@@ -637,30 +668,31 @@ void fallBackOverlap()
     }
 }
 
-void oauth()
+void oauth(bool microsoft)
 {
-    const auto scopes = google::scopes(PimKind::contacts);
+    const auto scopes = microsoft ? QStringList{"User.Read", "Contacts.Read"} : google::scopes(PimKind::contacts);
+    int lifetime = 3600;
     QString expectedChallenge;
     QString returnedRedirect;
     const auto send = [&](const HttpRequest& request) {
-        CHECK(request.url == QUrl("https://oauth2.googleapis.com/token"));
+        CHECK(request.url == QUrl(microsoft ? "https://login.microsoftonline.com/common/oauth2/v2.0/token" : "https://oauth2.googleapis.com/token"));
         CHECK(request.method == "POST");
         const QUrlQuery body(QString::fromLatin1(request.body));
         CHECK(body.queryItemValue("code") == "fake-google-code");
-        CHECK(body.queryItemValue("client_secret") == "test-secret");
+        CHECK(microsoft ? !body.hasQueryItem("client_secret") : body.queryItemValue("client_secret") == "test-secret");
         CHECK(body.queryItemValue("redirect_uri", QUrl::FullyDecoded) == returnedRedirect);
         const auto verifier = body.queryItemValue("code_verifier").toLatin1();
         CHECK(verifier.size() >= 43);
         CHECK(QString::fromLatin1(QCryptographicHash::hash(verifier, QCryptographicHash::Sha256).toBase64(
             QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals)) == expectedChallenge);
         return reply(200, {{"access_token", "ephemeral-test-token"}, {"token_type", "Bearer"},
-                           {"expires_in", 3600}, {"scope", scopes.join(' ')}});
+                           {"expires_in", lifetime}, {"scope", scopes.join(' ')}});
     };
     enum { allowed, refused, gone } answer = allowed;
     QByteArray page;
     bool closed = false;
     const auto browser = [&](const QUrl& url) {
-        CHECK(url.host() == "accounts.google.com");
+        CHECK(url.host() == (microsoft ? "login.microsoftonline.com" : "accounts.google.com"));
         const QUrlQuery query(url);
         CHECK(query.queryItemValue("code_challenge_method") == "S256");
         CHECK(query.queryItemValue("scope", QUrl::FullyDecoded) == scopes.join(' '));
@@ -668,13 +700,13 @@ void oauth()
         expectedChallenge = query.queryItemValue("code_challenge");
         const auto state = query.queryItemValue("state");
         const QUrl redirect(returnedRedirect);
-        CHECK(redirect.host() == "127.0.0.1" && redirect.port() > 0);
+        CHECK(redirect.host() == (microsoft ? "localhost" : "127.0.0.1") && redirect.port() > 0);
         const auto callback = [&, redirect, state](const QString& suppliedState) {
             auto* socket = new QTcpSocket(QCoreApplication::instance());
             QObject::connect(socket, &QTcpSocket::connected, socket, [&, socket, redirect, suppliedState] {
                 socket->write("GET /oauth2callback?state=" + suppliedState.toLatin1() +
                     (answer == allowed ? "&code=fake-google-code" : "&error=access_denied") + " HTTP/1.1\r\n"
-                    "Host: 127.0.0.1:" + QByteArray::number(redirect.port()) + "\r\n\r\n");
+                    "Host: " + redirect.authority().toLatin1() + "\r\n\r\n");
                 if (answer != gone) return;
                 socket->flush();
                 socket->abort();
@@ -692,21 +724,23 @@ void oauth()
         QTimer::singleShot(40, QCoreApplication::instance(), [callback, state] { callback(state); });
         return true;
     };
-    const google::OAuthClient client{"test-id.apps.googleusercontent.com", "test-secret"};
+    const google::OAuthClient client{"test-id.apps.googleusercontent.com", "test-secret", microsoft};
     google::Session session;
-    for (const auto how : {allowed, refused, gone}) {
+    for (const auto& [how, seconds] : {std::pair{allowed, 3600}, {refused, 3600}, {gone, 3600}, {allowed, 1}}) {
+        lifetime = seconds;
+        const bool valid = how == allowed && lifetime > 1;
         answer = how;
         page.clear();
         closed = false;
         CHECK(google::authorize(client, PimKind::contacts, browser, session, send, 30000).status ==
-              (how == allowed ? Status::ok : Status::unauthorized));
-        CHECK(session.token == (how == allowed ? "ephemeral-test-token" : ""));
+              (valid ? Status::ok : Status::unauthorized));
+        CHECK(session.token == (valid ? "ephemeral-test-token" : ""));
         // The whole page is on its way by now, though nothing here has run the browser since.
         QElapsedTimer waited;
         waited.start();
         while (!closed && waited.elapsed() < 30000) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
         CHECK(closed);
-        if (how != gone) CHECK(page.startsWith("HTTP/1.1 200 OK\r\n") && page.endsWith("\r\n\r\nReturn to Frondly to finish Google sign-in."));
+        if (how != gone) CHECK(page.startsWith("HTTP/1.1 200 OK\r\n") && page.endsWith("\r\n\r\nReturn to Frondly to finish sign-in."));
     }
     CHECK(google::authorize(client, PimKind::contacts, [](const QUrl&) { return true; }, session, send, 20)
         .status == Status::unauthorized && session.token.isEmpty());
@@ -728,11 +762,13 @@ int main(int argc, char** argv)
     preserveAddresses();
     contactSlots();
     refusedCreate();
+    interruptedCalendar();
     repeats();
     calendar();
     discardedContact();
     cancelledEvent();
     failedRetryRead();
     fallBackOverlap();
-    oauth();
+    oauth(false);
+    oauth(true);
 }

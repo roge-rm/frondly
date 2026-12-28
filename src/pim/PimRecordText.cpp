@@ -51,14 +51,14 @@ std::vector<Row> rows(PimKind kind) {
             return result;
         }
         case PimKind::calendar:
-            return {{"summary", editorText("Summary")}, {"date", tr("Date")}, {"startTime", tr("Start")}, {"endTime", tr("End")},
+            return {{"summary", editorText("Summary")}, {"date", tr("Date")}, {"startTime", tr("Start")}, {"endDate", tr("End date")}, {"endTime", tr("End")},
                     {"location", editorText("Location")}, {"alarmAdvance", tr("Reminder")}, {"repeatType", tr("Repeats")},
                     {"repeatInterval", tr("Repeat interval")}, {"repeatOn", tr("Repeats on")},
                     {"repeatWeekStart", tr("Week starts on")}, {"repeatUntil", tr("Repeats until")},
                     {"repeatOccurrences", tr("Number of repeats")}, {"exceptions", tr("Dates left out")},
                     {"note", editorText("Note")}};
         case PimKind::tasks:
-            return {{"summary", editorText("Summary")}, {"dueDate", tr("Due")}, {"priority", editorText("Priority")},
+            return {{"summary", editorText("Summary")}, {"dueDate", tr("Due")}, {"dueTime", tr("Due time")}, {"priority", editorText("Priority")},
                     {"complete", editorText("Completed")}, {"completionDate", tr("Completed on")},
                     {"alarmTime", tr("Reminder time")}, {"alarmDays", tr("Reminder days before")},
                     {"repeatStart", tr("Repeats from")}, {"repeatType", tr("Repeats")}, {"repeatInterval", tr("Repeat interval")},

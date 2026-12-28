@@ -50,6 +50,9 @@ private:
     QWidget* socketRow{};
     QPushButton* refresh{};
     QPushButton* sync{};
+    QPushButton* exportNote{};
+    quint64 sourceGeneration{};
+    QMap<quint32, QByteArray> originals;
     QPushButton* conflicts{};
     QPushButton* interrupted{};
     QThread* worker{};

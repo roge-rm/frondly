@@ -68,9 +68,9 @@
 +#else
  #include "SessionStore.h"
 +#endif
- 
+
  using namespace frondSync;
- 
+
 @@ -52,9 +57,11 @@
  const std::array<const char*, 4> kindNames{
      QT_TRANSLATE_NOOP("SyncWindow", "Contacts"), QT_TRANSLATE_NOOP("SyncWindow", "Calendar"),
@@ -80,21 +80,112 @@
      QT_TRANSLATE_NOOP("SyncWindow", "Synchronise"), QT_TRANSLATE_NOOP("SyncWindow", "Profile overwrites device"),
      QT_TRANSLATE_NOOP("SyncWindow", "Device overwrites profile"), QT_TRANSLATE_NOOP("SyncWindow", "Skip")};
 +#endif
- 
+
  QString kindName(PimKind kind) { return QCoreApplication::translate("SyncWindow", kindNames[size_t(kind)]); }
- 
-@@ -304,6 +311,7 @@
- 
+
+@@ -174,9 +181,9 @@
+         }
+         case PimKind::calendar:
+             return {{"summary", tr("Summary")}, {"date", tr("Date (YYYY-MM-DD)")}, {"startTime", tr("Start (HH:MM)")},
+-                    {"endTime", tr("End (HH:MM)")}, {"location", tr("Location")}, {"note", tr("Note"), true}};
++                    {"endDate", tr("End date (YYYY-MM-DD)")}, {"endTime", tr("End (HH:MM)")}, {"location", tr("Location")}, {"note", tr("Note"), true}};
+         case PimKind::tasks:
+-            return {{"summary", tr("Summary")}, {"dueDate", tr("Due (YYYY-MM-DD)")}, {"priority", tr("Priority")},
++            return {{"summary", tr("Summary")}, {"dueDate", tr("Due (YYYY-MM-DD)")}, {"dueTime", tr("Due time (HH:MM)")}, {"priority", tr("Priority")},
+                     {"completionDate", tr("Completed on (YYYY-MM-DD)")}, {"note", tr("Note"), true}};
+         case PimKind::memos: return {{"text", tr("Text"), true}};
+     }
+@@ -236,6 +243,17 @@
+                 fields.push_back({f.key, [input] { return input->text(); }});
+             }
+         }
++        for (auto& f : fields) f.initial = f.value();
++        for (const auto& [key, value] : record.fields) {
++            if (key == "complete" || value.empty() || std::any_of(fields.begin(), fields.end(),
++                    [&](const auto& f) { return f.key.toStdString() == key; })) continue;
++            auto* detail = new QLineEdit(content);
++            detail->setReadOnly(true);
++            detail->setText(value.size() > 512 ? tr("%1 bytes").arg(value.size()) : text(value));
++            form->addRow(text(key), detail);
++        }
++        for (const auto& [key, bytes] : record.extras)
++            form->addRow(text(key), new QLabel(tr("%1 bytes").arg(bytes.size()), content));
+         scroll->setWidget(content);
+         layout->addWidget(scroll, 1);
+         auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, this);
+@@ -250,12 +268,13 @@
+  private:
+     void save() {
+         auto fresh = record;
+-        fresh.category = category->text().trimmed().toStdString();
++        if (category->isModified()) fresh.category = category->text().trimmed().toStdString();
+         fresh.secret = secret->isChecked();
+         fresh.archived = archived->isChecked();
+-        if (complete) fresh.fields["complete"] = complete->isChecked() ? "1" : "0";
++        if (complete && complete->isChecked() != (field(record, "complete") == "1")) fresh.fields["complete"] = complete->isChecked() ? "1" : "0";
+         for (const auto& f : fields) {
+             const auto value = f.value();
++            if (value == f.initial) continue;
+             const auto key = f.key.toStdString();
+             if (!value.isEmpty()) fresh.fields[key] = value.toStdString();
+             else if (!field(record, f.key).isEmpty()) fresh.fields.erase(key);
+@@ -266,23 +285,28 @@
+         }
+         if (fresh.kind == PimKind::calendar) {
+             const auto start = field(fresh, "startTime"), end = field(fresh, "endTime");
+-            if (start.isEmpty() != end.isEmpty() || (!start.isEmpty() && end < start)) {
++            const auto day = field(fresh, "date"), last = field(fresh, "endDate");
++            if (start.isEmpty() != end.isEmpty() || (!last.isEmpty() && (last < day || start.isEmpty())) ||
++                ((last.isEmpty() || last == day) && end < start)) {
+                 showError(this, tr("Enter both times in order, or leave both empty for an all-day event."));
+                 return;
+             }
++            if (last == day) fresh.fields.erase("endDate");
++        } else if (fresh.kind == PimKind::tasks && !field(fresh, "dueTime").isEmpty() && field(fresh, "dueDate").isEmpty()) {
++            showError(this, tr("Enter a due date for this time."));
++            return;
+         }
+-        // Check the same date, time and value rules used on the wire. Unicode text is allowed in the profile.
+         for (const auto& [key, value] : fresh.fields) {
+             auto view = text(value);
+-            if (view.isEmpty()) continue;
++            if (view.isEmpty() || (record.fields.count(key) && record.fields.at(key) == value)) continue;
+             const auto name = text(key);
+-            if (name == "date" || name == "birthday" || name == "dueDate" || name == "completionDate") {
++            if (name == "date" || name == "endDate" || name == "birthday" || name == "dueDate" || name == "completionDate") {
+                 const auto date = QDate::fromString(view, "yyyy-MM-dd");
+-                if (!date.isValid() || date.year() < 1904 || date.year() > 2031) {
+-                    showError(this, tr("Enter a date between 1904 and 2031 as YYYY-MM-DD."));
++                if (!date.isValid()) {
++                    showError(this, tr("Enter a date as YYYY-MM-DD."));
+                     return;
+                 }
+-            } else if ((name == "startTime" || name == "endTime") && !QTime::fromString(view, "HH:mm").isValid()) {
++            } else if ((name == "startTime" || name == "endTime" || name == "dueTime") && !QTime::fromString(view, "HH:mm").isValid()) {
+                 showError(this, tr("Enter a time as HH:MM."));
+                 return;
+             } else if (name == "priority") {
+@@ -295,7 +319,7 @@
+         accept();
+     }
+
+-    struct FieldInput { QByteArray key; std::function<QString()> value; };
++    struct FieldInput { QByteArray key; std::function<QString()> value; QString initial{}; };
+     std::vector<FieldInput> fields;
+     QLineEdit* category;
+     QCheckBox *secret, *archived, *complete{nullptr};
+@@ -304,6 +328,7 @@
+
  namespace frondDesktopSync {
- 
+
 +#ifndef FRONDLY_STANDALONE
  Protocol protocol(frondFirmware::Device device) {
      if (device == frondFirmware::Device::automatic) return Protocol::none;
      if (int(device) == deviceTypeRx1950 || int(device) == deviceTypeIpaq210 ||
-@@ -367,13 +375,21 @@
+@@ -367,13 +392,21 @@
      return id;
  }
- 
+
 +#endif
 +
  bool openLibrary(SyncLibrary& library, QString& error) {
@@ -109,18 +200,18 @@
      error = text(problem);
      return false;
  }
- 
+
 +#ifndef FRONDLY_STANDALONE
  bool editMachine(QWidget* parent, const QString& id, Protocol protocol, bool networkHotSync, bool hasContacts, bool machineTransport) {
      if (id.isEmpty()) return false;
      SyncLibrary library;
-@@ -567,15 +583,27 @@
+@@ -567,15 +600,27 @@
      });
      return dialog.exec() == QDialog::Accepted;
  }
 +#endif
  }  // namespace frondDesktopSync
- 
+
  SyncWindow::SyncWindow(QWidget* parent) : QDialog(parent) {
 +#ifndef FRONDLY_STANDALONE
      setAttribute(Qt::WA_DeleteOnClose);
@@ -142,10 +233,10 @@
      auto* label = new QLabel(tr("&Profile"), this);
      profileRow->addWidget(label);
      profiles = new QComboBox(this);
-@@ -687,9 +715,14 @@
+@@ -687,9 +732,14 @@
          }
      });
- 
+
 +#ifdef FRONDLY_STANDALONE
 +    tabs->tabBar()->hide();
 +    recordKind->hide();
@@ -157,10 +248,10 @@
      connect(profiles, &QComboBox::currentIndexChanged, this, &SyncWindow::changeProfile);
      connect(recordKind, &QComboBox::currentIndexChanged, this, &SyncWindow::showRecords);
      connect(showPrivate, &QCheckBox::toggled, this, &SyncWindow::showRecords);
-@@ -732,6 +765,25 @@
- 
+@@ -732,6 +782,25 @@
+
  PimKind SyncWindow::kind() const { return PimKind(recordKind->currentIndex()); }
- 
+
 +QString SyncWindow::selectedProfile() const {
 +    return profiles->currentText();
 +}
@@ -183,15 +274,15 @@
  void SyncWindow::refresh() {
      QString problem;
      if (library.Root().empty() && !frondDesktopSync::openLibrary(library, problem)) {
-@@ -784,6 +836,7 @@
+@@ -784,6 +853,7 @@
      showRecoveryCopies();
      showQueue();
      showLog();
 +    emit profileChanged();
  }
- 
+
  void SyncWindow::nameProfile(bool editing) {
-@@ -1014,7 +1067,11 @@
+@@ -1014,7 +1084,11 @@
      const auto count = profile.QueueRestore(source, keys[target->currentIndex()], error);
      if (count <= 0) return showError(this, error.empty() ? tr("No backups to restore.") : text(error));
      showQueue();
@@ -201,9 +292,9 @@
      tabs->setCurrentIndex(2);
 +#endif
  }
- 
+
  void SyncWindow::showQueue() {
-@@ -1024,8 +1081,15 @@
+@@ -1024,8 +1098,15 @@
      const auto assignments = library.Assignments();
      for (const auto& item : profile.InstallQueue()) {
          if (!frondSync::InstallItemFitsKind(item, deviceKind)) continue;
@@ -374,7 +465,27 @@
  int MsLeft(Clock::time_point deadline) {
      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
      return left > 0 ? int(std::min<long long>(left, 1 << 30)) : 0;
-@@ -283,7 +286,7 @@
+@@ -125,5 +128,6 @@
+     bool Receive(Bytes& message, int timeoutMs) override {
+-        const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
++        auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
++        size_t furthest = 0;
+         message.clear();
+         size_t total = 0;
+         bool started = false;
+@@ -156,6 +160,11 @@
+             if ((flags & padpLast) || message.size() >= total) {
+                 lastReceived = f.xid;
+                 return true;
+             }
++            // A slow Palm can take minutes per reply. Only new payload extends the wait.
++            if (message.size() > furthest) {
++                furthest = message.size();
++                deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
++            }
+         }
+     }
+@@ -283,7 +292,7 @@
  
  // The desktop's two handshake messages after the handheld's first (type 0x90), taken from a
  // standard desktop's exchange with a Palm OS 5 handheld. Bytes 30-33 of the first are the
@@ -383,7 +494,7 @@
  const uint8_t netSyncReply1[50] = {0x12, 0x01, 0, 0, 0, 0, 0, 0, 0, 0x20, 0, 0, 0, 0x24, 0xff, 0xff, 0xff, 0xff, 0x3c, 0x00, 0x3c, 0x00,
                                     0, 0, 0, 0, 0, 0, 0, 0, 0x0a, 0x00, 0x02, 0x02, 0x04, 0x27, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
  const uint8_t netSyncReply2[46] = {0x13, 0x01, 0, 0, 0, 0, 0, 0, 0, 0x20, 0, 0, 0, 0x20, 0xff, 0xff, 0xff, 0xff,
-@@ -321,6 +324,10 @@
+@@ -321,6 +330,10 @@
  
  }  // namespace
  
@@ -412,15 +523,47 @@
                  message.empty() || message[0] != 0x93) {
 --- a/ActiveSync.cpp
 +++ b/ActiveSync.cpp
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,9 @@
  #include "ActiveSync.h"
  #include "ActiveSyncFiles.h"
  #include "ActiveSyncPartnership.h"
 +#include "HandheldCheck.h"
++#include "RapiRead.h"
++#include "Storage.h"
  #include "PocketOutlookSync.h"
  #include "Rra.h"
- 
-@@ -456,7 +457,11 @@
+
+@@ -56,6 +59,8 @@
+     std::vector<uint16_t> name;   // zero-terminated
+     std::vector<uint16_t> model;  // the same, only from a handheld before Windows Mobile 5
+     uint32_t partner{0};
++    std::string system;
++    bool pocket2003{};
+ };
+
+ // Gets the handheld past its password, or throws. Takes its Windows CE version and the number for its password.
+@@ -146,7 +151,10 @@
+     };
+     DeviceInfo info;
+     info.name = text(24);
+-    text(28);
++    const auto platform = text(28);
++    const std::u16string family(platform.begin(), platform.end() - 1);
++    info.pocket2003 = family == u"PocketPC" && data[4] == 4 && (data[5] == 20 || data[5] == 21);
++    info.system = "Windows CE " + std::to_string(data[4]) + "." + std::to_string(data[5]);
+     info.model = text(32);
+     info.partner = Get32(data.data() + 16);
+     if (!info.partner) info.partner = Get32(data.data() + 20);
+@@ -249,7 +257,7 @@
+     FrondRapiStream stream{
+         &rapi,
+         [](void* self, void* data, size_t size, int timeoutMs) {
+-            return Read(*static_cast<SyncStream*>(self), data, size, timeoutMs);
++            return ReadRapiReply(*static_cast<SyncStream*>(self), data, size, timeoutMs);
+         },
+         [](void* self, const void* data, size_t size) {
+             return static_cast<SyncStream*>(self)->Write(static_cast<const uint8_t*>(data), size);
+@@ -456,7 +464,11 @@
      server.Stop();
      for (auto& pipe : open) pipe->Close();
      for (auto& thread : threads) thread.join();
@@ -433,7 +576,7 @@
      if (!failure.empty()) throw std::runtime_error(failure);
      std::string error;
      if (!server.FinishActions(error)) throw std::runtime_error(error);
-@@ -465,9 +470,12 @@
+@@ -465,9 +477,12 @@
      counts.toDevice -= waiting.toDevice;
      counts.deleted -= waiting.deleted;
      auto summary = PocketOutlookSummary(counts);
@@ -448,9 +591,8 @@
 +    }
      return summary + ".";
  }
- 
-@@ -625,8 +633,12 @@
-     summary += ".";
+
+@@ -626,7 +641,11 @@
      if (counts.heldBack) summary += " Memos that stay in the profile: " + std::to_string(counts.heldBack) + ".";
      if (counts.changedOccurrences) summary += " Changed occurrences that stay on the handheld: " + std::to_string(counts.changedOccurrences) + ".";
      if (counts.untyped) summary += " Notes without typed text that stay on the handheld: " + std::to_string(counts.untyped) + ".";
@@ -463,7 +605,7 @@
      if (counts.toDevice || counts.fromDevice || counts.deleted || counts.conflicts || counts.skipped || counts.heldBack || counts.changedOccurrences || counts.untyped) profile.Log(key, "ActiveSync: " + summary);
      throw std::runtime_error(failure);
  }
-@@ -638,7 +650,7 @@
+@@ -639,7 +658,7 @@
          status = {};
          status.syncs = count;
          status.state = SyncStatus::State::syncing;
@@ -472,43 +614,89 @@
          status.stage = "connecting";
      });
      rapiPort = RapiPort::idle;
-@@ -857,8 +869,11 @@
-         // machine cannot send files into an arbitrary profile.
+@@ -853,26 +872,37 @@
+         const auto options = manager.Options();
+         SyncLibrary library;
+         std::string error;
+-        if (!library.Open(manager.Root(), error)) throw std::runtime_error(error);
+-        // Determine the requested profile before we connect so an unassigned
+-        // machine cannot send files into an arbitrary profile.
          const auto machine = options.machineKey.empty() ? std::string() : MachineDeviceKey(options.machineKey);
-         const auto assigned = library.FindAssignment(machine);
+-        const auto assigned = library.FindAssignment(machine);
 -        const auto chosen = !options.profile.empty() ? library.FindProfile(options.profile)
 -                                                    : assigned ? library.FindProfile(assigned->profileId) : std::nullopt;
+-        if (!chosen) throw std::runtime_error("Assign a sync profile to this device first.");
 +        const auto check = CurrentHandheldCheck();
-+        const auto chosen = check.profileId ? FindCheckedProfile(library, check, options.profile, error)
-+                          : !options.profile.empty() ? library.FindProfile(options.profile)
-+                          : assigned ? library.FindProfile(assigned->profileId) : std::nullopt;
-+        if (!chosen && check.profileId) throw std::runtime_error(error);
-         if (!chosen) throw std::runtime_error("Assign a sync profile to this device first.");
          ProfileSyncLock lock;
-         if (!lock.Acquire(library.Root(), chosen->id, error)) throw std::runtime_error(error);
-@@ -867,6 +882,8 @@
-             throw std::runtime_error("The sync profile changed.");
+-        if (!lock.Acquire(library.Root(), chosen->id, error)) throw std::runtime_error(error);
+-        const auto confirmed = library.FindProfile(chosen->id);
+-        if (!confirmed || confirmed->folder != chosen->folder)
+-            throw std::runtime_error("The sync profile changed.");
          SyncProfile profile;
-         if (!profile.Open(library.ProfilePath(*confirmed), error)) throw std::runtime_error(error);
-+        if (check.profilePcId && profile.PcId() != check.profilePcId)
-+            throw std::runtime_error("The sync profile " + options.profile + " was replaced.");
+-        if (!profile.Open(library.ProfilePath(*confirmed), error)) throw std::runtime_error(error);
++        std::optional<Assignment> assigned;
++        std::optional<ProfileInfo> confirmed;
++        if (!check.rescue) {
++            if (!library.Open(manager.Root(), error)) throw std::runtime_error(error);
++            // Determine the requested profile before we connect so an unassigned
++            // machine cannot send files into an arbitrary profile.
++            assigned = library.FindAssignment(machine);
++            const auto chosen = check.profileId ? FindCheckedProfile(library, check, options.profile, error)
++                              : !options.profile.empty() ? library.FindProfile(options.profile)
++                              : assigned ? library.FindProfile(assigned->profileId) : std::nullopt;
++            if (!chosen && check.profileId) throw std::runtime_error(error);
++            if (!chosen) throw std::runtime_error("Assign a sync profile to this device first.");
++            if (!lock.Acquire(library.Root(), chosen->id, error)) throw std::runtime_error(error);
++            confirmed = library.FindProfile(chosen->id);
++            if (!confirmed || confirmed->folder != chosen->folder)
++                throw std::runtime_error("The sync profile changed.");
++            if (!profile.Open(library.ProfilePath(*confirmed), error)) throw std::runtime_error(error);
++            if (check.profilePcId && profile.PcId() != check.profilePcId)
++                throw std::runtime_error("The sync profile " + options.profile + " was replaced.");
++        }
          DeviceInfo info;
          try {
              if (legacy) {
-@@ -888,7 +905,8 @@
+                 std::optional<uint8_t> passwordKey;
+                 info = ConnectLegacy(control, askPassword ? &passwordKey : nullptr);
++                if (!info.pocket2003 && (!check.rescue || check.backup.browser))
++                    Fail("This Windows CE handheld only supports Connect read-only. Choose it to copy documents.");
+                 std::unique_ptr<Password> password;
+                 if (passwordKey) password = GetPassword(control, {info.name, info.model, 0}, *passwordKey,
+                                                         longestPassword, waits.password);
+@@ -882,22 +912,63 @@
+                     Fail("The handheld didn't take the password again for syncing. Connect it again.");
+                 password.reset();
+                 client = OpenRapi(rapi, true);
+-                info.guid = ReadNetworkGuid(client.get());
++                if (!check.rescue) info.guid = ReadNetworkGuid(client.get());
+             } else {
+                 info = Connect(control, rapi, rapiExpected, [&](const DeviceInfo& found, uint32_t major, uint32_t minor, uint32_t state) {
+                     Unlock(control, found.name, major, minor, state);
                  });
              }
          } catch (const std::exception& failure) {
 -            if (!legacy || !machine.empty()) profile.Log(machine, "ActiveSync: " + FailureText(failure) + " Wake-ups sent: " + std::to_string(wakeups) +
 +            // Only an emulated device counts these.
-+            if (!machine.empty()) profile.Log(machine, "ActiveSync: " + FailureText(failure) + " Wake-ups sent: " + std::to_string(wakeups) +
++            if (!check.rescue && !machine.empty()) profile.Log(machine, "ActiveSync: " + FailureText(failure) + " Wake-ups sent: " + std::to_string(wakeups) +
                                       ", connections taken: " + std::to_string(connections) + ", refused: " + std::to_string(refused) + ".");
              throw;
          }
-@@ -896,6 +914,21 @@
- 
+         const auto key = machine.empty() ? "winmo:" + info.guid : machine;
+
          if (!legacy) client = OpenRapi(rapi);
++        const auto source = BackupSource{check.backup.deviceId, info.guid.empty() ? Utf8(info.name.data()) : key,
++                                         legacy ? info.system + " " + Utf8(info.model.data()) : "Windows Mobile 5 or later", !check.rescue, legacy, check.backup.infrared};
++        if (check.rescue) {
++            progress("backup", 0, 0, {});
++            if (check.backup.browser) {
++                check.backup.browser->run({storage::mobile(client.get())}, [&] { return FrondRapiReady(client.get()); },
++                                          QString::fromStdString(Utf8(info.name.data())));
++                message = "Storage closed.";
++            } else message = RescueDocuments(check.rescue, client.get(), source, nullptr, check.backup.restore);
++        } else {
          if (rapiAccess) rapiAccess->Set(RapiAccess::State::busy);
+-
 +        const ConnectedHandheld handheld{key, Utf8(info.name.data()), info.model.empty() ? std::string() : Utf8(info.model.data())};
 +        if (check.admit) {
 +            using Clock = std::chrono::steady_clock;
@@ -524,18 +712,36 @@
 +            if (!check.admit(handheld, keepAlive))
 +                throw std::runtime_error(pipes[0]->Ended() || pipes[1]->Ended() ? "Windows Mobile disconnected." : "Sync cancelled.");
 +        }
- 
++
++        if (profile.DeviceValue({}, "frondly-recovery") == "1") {
++            for (auto kind : {PimKind::contacts, PimKind::calendar, PimKind::tasks, PimKind::memos}) {
++                const auto action = profile.GetPimAction(key, kind);
++                if (action != PimAction::synchronize && action != PimAction::skip)
++                    throw std::runtime_error("Choose Synchronize or Skip for recovered data.");
++            }
++        }
++        if (check.backup.due) {
++            const auto parent = check.backup.due(source.identity);
++            if (!parent.empty()) {
++                progress("backup", 0, 0, {});
++                RescueDocuments([&](const auto&, const auto&) { return parent; }, client.get(), source, &profile);
++                if (check.backup.completed) check.backup.completed(source.identity);
++            }
++        }
          const auto current = library.FindAssignment(key);
          if (assigned && (!current || current->profileId != assigned->profileId))
-@@ -914,16 +947,19 @@
+             throw std::runtime_error("The device's profile assignment changed.");
+@@ -915,16 +986,21 @@
              connected.generation = made->generation;  // so FinishAssignment after pairing finds the new row
          }
          manager.Update([&](SyncStatus& status) { status.profile = confirmed->name; });
 +        if (check.assigned) check.assigned(handheld);
++        if (check.rules) check.rules->start(profile,key,legacy,options.sendMemos.value_or(true));
++        const auto sendNotes = check.rules && legacy ? std::optional(rule(PimKind::memos).send()) : options.sendMemos;
 +        const auto leftOut = [&](const std::string& text) {
 +            if (check.leftOut) check.leftOut(text, false);
 +        };
- 
+
          // A device that has never chosen gets a partnership on its first sync, as desktop
          // ActiveSync's setup does; without one the guest's ActiveSync shows no sync at all.
 -        // With a frontend there it asks first, holding the connection open like the desktop's
@@ -550,7 +756,7 @@
              try {
                  onHandheld = FindLegacyPartnership(client.get(), profile.PcId(), info.guid);
              } catch (const std::exception& failure) {
-@@ -932,6 +968,7 @@
+@@ -933,6 +1009,7 @@
                  pairing.clear();
                  guest = true;
                  pairingNote = failure.what();
@@ -558,7 +764,8 @@
              }
          }
          if (pairing == "confirmed") {
-@@ -951,13 +988,17 @@
+@@ -951,14 +1028,18 @@
+             pairing.clear();
              guest = true;
              pairingNote = "Both partnerships on the handheld belong to other computers. Delete one there to sync Pocket Outlook.";
 +            leftOut(pairingNote);
@@ -577,31 +784,59 @@
              }
          }
          if (pairing == "requested") {
-@@ -979,6 +1020,7 @@
+@@ -980,6 +1061,7 @@
                  if (!automatic || !FrondRapiConnected(client.get())) throw;
                  pairingNote = "Couldn't set up a desktop partnership: " + std::string(failure.what());
                  profile.Log(key, "ActiveSync: " + pairingNote);
 +                leftOut(pairingNote);
              }
          }
- 
-@@ -993,6 +1035,7 @@
+
+@@ -994,11 +1076,12 @@
              replicates = false;
              pairingNote = "Pocket Outlook didn't sync: " + std::string(failure.what());
              profile.Log(key, "ActiveSync: " + pairingNote);
 +            leftOut(pairingNote);
          }
- 
+
          progress("files", 0, 0, {});
-@@ -1014,6 +1057,7 @@
+         std::string files;
+-        const bool syncNotes = profile.GetPimAction(key, PimKind::memos) != PimAction::skip;
++        const bool syncNotes = !rule(PimKind::memos).off() && profile.GetPimAction(key, PimKind::memos) != PimAction::skip;
+         // Before Windows Mobile 5 the notes also sync with Pocket Outlook. The memos from files wait until that has
+         // said which files are its own.
+         ActiveSyncNotes notes;
+@@ -1008,13 +1091,14 @@
+             return std::move(held.files);
+         };
+         try {
+-            if (legacy) notes.files = readNotes(), notes.newFiles = options.sendMemos.value_or(true);
++            if (legacy && syncNotes && !fileRule().off()) notes.files = readNotes(), notes.newFiles = sendNotes.value_or(true);
+             files = ExchangeActiveSyncFiles(client.get(), profile, key + ":" + info.guid, library.ProfilePath(*confirmed),
+                                             syncNotes, legacy ? &notes : nullptr);
+         } catch (const std::exception& failure) {
              files = "File exchange failed: " + std::string(failure.what());
              profile.Log(key, "ActiveSync: " + files);
              if (!FrondRapiConnected(client.get())) throw std::runtime_error(files);
 +            leftOut(files);
          }
- 
+
          std::string outlook;
-@@ -1034,6 +1078,7 @@
+@@ -1022,11 +1106,11 @@
+         if (paired && replicates) {
+             std::vector<PimKind> kinds;
+             for (const auto kind : {PimKind::contacts, PimKind::calendar, PimKind::tasks, PimKind::memos})
+-                if ((legacy || kind != PimKind::memos) && profile.GetPimAction(key, kind) != PimAction::skip) kinds.push_back(kind);
++                if (!rule(kind).off() && (legacy || kind != PimKind::memos) && profile.GetPimAction(key, kind) != PimAction::skip) kinds.push_back(kind);
+             if (!kinds.empty()) {
+                 progress("pim", 0, 0, {});
+                 try {
+-                    outlook = legacy ? ReplicatePocketOutlook(client.get(), profile, key, info.guid, kinds, options.sendMemos, noteFiles)
++                    outlook = legacy ? ReplicatePocketOutlook(client.get(), profile, key, info.guid, kinds, sendNotes, noteFiles)
+                                      : SyncPocketOutlook(client.get(), profile, key, info.guid, kinds);
+                     // The two for replication have ended by now, but these last for the whole session.
+                     if (legacy && (pipes[0]->Ended() || pipes[1]->Ended())) throw std::runtime_error("Windows Mobile disconnected.");
+@@ -1035,6 +1119,7 @@
                      profile.Log(key, "ActiveSync: " + outlook);
                      if (legacy && (pipes[0]->Ended() || pipes[1]->Ended())) throw std::runtime_error("Windows Mobile disconnected.");
                      if (!FrondRapiConnected(client.get())) throw std::runtime_error(outlook);
@@ -609,7 +844,7 @@
                  }
              }
          }
-@@ -1044,14 +1089,16 @@
+@@ -1045,36 +1130,43 @@
              notes.files = noteFiles || !notes.memos.empty() ? noteFiles : std::set<std::string>();
              files += ImportActiveSyncNotes(profile, library.ProfilePath(*confirmed), notes);
          } catch (const std::exception& failure) {
@@ -619,7 +854,7 @@
              profile.Log(key, "ActiveSync: " + files);
 +            leftOut(unread);
          }
- 
+
          auto queue = profile.PendingInstalls(key);
          queue.erase(std::remove_if(queue.begin(), queue.end(), [](const auto& item) { return item.target != "cab"; }), queue.end());
          int sent = 0;
@@ -628,7 +863,11 @@
          // overlapping installs. The next queued CAB can be sent by the next sync.
          if (!queue.empty()) {
              const auto& item = queue.front();
-@@ -1062,11 +1109,13 @@
+             progress("install", 0, 1, item.fileName);
+             Bytes cab;
+             if (!profile.LoadInstall(item.id, cab)) throw std::runtime_error("Couldn't read the queued CAB.");
++            beginInstall(profile, item);
+             if (!StageCab(client.get(), cab, item, error)) {
                  profile.Log(key, "ActiveSync: " + item.fileName + ": " + error);
                  throw std::runtime_error(error);
              }
@@ -643,23 +882,33 @@
          if (paired) message += partnershipMissing ? " Desktop partnership set up again." : " Desktop partnership verified.";
          else if (partnershipMissing) message += " Desktop partnership missing.";
          if (guest) message += " Connected as a guest.";
+         if (!pairingNote.empty()) message += " " + pairingNote;
+         if (!files.empty()) message += " " + files;
+         if (!outlook.empty()) message += " " + outlook;
++        if (check.rules) check.rules->finish(profile, sent, files);
+         profile.Log(key, "ActiveSync: " + message);
++        }
+         ok = true;
+     } catch (const std::exception& error) {
+         message = FailureText(error);
 --- a/HotSync.cpp
 +++ b/HotSync.cpp
-@@ -1,7 +1,10 @@
+@@ -1,7 +1,11 @@
  #include "HotSync.h"
 +#include "HandheldCheck.h"
- 
++#include "Storage.h"
+
  #include <algorithm>
 +#include <chrono>
  #include <ctime>
 +#include <mutex>
  #include <random>
- 
+
  #include "PalmConduit.h"
-@@ -35,6 +38,15 @@
+@@ -35,6 +39,15 @@
      return std::uniform_int_distribution<uint32_t>(1, 0xfffffffe)(generator);
  }
- 
+
 +std::mutex handheldCheckMutex;
 +HandheldCheck handheldCheck;
 +
@@ -672,7 +921,7 @@
  class Failure {
     public:
      explicit Failure(std::string why) : why(std::move(why)) {}
-@@ -62,6 +74,10 @@
+@@ -62,6 +75,10 @@
      UserInfo user;
      HotSyncResult result;
      std::vector<uint32_t> conduits;
@@ -680,10 +929,10 @@
 +    std::string failedBackups{"\n"};          // every database that failed, each name followed by a line break
 +    std::vector<std::string> warnedBackups;   // the ones the user hears about
 +    bool unreadable{false};                   // the handheld couldn't give the last database
- 
+
      Session(PacketLink& link, const SyncOptions& options, SyncManager& manager, Transport transport)
          : link(link),
-@@ -80,18 +96,25 @@
+@@ -80,18 +97,25 @@
      void Log(const std::string& text) {
          if (profile.IsOpen()) profile.Log(result.deviceKey, text);
      }
@@ -691,7 +940,7 @@
 +        if (const auto check = CurrentHandheldCheck(); check.leftOut) check.leftOut(text, backupOnly);
 +    }
      bool CloseDbEx() const { return (sys.romVersion >> 24) >= 3; }
- 
+
      // Picks the profile and device key, making the user on a new handheld.
 -    void Identify(const std::string& root) {
 +    void Identify(const std::string& root, const std::atomic<bool>* stop) {
@@ -711,7 +960,7 @@
              chosen = library.FindProfile(options.profile);
              if (!chosen) {
                  ProfileInfo made;
-@@ -115,7 +138,28 @@
+@@ -115,7 +139,35 @@
              throw Failure("The sync profile was changed");
          info = *current;
          if (!profile.Open(library.ProfilePath(info), error)) throw Failure(error);
@@ -737,10 +986,17 @@
 +                throw Failure(link.error.empty() ? "Sync cancelled." : link.error);
 +            }
 +        }
++        if (check.backup.due) {
++            const auto parent = check.backup.due("palm:" + Hex(user.userId) + ":" + user.name);
++            if (!parent.empty()) {
++                SaveDated([&](const auto&, const auto&) { return parent; }, check.backup, true);
++                if (check.backup.completed) check.backup.completed("palm:" + Hex(user.userId) + ":" + user.name);
++            }
++        }
          if (newUser) {
              // A new or hard-reset handheld: name it and give it an ID, as Palm Desktop does
              // once the user picks a name.
-@@ -135,6 +179,7 @@
+@@ -135,6 +187,7 @@
              assignment.userId = user.userId;
              if (!library.RememberAssignmentUser(assignment, error)) throw Failure(error);
          }
@@ -748,18 +1004,27 @@
          result.fast = user.lastSyncPc == profile.PcId() && !assignment.slowNext && !newUser;
          manager.Update([&](SyncStatus& s) { s.profile = info.name, s.user = user.name; });
          Log(std::string(newUser ? "New user " : "HotSync with ") + user.name + " over " + TransportName(transport) +
-@@ -151,7 +196,9 @@
+@@ -151,7 +204,10 @@
          for (const auto& item : items) {
              Progress(index++, item.dbName);
              std::string why;
 -            if (InstallOne(item, why)) {
++            beginInstall(profile, item);
 +            const bool installed = InstallOne(item, why);
 +            profile.SetDeviceValue({}, "install-device-" + std::to_string(item.id), result.deviceKey);
 +            if (installed) {
                  ++result.installed;
                  if (!profile.FinishInstall(item.id, true, "Installed"))
                      throw Failure("Could not update the install queue");
-@@ -304,14 +351,20 @@
+@@ -267,6 +323,7 @@
+         if (!profile.SetDeviceValue(scope, "pim-sync-date", "", &error)) throw Failure(error);
+         const auto ram = ListRam();
+         for (const auto& database : SelectPalmPimDatabases(ram)) {
++            if (rule(database.kind).off()) continue;
+             Stage(PimKindName(database.kind));
+             if (profile.GetPimAction(result.deviceKey, database.kind) == PimAction::desktopOverwrites) {
+                 const auto existing = std::find_if(ram.begin(), ram.end(), [&](const DbInfo& entry) { return entry.name == database.name; });
+@@ -304,14 +361,33 @@
              return SaveRecovery(*existing, original, source, why);
          };
          if (!RunPalmConduits(dlp, library.ProfilePath(info), result.deviceKey, user, stop, wasFast, recovery,
@@ -772,8 +1037,21 @@
 +            Log(conduitProblem);
 +            LeftOut(conduitProblem);
 +        }
++    }
++
++    std::string SaveDated(const RescueDestination& choose, const BackupPlan& plan, bool required) {
++        Must(dlp.OpenConduit(), dlp, "Opening read-only backup");
++        Stage("backup");
++        const BackupSource source{plan.deviceId, "palm:" + Hex(user.userId) + ":" + user.name,
++                                  "Palm OS ROM " + Hex(sys.romVersion), required};
++        return RescuePalm(choose, dlp, ListRam(), [&](const DbInfo& entry, PalmDb& db, std::string& why) {
++            uint8_t handle{};
++            if (!ReadDatabase(entry, db, handle, why, true)) return false;
++            Must(dlp.CloseDB(handle), dlp, "Closing database");
++            return true;
++        }, source, sys, plan.restore);
      }
- 
+
      void Backup() {
          Must(dlp.OpenConduit(), dlp, "Starting Backup");
          const auto list = ListRam();
@@ -782,7 +1060,7 @@
          int index = 0;
          for (const auto& entry : list) {
              Progress(index++, entry.name);
-@@ -336,6 +389,10 @@
+@@ -336,6 +412,10 @@
                  ++result.backupFailed;
                  Log("Not backed up " + entry.name + ": " + why);
                  if (!link.error.empty()) throw Failure("Backup of " + entry.name + ": " + why);
@@ -793,7 +1071,7 @@
              }
          }
          Progress(index, "");
-@@ -387,7 +444,8 @@
+@@ -387,7 +467,8 @@
      bool BackupOne(const DbInfo& entry, std::string& why) {
          PalmDb db;
          uint8_t handle = 0;
@@ -803,10 +1081,10 @@
          Bytes file;
          std::string error;
          const bool stored = db.Write(file, &error) && profile.StoreBackup(result.deviceKey, db, file, error);
-@@ -431,6 +489,24 @@
- 
+@@ -431,6 +512,24 @@
+
  }  // namespace
- 
+
 +void SetHandheldCheck(HandheldCheck check) {
 +    std::lock_guard lock(handheldCheckMutex);
 +    handheldCheck = std::move(check);
@@ -828,17 +1106,51 @@
  HotSyncResult RunHotSync(PacketLink& link, const SyncOptions& options, const std::string& root, Transport transport,
                           SyncManager& manager, const std::atomic<bool>* stop) {
      Session s(link, options, manager, transport);
-@@ -438,19 +514,28 @@
+@@ -438,19 +537,61 @@
          s.Stage("user");
          Must(s.dlp.ReadSysInfo(s.sys), s.dlp, "Reading the handheld's system info");
          Must(s.dlp.ReadUserInfo(s.user), s.dlp, "Reading the handheld's user");
 -        s.Identify(root);
++        if (const auto check = CurrentHandheldCheck(); check.rescue) {
++            if (check.backup.browser) {
++                Must(s.dlp.OpenConduit(), s.dlp, "Opening storage");
++                auto stores = storage::palm(s.dlp, link, s.sys, s.ListRam(),
++                    [&](const DbInfo& info, PalmDb& db, std::string& why) {
++                        uint8_t handle{};
++                        if (!s.ReadDatabase(info, db, handle, why, true)) return false;
++                        Must(s.dlp.CloseDB(handle), s.dlp, "Closing database");
++                        return true;
++                    }, [&](const PalmDb& db, std::string& why) { return s.WriteDatabase(db, why); });
++                check.backup.browser->run(std::move(stores), [&] {
++                    uint32_t now{};
++                    return (!stop || !*stop) && s.dlp.GetSysDateTime(now) >= 0;
++                }, QString::fromLatin1(s.user.name.c_str()));
++                s.result.message = "Storage closed.";
++            } else s.result.message = s.SaveDated(check.rescue, check.backup, false);
++            s.dlp.EndOfSync(dlpTermUserCancel);
++            s.result.ok = true;
++            return s.result;
++        }
 +        s.Identify(root, stop);
++        const auto rules = activeRules();
++        if (rules) rules->start(s.profile, s.result.deviceKey);
          s.Install();
-         s.SyncPersonalData();
+-        s.SyncPersonalData();
++        if (rules) rules->keepAlive = [&] {
++            uint32_t now{};
++            return (!stop || !*stop) && s.dlp.GetSysDateTime(now) >= 0;
++        };
++        try {
++            s.SyncPersonalData();
++        } catch (...) {
++            if (rules) rules->keepAlive = {};
++            throw;
++        }
++        if (rules) rules->keepAlive = {};
          s.SyncVendorConduits(stop);
          s.Backup();
          s.Finish();
++        if (rules) rules->finish(s.profile, s.result.installed);
          s.result.ok = true;
 -        s.result.message = "Profile " + s.info.name + ", user " + s.user.name + ": " + std::to_string(s.result.installed) +
 -                           " installed" + (s.result.installFailed ? " (" + std::to_string(s.result.installFailed) + " failed)" : "") +
@@ -969,3 +1281,1535 @@
  #endif
  
      const std::atomic<bool>* stop;
+--- a/PimSync.cpp
++++ b/PimSync.cpp
+@@ -1,3 +1,4 @@
++#include "RecordPolicy.h"
+ #include "PimSync.h"
+
+ #include "PwiNote.h"
+@@ -114,6 +115,11 @@
+         : dlp(dlp), profile(profile), scope(std::move(scope)), database(db), action(action), counts(counts) {}
+
+     void Run(bool fast) {
++        const bool recovering = profile.DeviceValue({}, "frondly-recovery") == "1" &&
++                                profile.DeviceValue(scope, "reconciled").empty();
++        if (recovering && action != PimAction::synchronize)
++            throw std::runtime_error("Choose Synchronize for the first sync after recovery.");
++        if (recovering || activeRules()) fast = false;
+         Must(dlp.OpenConduit(), "Start conduit");
+         Must(dlp.OpenDB(0, 0xf0, database.name, handle), "Open database");
+         open = true;
+@@ -131,7 +137,7 @@
+         const auto previousCategories = profile.DeviceValue(scope, "pim-categories");
+         Check(profile.SetDeviceValue(scope, "pim-categories", "", &error), error);
+         fast = fast && action == PimAction::synchronize && pending.empty() && previousCategories == categories.Hash();
+-        if (!fast || !ReadFast()) ReadFull();
++        if (!fast || !ReadFast()) ReadFull(recovering);
+         for (const auto& [uid, record] : incoming)
+             if (record.flags & recBusy) throw std::runtime_error("A Palm record is busy");
+
+@@ -141,6 +147,43 @@
+             PreflightOverwrite(records);
+         }
+         Recover(pending);
++        if (activeRules()) {
++            int down = 0, up = 0;
++            for (const auto& [uid, link] : links) {
++                auto local = profile.FindPimRecord(link.recordId);
++                if (!local || keepPrivate(*local,false)) continue;
++                auto it = incoming.find(uid);
++                const bool gone = it == incoming.end() || (it->second.flags & (recDeleted | recArchived));
++                if (gone && !local->deleted && !local->archived) ++down;
++                if (!gone && (local->deleted || local->archived)) ++up;
++            }
++            const auto oldCount = incoming.size();
++            removeHere = allowRemoval(rule(database.kind),database.name,false,down,links.size());
++            removeThere = allowRemoval(rule(database.kind),database.name,true,up,links.size());
++            if ((down && removeHere) || (up && removeThere)) {
++                OpenDbInfo now;
++                Must(dlp.ReadOpenDBInfo(handle,now),"Check Palm database");
++                Check(now.records == oldCount,"Palm records changed. Sync again.");
++            }
++        }
++        if (recovering) {
++            std::set<int64_t> linked;
++            for (const auto& [uid, link] : links) {
++                const auto guest = incoming.find(uid);
++                const auto local = profile.FindPimRecord(link.recordId);
++                if (guest == incoming.end() || (guest->second.flags & (recDeleted | recArchived)) ||
++                    !local || local->deleted || local->archived)
++                    throw std::runtime_error("A linked record disappeared during recovery. Check both copies.");
++                linked.insert(link.recordId);
++            }
++            Check(profile.ReadPimRecords(database.kind, false, records, error), error);
++            for (const auto& local : records) {
++                if (local.archived || linked.count(local.id) || !Fits(local, categories, false)) continue;
++                const auto projected = BuildOutgoing(local, 0, false);
++                if (projected.category < 16) recovered[RecordHash(projected)].push_back(local);
++            }
++            records.clear();
++        }
+
+         for (const auto& [uid, record] : incoming) {
+             auto link = links.find(uid);
+@@ -157,12 +200,13 @@
+         if (action != PimAction::desktopOverwrites)
+             Check(profile.ReadPimRecords(database.kind, false, records, error), error);
+         for (const auto& record : records) {
+-            if (record.archived || matched.count(record.id)) continue;
++            if (record.archived || matched.count(record.id) || keepPrivate(record)) continue;
+             if (action == PimAction::handheldOverwrites) {
++                if (!Fits(record, categories, true)) continue;
+                 Check(profile.DeletePimRecord(record.id, record.revision, error), error);
+                 ++counts.deleted;
+             } else {
+-                Push(record, 0);
++                if (review(profile,database.kind,&record,nullptr,true) != Decision::defer) Push(record, 0);
+             }
+         }
+
+@@ -170,12 +214,13 @@
+             RemoveGuest(uid);
+             if (linked) RemoveLink(uid);
+         }
+-        Must(dlp.CleanUpDatabase(handle), "Remove deleted Palm records");
+-        Must(dlp.ResetSyncFlags(handle), "Reset Palm sync flags");
++        if (!readAgain) Must(dlp.CleanUpDatabase(handle), "Remove deleted Palm records");
++        if (!readAgain) Must(dlp.ResetSyncFlags(handle), "Reset Palm sync flags");
+         const int closed = dlp.CloseDB(handle);
+         open = false;
+         Must(closed, "Close database");
+-        Check(profile.SetDeviceValue(scope, "pim-categories", categories.Hash(), &error), error);
++        Check(profile.SetDeviceValue(scope, "pim-categories", readAgain ? "" : categories.Hash(), &error), error);
++        if (recovering) Check(profile.SetDeviceValue(scope, "reconciled", "1", &error), error);
+     }
+
+     ~Conduit() {
+@@ -220,6 +265,7 @@
+             if (!present.count(uid) || incoming.count(uid)) continue;
+             const auto record = profile.FindPimRecord(link.recordId);
+             if (!record) throw std::runtime_error("Missing mapped profile record");
++            if (keepPrivate(*record)) { matched.insert(link.recordId); continue; }
+             if (record->deleted || record->archived) {
+                 RemoveGuest(uid);
+                 RemoveLink(uid);
+@@ -229,7 +275,7 @@
+         return true;
+     }
+
+-    void ReadFull() {
++    void ReadFull(bool recovering) {
+         present.clear();
+         incoming.clear();
+         OpenDbInfo info;
+@@ -237,9 +283,10 @@
+         for (unsigned index = 0; index < info.records; ++index) {
+             DlpRecord r;
+             const int rc = dlp.ReadPimRecordByIndex(handle, uint16_t(index), r);
+-            if (rc == dlpErrNotFound || rc == dlpErrDeleted) continue;
++            if (!recovering && !activeRules() && (rc == dlpErrNotFound || rc == dlpErrDeleted)) continue;
+             Must(rc, "Read Palm record");
+             if (!r.uid || !present.insert(r.uid).second) throw std::runtime_error("Duplicate Palm record ID");
++            positions[r.uid] = index;
+             incoming.emplace(r.uid, std::move(r));
+         }
+     }
+@@ -296,21 +343,86 @@
+         ++counts.downloaded;
+     }
+
++    bool removeHere{true}, removeThere{true};
++    std::map<uint32_t,uint16_t> positions;
++
++    Decision choose(const PimRecord* local, const DlpRecord& guest, bool send, bool conflict) {
++        if (!activeRules()) return Decision::apply;
++        PimRecord shown;
++        std::string error;
++        Check(DecodePalmPim(database.kind,database.format,guest.data,shown,error),error);
++        shown.category = categories.Name(guest.category);
++        shown.secret = guest.flags & recSecret;
++        shown.archived = guest.flags & recArchived;
++        auto choice = review(profile,database.kind,local,&shown,send,conflict,
++                             conflict && local && !local->deleted && !local->archived && !shown.archived);
++        if (choice == Decision::defer) readAgain = true;
++        else if (conflict || rule(database.kind).preview) {
++            DlpRecord now;
++            Must(dlp.ReadPimRecordByIndex(handle,positions.at(guest.uid),now),"Check preview");
++            Check(now.uid == guest.uid && now.flags == guest.flags && RecordHash(now) == RecordHash(guest),
++                  "Palm record changed during preview. Sync again.");
++        }
++        return choice;
++    }
++
+     void Unlinked(const DlpRecord& record) {
+         if (record.flags & recDeleted && !(record.flags & recArchived)) return;
+         if (action == PimAction::desktopOverwrites) {
+             overwriteDeletes.emplace_back(record.uid, false);
+             return;
+         }
++        if (!(record.flags & recArchived) && !recovered.empty()) {
++            const auto found = recovered.find(RecordHash(record));
++            if (found != recovered.end() && !found->second.empty()) {
++                const auto& local = found->second.back();
++                Remember(local, record.uid, record);
++                matched.insert(local.id);
++                found->second.pop_back();
++                return;
++            }
++        }
+         PimRecord local;
+         local.kind = database.kind;
+-        SaveIncoming(record, local);
++        if (choose(nullptr,record,false,false) != Decision::defer) SaveIncoming(record, local);
+     }
+
+     void Linked(const DlpRecord& guest, const PimLink& link) {
+         const auto record = profile.FindPimRecord(link.recordId);
+         if (!record) throw std::runtime_error("Missing mapped profile record");
+         const auto& local = *record;
++        if (action == PimAction::handheldOverwrites && !local.archived && !local.deleted &&
++            !local.secret && !Fits(local, categories, true)) {
++            matched.insert(local.id);
++            readAgain = true;
++            if (guest.flags & recArchived) {
++                PimRecord archived;
++                archived.kind = database.kind;
++                SaveIncoming(guest, archived);
++            }
++            return;
++        }
++        if (keepPrivate(local)) {
++            if (!activeRules() && (guest.flags & recArchived) && !local.archived) {
++                auto archived = local;
++                archived.id = 0;
++                DetachPwiMemo(archived);
++                auto copy = guest;
++                copy.flags |= recSecret;
++                SaveIncoming(copy, std::move(archived));
++            }
++            readAgain = true;
++            matched.insert(local.id);
++            return;
++        }
++        if (activeRules() && (guest.flags & recArchived)) {
++            if (local.archived && link.guestHash == GuestHash(guest)) return;
++            if (!removeHere || local.revision != link.revision || choose(&local,guest,false,false) == Decision::defer) {
++                matched.insert(local.id);
++                readAgain = true;
++                return;
++            }
++        }
+         if (guest.flags & recArchived && action != PimAction::desktopOverwrites) {
+             // Keep a simultaneous local edit active and save a separate archived copy.
+             if (local.archived && link.guestHash == GuestHash(guest)) return;
+@@ -331,6 +443,19 @@
+         const bool guestChanged = GuestHash(guest) != link.guestHash;
+         const bool localChanged = local.revision != link.revision;
+         matched.insert(local.id);
++        if (activeRules() && (guestChanged || localChanged)) {
++            if ((local.deleted || local.archived) && !removeThere) { readAgain = true; return; }
++            const auto choice = choose(&local,guest,!guestChanged,guestChanged && localChanged);
++            if (choice == Decision::defer) return;
++            if (choice == Decision::handheld) return SaveIncoming(guest,local);
++            if (choice == Decision::computer) {
++                if (local.deleted || local.archived) {
++                    RemoveGuest(guest.uid);
++                    RemoveLink(guest.uid);
++                } else Push(local,guest.uid,&guest);
++                return;
++            }
++        }
+         if (action == PimAction::desktopOverwrites) {
+             if (local.deleted || local.archived) {
+                 overwriteDeletes.emplace_back(guest.uid, true);
+@@ -352,6 +477,10 @@
+             SaveIncoming(guest, local);
+             return;
+         }
++        if (!Fits(local, categories, true)) {
++            readAgain = true;
++            return;
++        }
+         DlpRecord projected = BuildOutgoing(local, guest.uid, false);
+         if (RecordHash(projected) == RecordHash(guest)) {
+             Remember(local, guest.uid, guest);
+@@ -371,6 +500,29 @@
+         const auto record = profile.FindPimRecord(link.recordId);
+         if (!record) throw std::runtime_error("Missing mapped profile record");
+         const auto& local = *record;
++        if (keepPrivate(local)) {
++            readAgain = true;
++            matched.insert(local.id);
++            return;
++        }
++        if (activeRules() && !local.deleted && !local.archived) {
++            const auto choice = removeHere ? review(profile,database.kind,&local,nullptr,false,local.revision != link.revision)
++                                           : Decision::defer;
++            if (choice == Decision::defer) { matched.insert(local.id); readAgain = true; return; }
++            if (choice == Decision::handheld) {
++                std::string error;
++                Check(profile.DeletePimRecord(local.id,local.revision,error),error);
++                RemoveLink(link.guestId);
++                matched.insert(local.id);
++                ++counts.deleted;
++                return;
++            }
++        }
++        if (!local.deleted && !local.archived && !Fits(local, categories, true)) {
++            matched.insert(local.id);
++            RemoveLink(link.guestId);
++            return;
++        }
+         if (!local.deleted && !local.archived && (action == PimAction::desktopOverwrites ||
+             (action == PimAction::synchronize && local.revision != link.revision))) {
+             RemoveLink(link.guestId);
+@@ -387,11 +539,49 @@
+         change.Commit();
+     }
+
++    bool Fits(const PimRecord& local, Categories planned, bool notify) {
++        if (keepPrivate(local, notify)) return false;
++        std::string reason;
++        Bytes bytes;
++        const bool classic = database.format == PalmPimFormat::classic;
++        const auto has = [&](const char* key) {
++            auto it = local.fields.find(key);
++            return it != local.fields.end() && !it->second.empty();
++        };
++        if (has("endDate")) reason = "Palm events must end on the same day.";
++        else if (local.kind == PimKind::memos && has("text") &&
++                 EncodePalmPimText(local.fields.at("text"), bytes) && bytes.size() > (classic ? 4096 : 32768))
++            reason = "Memo exceeds the Palm text limit.";
++        else if (EncodePalmPim(local, database.format, bytes, reason)) {
++            try {
++                if (planned.Slot(local.category) == 16) planned.Add(local.category);
++                if (notify) {
++                    PimRecord shown;
++                    if (!DecodePalmPim(local.kind, database.format, bytes, shown, reason)) {
++                        recordNotice(local, reason);
++                        return false;
++                    }
++                    std::string omitted;
++                    for (const auto& [key, value] : local.fields)
++                        if (!value.empty() && !shown.fields.count(key))
++                            omitted += (omitted.empty() ? "" : ", ") + key;
++                    if (!omitted.empty()) recordNotice(local, "Fields unavailable on this Palm: " + omitted + ".");
++                }
++                return true;
++            } catch (const std::runtime_error& error) {
++                reason = error.what();
++            }
++        }
++        if (notify) recordNotice(local, "Left off this Palm. " + reason);
++        return false;
++    }
++
+     void PreflightOverwrite(const std::vector<PimRecord>& records) {
+         Categories planned = categories;
+         std::string error;
+         for (const auto& local : records) {
+             if (local.archived) continue;
++            Check(Fits(local, planned, true), "Cannot replace the Palm database with an incomplete copy.");
+             Bytes encoded;
+             Check(EncodePalmPim(local, database.format, encoded, error), error);
+             Check(encoded.size() <= 0xffff - 8, "Palm record is too large to sync");
+@@ -424,6 +614,7 @@
+     }
+
+     void Push(const PimRecord& local, uint32_t uid, const DlpRecord* current = nullptr) {
++        if (!Fits(local, categories, true)) return;
+         DlpRecord out = BuildOutgoing(local, uid, true);
+         const auto hash = RecordHash(out);
+         if (current && hash == RecordHash(*current)) {
+@@ -452,10 +643,11 @@
+     PimSyncCounts& counts;
+     Categories categories{Bytes{}};
+     uint8_t handle{0};
+-    bool open{false};
++    bool open{false}, readAgain{false};
+     std::map<uint32_t, PimLink> links;
+     std::map<uint32_t, DlpRecord> incoming;
+     std::set<uint32_t> present;
++    std::map<std::string, std::vector<PimRecord>> recovered;
+     std::set<int64_t> matched;
+     std::vector<std::pair<uint32_t, bool>> overwriteDeletes;
+ };
+--- a/AirSync.cpp
++++ b/AirSync.cpp
+@@ -1,3 +1,4 @@
++#include "RecordPolicy.h"
+ #include "AirSync.h"
+
+ #include <algorithm>
+@@ -340,12 +341,27 @@
+     if (!value.empty()) node.Add(page, tag, value);
+ }
+
+-void AddCategory(WbxmlNode& node, uint8_t page, uint8_t list, uint8_t item, const std::string& category) {
+-    if (!category.empty()) node.Add(page, list).Add(page, item, category);
+-}
+-std::string ReadCategory(const WbxmlNode& data, uint8_t page, uint8_t list, uint8_t item) {
+-    const auto* categories = data.Find(page, list);
+-    return categories ? categories->Text(page, item) : std::string();
++void AddCategory(WbxmlNode& node, uint8_t page, uint8_t list, uint8_t item, const PimRecord& record) {
++    if (record.category.empty()) return;
++    auto& categories = node.Add(page, list);
++    categories.Add(page, item, record.category);
++    for (unsigned i = 2; ; ++i) {
++        const auto extra = Field(record, "airsyncCategory" + std::to_string(i));
++        if (extra.empty()) break;
++        if (extra != record.category) categories.Add(page, item, extra);
++    }
++}
++void ReadCategory(PimRecord& record, const WbxmlNode& data, uint8_t page, uint8_t list, uint8_t item) {
++    record.category.clear();
++    for (unsigned i = 2; record.fields.erase("airsyncCategory" + std::to_string(i)); ++i) {}
++    unsigned n = 1;
++    if (const auto* categories = data.Find(page, list))
++        for (const auto& child : categories->children) {
++            if (child.page != page || child.tag != item || child.text.empty()) continue;
++            if (n == 1) record.category = child.text;
++            else record.fields["airsyncCategory" + std::to_string(n)] = child.text;
++            ++n;
++        }
+ }
+
+ std::string Strip(std::string text) {
+@@ -492,6 +508,10 @@
+     AddText(data, pageContacts, ct::FileAs, fileAs);
+     for (const auto& [slot, tag] : PhonePlaces(r))
+         data.Add(uint8_t(tag >> 8), uint8_t(tag), Field(r, "phone" + std::to_string(slot)));
++    for (int label = 0; label < 8; ++label)
++        for (auto tag : PhoneTags(label))
++            if (!data.Find(uint8_t(tag >> 8), uint8_t(tag)))
++                AddText(data, uint8_t(tag >> 8), uint8_t(tag), Field(r, "airsyncNumber" + std::to_string(tag)));
+     const auto children = Field(r, "children");
+     if (!children.empty()) {
+         auto& list = data.Add(pageContacts, ct::Children);
+@@ -503,7 +523,7 @@
+             from = at + std::strlen(childSeparator);
+         }
+     }
+-    AddCategory(data, pageContacts, ct::Categories, ct::Category, r.category);
++    AddCategory(data, pageContacts, ct::Categories, ct::Category, r);
+     return data;
+ }
+
+@@ -523,6 +543,8 @@
+     std::map<Tag, std::string> phones;
+     for (int label = 0; label < 8; ++label)
+         for (const auto tag : PhoneTags(label)) {
++            if (Updates(data, uint8_t(tag >> 8), uint8_t(tag), supported))
++                r.fields.erase("airsyncNumber" + std::to_string(tag));
+             auto value = data.Text(uint8_t(tag >> 8), uint8_t(tag));
+             if (label == 4) value = Strip(value);
+             if (!value.empty()) phones[tag] = value;
+@@ -553,11 +575,12 @@
+                 r.fields["phoneLabel" + n] = std::to_string(label);
+                 if (PhoneTags(label).size() > 1) r.fields[PhoneTagField(slot)] = std::to_string(tag);
+                 else r.fields.erase(PhoneTagField(slot));
++                phones.erase(it);
+                 break;
+             }
+-            phones.erase(it);
+         }
+     }
++    for (const auto& [tag, value] : phones) r.fields["airsyncNumber" + std::to_string(tag)] = value;
+     if (Updates(data, pageContacts, ct::Children, supported)) {
+         std::string children;
+         if (const auto* list = data.Find(pageContacts, ct::Children))
+@@ -568,7 +591,7 @@
+         else r.fields["children"] = children;
+     }
+     if (Updates(data, pageContacts, ct::Categories, supported))
+-        r.category = ReadCategory(data, pageContacts, ct::Categories, ct::Category);
++        ReadCategory(r, data, pageContacts, ct::Categories, ct::Category);
+ }
+
+ // Calendar.
+@@ -659,7 +682,26 @@
+ }
+
+ // Elements in the order of the MS-ASCMD calendar schema. The stamp is left out of item hashes.
+-WbxmlNode CalendarData(const PimRecord& r, const Zone& zone, bool stamp) {
++// Keep nested native values with the record that owns them.
++void KeepPart(PimRecord& record, const WbxmlNode& data, uint8_t page, uint8_t tag, const char* key,
++              const SupportedFields& supported) {
++    if (const auto* part = data.Find(page, tag)) record.extras[key] = EncodeWbxml(*part);
++    else if (Updates(data, page, tag, supported)) record.extras.erase(key);
++}
++void AddPart(WbxmlNode& data, const PimRecord& record, uint8_t page, uint8_t tag, const char* key) {
++    const auto found = record.extras.find(key);
++    if (found == record.extras.end()) return;
++    const auto& bytes = found->second;
++    WbxmlNode node;
++    std::string error;
++    if (!DecodeWbxml(bytes.data(), bytes.size(), node, error) || node.page != page || node.tag != tag)
++        throw std::runtime_error("Invalid saved Outlook field");
++    data.children.push_back(std::move(node));
++}
++
++WbxmlNode CalendarData(const PimRecord& r, const Zone& fallback, bool stamp) {
++    const Zone original(Field(r, "airsyncZone"));
++    const Zone& zone = original.Valid() ? original : fallback;
+     WbxmlNode data(pageAirSync, as::ApplicationData);
+     data.Add(pageCalendar, cal::TimeZone, zone.Blob());
+     Civil start, end;
+@@ -667,13 +709,17 @@
+     end = start;
+     const bool timed = ParseClock(Field(r, "startTime"), start);
+     if (timed) {
++        if (!Field(r, "endDate").empty() && !ParseDate(Field(r, "endDate"), end))
++            throw std::runtime_error("Invalid calendar end date");
+         if (!ParseClock(Field(r, "endTime"), end)) end.hour = start.hour, end.minute = start.minute;
+     } else {
+         start.hour = start.minute = 0;
+         end = CivilFromSeconds(UtcSeconds(start) + 86400);
+     }
+     data.Add(pageCalendar, cal::AllDayEvent, timed ? "0" : "1");
+-    data.Add(pageCalendar, cal::BusyStatus, "2");
++    AddPart(data, r, pageCalendar, 0x07, "airsync.attendees");
++    const auto busy = Field(r, "busyStatus");
++    data.Add(pageCalendar, cal::BusyStatus, busy.empty() ? "2" : busy);
+     if (stamp) data.Add(pageCalendar, cal::DtStamp, Compact(int64_t(std::time(nullptr))));
+     data.Add(pageCalendar, cal::EndTime, Compact(zone.ToUtc(end)));
+     AddText(data, pageCalendar, cal::Location, Field(r, "location"));
+@@ -688,9 +734,10 @@
+     const auto name = "Frond calendar " + std::to_string(r.id);
+     auto uid = Sha256Hex(reinterpret_cast<const uint8_t*>(name.data()), name.size()).substr(0, 32);
+     std::transform(uid.begin(), uid.end(), uid.begin(), [](unsigned char c) { return char(std::toupper(c)); });
+-    data.Add(pageCalendar, cal::UID, uid);
+-    data.Add(pageCalendar, cal::MeetingStatus, "0");
+-    AddCategory(data, pageCalendar, cal::Categories, cal::Category, r.category);
++    data.Add(pageCalendar, cal::UID, Field(r, "airsyncUid").empty() ? uid : Field(r, "airsyncUid"));
++    const auto meeting = Field(r, "airsyncMeeting");
++    data.Add(pageCalendar, cal::MeetingStatus, meeting.empty() ? "0" : meeting);
++    AddCategory(data, pageCalendar, cal::Categories, cal::Category, r);
+     AddRecurrence(data, r, start, zone);
+     const auto exceptions = Field(r, "exceptions");
+     if (!exceptions.empty()) {
+@@ -709,10 +756,28 @@
+             from = comma + 1;
+         }
+     }
++    if (r.extras.count("airsync.moved") && !Field(r, "repeatType").empty()) {
++        AddPart(data, r, pageCalendar, cal::Exceptions, "airsync.moved");
++        if (!exceptions.empty()) {
++            auto moved = std::move(data.children.back());
++            data.children.pop_back();
++            auto& list = data.children.back();
++            list.children.insert(list.children.end(), moved.children.begin(), moved.children.end());
++        }
++    }
+     return data;
+ }
+
+-void ApplyCalendar(const WbxmlNode& data, PimRecord& r, const Zone& zone, const SupportedFields& supported) {
++void ApplyCalendar(const WbxmlNode& data, PimRecord& r, const Zone& fallback, const SupportedFields& supported) {
++    const auto blob = data.Text(pageCalendar, cal::TimeZone);
++    if (!blob.empty() && Zone(blob).Valid()) r.fields["airsyncZone"] = blob;
++    const Zone original(Field(r, "airsyncZone"));
++    const Zone& zone = original.Valid() ? original : fallback;
++    KeepPart(r, data, pageCalendar, 0x07, "airsync.attendees", supported);
++    for (const auto& [tag, key] : {std::pair{cal::BusyStatus, "busyStatus"}, {cal::UID, "airsyncUid"},
++                                   {cal::MeetingStatus, "airsyncMeeting"}})
++        if (const auto* value = data.Find(pageCalendar, tag)) r.fields[key] = value->text;
++        else if (Updates(data, pageCalendar, tag, supported) && tag != cal::UID) r.fields.erase(key);
+     const auto updates = [&](uint8_t tag) { return Updates(data, pageCalendar, tag, supported); };
+     const bool timingChanged = updates(cal::StartTime) || updates(cal::EndTime) || updates(cal::AllDayEvent);
+     const bool timingGhosted = !updates(cal::StartTime) || !updates(cal::EndTime) || !updates(cal::AllDayEvent);
+@@ -731,11 +796,13 @@
+     Civil end = zone.ToLocal(endUtc);
+     if (timingChanged) {
+         r.fields["date"] = FormatDate(start);
++        r.fields.erase("endDate");
+         if (allDay) {
+             r.fields["startTime"] = "";
+             r.fields["endTime"] = "";
+         } else {
+-            if (FormatDate(end) != FormatDate(start) || endUtc < startUtc) end.hour = 23, end.minute = 59;
++            if (endUtc < startUtc) throw std::runtime_error("Calendar event ends before it starts");
++            if (FormatDate(end) != FormatDate(start)) r.fields["endDate"] = FormatDate(end);
+             r.fields["startTime"] = FormatClock(start);
+             r.fields["endTime"] = FormatClock(end);
+         }
+@@ -798,22 +865,28 @@
+         }
+     }
+     // Exceptions a repeating event leaves out stay too.
+-    if (data.Find(pageCalendar, cal::Exceptions) || Field(r, "repeatType").empty()) {
++    if (updates(cal::Exceptions) || Field(r, "repeatType").empty()) {
+         std::string exceptions;
++        r.extras.erase("airsync.moved");
++        WbxmlNode moved(pageCalendar, cal::Exceptions);
+         if (const auto* list = data.Find(pageCalendar, cal::Exceptions)) {
+             for (const auto& item : list->children) {
+                 int64_t when;
+-                if (item.Text(pageCalendar, cal::Deleted) != "1" || !ParseUtc(item.Text(pageCalendar, cal::ExceptionStartTime), when))
++                if (item.Text(pageCalendar, cal::Deleted) != "1") {
++                    moved.children.push_back(item);
+                     continue;
++                }
++                if (!ParseUtc(item.Text(pageCalendar, cal::ExceptionStartTime), when)) continue;
+                 if (!exceptions.empty()) exceptions += ',';
+                 exceptions += FormatDate(zone.ToLocal(when));
+             }
+         }
++        if (!moved.children.empty()) r.extras["airsync.moved"] = EncodeWbxml(moved);
+         set("exceptions", exceptions);
+     }
+     const auto sensitivity = data.Text(pageCalendar, cal::Sensitivity);
+     if (updates(cal::Sensitivity)) r.secret = sensitivity == "2" || sensitivity == "3";
+-    if (updates(cal::Categories)) r.category = ReadCategory(data, pageCalendar, cal::Categories, cal::Category);
++    if (updates(cal::Categories)) ReadCategory(r, data, pageCalendar, cal::Categories, cal::Category);
+ }
+
+ // Tasks. Palm priority 1 is the highest; AirSync importance 2 is high.
+@@ -821,7 +894,7 @@
+
+ WbxmlNode TaskData(const PimRecord& r, const Zone& zone) {
+     WbxmlNode data(pageAirSync, as::ApplicationData);
+-    AddCategory(data, pageTasks, tk::Categories, tk::Category, r.category);
++    AddCategory(data, pageTasks, tk::Categories, tk::Category, r);
+     const bool complete = Field(r, "complete") == "1";
+     data.Add(pageTasks, tk::Complete, complete ? "1" : "0");
+     Civil done;
+@@ -829,10 +902,14 @@
+         data.Add(pageTasks, tk::DateCompleted, Extended(CivilFromSeconds(zone.ToUtc(done))));
+     Civil due;
+     if (ParseDate(Field(r, "dueDate"), due)) {
++        if (!Field(r, "dueTime").empty()) ParseClock(Field(r, "dueTime"), due);
+         data.Add(pageTasks, tk::DueDate, Extended(due));
+         data.Add(pageTasks, tk::UtcDueDate, Extended(CivilFromSeconds(zone.ToUtc(due))));
+     }
+     data.Add(pageTasks, tk::Importance, std::to_string(Importance(Number(Field(r, "priority"), 1))));
++    AddPart(data, r, pageTasks, 0x0f, "airsync.taskRepeat");
++    AddPart(data, r, pageTasks, 0x1b, "airsync.reminderSet");
++    AddPart(data, r, pageTasks, 0x1c, "airsync.reminderTime");
+     data.Add(pageTasks, tk::Sensitivity, r.secret ? "2" : "0");
+     AddText(data, pageTasks, tk::Subject, Field(r, "summary"));
+     return data;
+@@ -852,7 +929,15 @@
+     }
+     // DueDate is the device's local date written as UTC.
+     const auto due = data.Text(pageTasks, tk::DueDate);
+-    if (updates(tk::DueDate)) r.fields["dueDate"] = ParseUtc(due, when) ? FormatDate(CivilFromSeconds(when)) : "";
++    if (updates(tk::DueDate)) {
++        r.fields.erase("dueTime");
++        r.fields["dueDate"] = ParseUtc(due, when) ? FormatDate(CivilFromSeconds(when)) : "";
++        if (!r.fields["dueDate"].empty() && FormatClock(CivilFromSeconds(when)) != "00:00")
++            r.fields["dueTime"] = FormatClock(CivilFromSeconds(when));
++    }
++    KeepPart(r, data, pageTasks, 0x0f, "airsync.taskRepeat", supported);
++    KeepPart(r, data, pageTasks, 0x1b, "airsync.reminderSet", supported);
++    KeepPart(r, data, pageTasks, 0x1c, "airsync.reminderTime", supported);
+     const int importance = Number(data.Text(pageTasks, tk::Importance), 1);
+     // A new record needs it stored even when it is what no priority counts as.
+     if (updates(tk::Importance) &&
+@@ -860,7 +945,7 @@
+         r.fields["priority"] = importance >= 2 ? "1" : importance == 1 ? "3" : "5";
+     const auto sensitivity = data.Text(pageTasks, tk::Sensitivity);
+     if (updates(tk::Sensitivity)) r.secret = sensitivity == "2" || sensitivity == "3";
+-    if (updates(tk::Categories)) r.category = ReadCategory(data, pageTasks, tk::Categories, tk::Category);
++    if (updates(tk::Categories)) ReadCategory(r, data, pageTasks, tk::Categories, tk::Category);
+ }
+
+ // Desktop AirSync 2.5 uses legacy RTF tags, including ones removed from later specs.
+@@ -1257,7 +1342,7 @@
+     }
+
+     auto position = data.children.begin();
+-    if (record.kind == PimKind::calendar) position += 2;  // After TimeZone and AllDayEvent.
++    if (record.kind == PimKind::calendar) position += data.Find(pageCalendar, 0x07) ? 3 : 2;
+     if (record.kind != PimKind::contacts)
+         std::rotate(position, data.children.begin() + firstBody, data.children.end());
+
+@@ -1537,6 +1622,7 @@
+
+ // What an item is called in the log.
+ std::string Called(const PimRecord& r) {
++    if (r.secret) return "Private item";
+     if (r.kind != PimKind::contacts) return Field(r, "summary").empty() ? "An item" : Field(r, "summary");
+     const auto first = Field(r, "firstName"), last = Field(r, "lastName");
+     const auto name = first + (first.empty() || last.empty() ? "" : " ") + last;
+@@ -1731,12 +1817,20 @@
+         if (!commands && current > lostKey) ClearLost();
+
+         WbxmlNode replies(pageAirSync, as::Responses);
++        if (commands && activeRules()) {
++            int count = 0;
++            for (const auto& command : commands->children) count += command.tag == as::Delete;
++            removeHere = allowRemoval(rule(folder.kind),PimKindName(folder.kind),false,count,links.size(),true);
++        }
+         if (commands && !former.empty()) CountNames(*commands);
+         if (commands)
+             for (const auto& command : commands->children) Client(command, replies);
+
+         bool more = false;
+         WbxmlNode out(pageAirSync, as::Commands);
++        if (!dropped.empty() && (!rule(folder.kind).send() || !rule(folder.kind).deletes ||
++            !allowRemoval(rule(folder.kind),PimKindName(folder.kind),true,dropped.size(),links.size(),true)))
++            throw std::runtime_error("The handheld needs to keep a duplicate. Review deletion rules.");
+         for (const auto& serverId : dropped) {
+             out.Add(pageAirSync, as::Delete).Add(pageAirSync, as::ServerId, serverId);
+             ++sent.deleted;
+@@ -1781,6 +1875,7 @@
+             return restart ? std::max(count, 1) : count;
+         }
+         for (const auto& record : profile.PimRecords(folder.kind, true)) {
++            if (!rule(folder.kind).send() || keepPrivate(record, false)) continue;
+             int64_t revision = -1;
+             if (const auto link = links.find(record.id); link != links.end()) revision = link->second.revision;
+             if (const auto link = before.find(record.id); again && link != before.end()) revision = link->second.revision;
+@@ -2249,6 +2344,7 @@
+             if (found.count(id) || view == formerViews.end() || view->second != hash) continue;
+             // Unchanged on the device since, so whatever the profile did to it stands.
+             auto local = profile.FindPimRecord(id);
++            if (local && keepPrivate(*local)) return std::nullopt;
+             if (!local || local->deleted || local->archived) return drop(id);
+             if (links.count(id)) {
+                 if (!CutBeyond(data, *local)) return drop(id);
+@@ -2267,7 +2363,7 @@
+         if (name.empty() || names[name] != 1) return std::nullopt;
+         std::optional<PimRecord> match;
+         for (const auto& local : profile.PimRecords(folder.kind)) {
+-            if (local.archived || Name(Compared(local)) != name) continue;
++            if (local.archived || keepPrivate(local, false) || Name(Compared(local)) != name) continue;
+             if (match) return std::nullopt;
+             match = local;
+         }
+@@ -2347,16 +2443,17 @@
+             ids.insert(found.begin(), found.end());
+             for (const auto id : ids) {
+                 const auto local = profile.FindPimRecord(id);
+-                if (local && !local->deleted && !local->archived && links.count(id) && ComparedHash(*local, zone) == hash)
++                if (local && !keepPrivate(*local, false) && !local->deleted && !local->archived && links.count(id) && ComparedHash(*local, zone) == hash)
+                     return local;
+             }
+             return std::nullopt;
+         }
+         for (const auto& local : profile.PimRecords(folder.kind))
+-            if (!local.archived && !links.count(local.id) && ComparedHash(local, zone) == hash) return local;
++            if (!local.archived && !keepPrivate(local, false) && !links.count(local.id) && ComparedHash(local, zone) == hash) return local;
+         return std::nullopt;
+     }
+
++    bool removeHere{true};
+     void Client(const WbxmlNode& command, WbxmlNode& replies) {
+         std::string error;
+         const auto* data = command.Find(pageAirSync, as::ApplicationData);
+@@ -2381,10 +2478,14 @@
+             } catch (const std::exception&) {
+                 return Reply(replies, as::Add, clientId, {}, "6");
+             }
++            if (review(profile,folder.kind,nullptr,&record,false) == Decision::defer)
++                return Reply(replies,as::Add,clientId,{},"6");
+             const auto hash = ComparedHash(record, zone);
+             if (!hash) return Reply(replies, as::Add, clientId, {}, "6");
+             // Sent again after a lost answer: the record it made then, edited here since or not.
+             if (const auto id = LostAdd(clientId, *hash)) {
++                if (const auto previous = profile.FindPimRecord(*id); previous && keepPrivate(*previous))
++                    return Reply(replies, as::Add, clientId, {}, "6");
+                 if (links.count(*id)) {
+                     DropCopy(PimLink(lost.at(*id)), clientId, droppedId);
+                     return Reply(replies, as::Add, clientId, droppedId, "1");
+@@ -2395,6 +2496,8 @@
+             }
+             bool conflict = false;
+             if (const auto id = EditedLostAdd(clientId, record)) {
++                if (const auto previous = profile.FindPimRecord(*id); previous && keepPrivate(*previous))
++                    return Reply(replies, as::Add, clientId, {}, "6");
+                 auto local = profile.FindPimRecord(*id);
+                 const bool live = local && !local->deleted && !local->archived;
+                 if (live && (action == PimAction::handheldOverwrites || local->revision == lost.at(*id).revision)) {
+@@ -2449,6 +2552,16 @@
+             return Reply(replies, as::Add, clientId, ItemId(folder, record.id), "1");
+         }
+         const auto id = RecordIdOf(folder, serverId);
++        const auto holdKey = "frondly-held-" + std::to_string(id);
++        const auto defer = [&] {
++            Must(profile.SetDeviceValue(scope,holdKey,"1",&error),error);
++            Reply(replies,command.tag,{},serverId,"6");
++        };
++        if (activeRules() && command.tag == as::Fetch && !rule(folder.kind).send())
++            return Reply(replies,command.tag,{},serverId,"8");
++        if (links.count(id))
++            if (const auto current = profile.FindPimRecord(id); current && keepPrivate(*current))
++                return Reply(replies, command.tag, {}, serverId, "8");
+         unconfirmed.erase(id);
+         // What the device does to its own item since takes the place of the copy it uploaded.
+         if (command.tag != as::Fetch && action != PimAction::desktopOverwrites) ForgetOwed(id);
+@@ -2469,7 +2582,15 @@
+             const bool live = !local->deleted && !local->archived;
+             const auto again = lost.find(id);
+             const bool kept = again != lost.end() && again->second.revision < 0;
+-            if (live && !kept && (action == PimAction::handheldOverwrites ||
++            bool erase = false;
++            if (activeRules() && live && !kept) {
++                if (!removeHere) return defer();
++                const auto choice = review(profile,folder.kind,&*local,nullptr,false,local->revision != Base(id).revision);
++                if (choice == Decision::defer) return defer();
++                erase = choice == Decision::handheld;
++                Must(profile.SetDeviceValue(scope,holdKey,"",&error),error);
++            }
++            if (live && !kept && (erase || action == PimAction::handheldOverwrites ||
+                          (action == PimAction::synchronize && local->revision == Base(id).revision))) {
+                 Must(profile.DeletePimRecord(local->id, local->revision, error), error);
+                 ++counts.deleted;
+@@ -2504,7 +2625,15 @@
+         } catch (const std::exception&) {
+             return Reply(replies, as::Change, {}, serverId, "6");
+         }
+-        const bool localChanged = local->revision != base.revision;
++        bool localChanged = local->revision != base.revision;
++        if (activeRules()) {
++            applied.deleted = applied.archived = false;
++            const auto choice = review(profile,folder.kind,&*local,&applied,false,localChanged,!local->deleted && !local->archived);
++            if (choice == Decision::defer) return defer();
++            Must(profile.SetDeviceValue(scope,holdKey,"",&error),error);
++            if (choice == Decision::computer) return Resend(id);
++            if (choice == Decision::handheld) localChanged = false;
++        }
+         if (action == PimAction::synchronize && localChanged && !local->deleted && !local->archived) {
+             const auto mine = ItemHash(*local, zone);
+             if (!mine || ItemHash(applied, zone) != mine) {
+@@ -2537,8 +2666,14 @@
+         int items = 0;
+         // Leave room for the collection and Sync envelope.
+         size_t remaining = maxReplayResponse - 256;
++        if (!rule(folder.kind).send()) return false;
+         auto records = profile.PimRecords(folder.kind, true);
++        int removing = 0;
++        for (const auto& record : records)
++            if (links.count(record.id) && (record.deleted || record.archived)) ++removing;
++        const bool removeThere = allowRemoval(rule(folder.kind),PimKindName(folder.kind),true,removing,links.size(),true);
+         for (auto& record : records) {
++            if (keepPrivate(record)) continue;
+             auto link = links.find(record.id);
+             bool gone = record.deleted || record.archived;
+             if (link == links.end() ? gone : record.revision == link->second.revision && !resend.count(record.id))
+@@ -2568,6 +2703,11 @@
+             }
+             if (items == window) return true;
+             const bool added = link == links.end();
++            if (activeRules()) {
++                if ((gone && !removeThere) || !profile.DeviceValue(scope,"frondly-held-" + std::to_string(record.id)).empty()) continue;
++                const auto shown = added ? std::optional<PimRecord>{} : ViewRecord(link->second);
++                if (review(profile,folder.kind,&record,shown ? &*shown : nullptr,true) == Decision::defer) continue;
++            }
+             const bool recovered = !gone && !added && RecoverPhones(record, link->second);
+             WbxmlNode item(pageAirSync, added ? as::Add : gone ? as::Delete : as::Change);
+             item.Add(pageAirSync, as::ServerId, ItemId(folder, record.id));
+@@ -2883,9 +3023,16 @@
+     const bool replayable = commands && commands->children.size() == 1 &&
+                             commands->children.front().page == pageAirSync &&
+                             commands->children.front().tag == as::Delete;
+-    const auto identity = replayable ?
++    auto identity = replayable ?
+         Sha256Hex(reinterpret_cast<const uint8_t*>(frame.target.data()), frame.target.size()) +
+-        Sha256Hex(body.data(), body.size()) : std::string();
++        Sha256Hex(body.data(), body.size()) + (privateSyncEnabled() ? "P" : "L") : std::string();
++
++    if (replayable) {
++        if (auto rules = activeRules()) {
++            identity += "rules";
++            for (auto item : rules->items) identity += std::to_string(int(item.direction)*4 + item.deletes*2 + item.preview) + "/";
++        }
++    }
+
+     WbxmlNode out(pageAirSync, as::Sync);
+     auto& collections = out.Add(pageAirSync, as::Collections);
+@@ -2917,6 +3064,10 @@
+                 const auto key = collection.Text(pageAirSync, as::SyncKey, "0");
+                 const auto action = Action(folder->kind);
+                 const char actionCode = '0' + int(action);
++                if (replayable && !prior.empty() && Digits(key) && key != "0" &&
++                    prior.compare(0,identity.size(),identity) != 0 &&
++                    profile.DeviceValue(scope,"airsync-synckey") == std::to_string(std::stoll(key)+1))
++                    throw std::runtime_error("The previous sync answer no longer matches. Sync again with the previous settings.");
+                 if (replayable && Digits(key) && key != "0" && prior.compare(0, identity.size(), identity) == 0 &&
+                     prior.size() > identity.size() + 3 && prior.size() <= identity.size() + 3 + maxReplayResponse &&
+                     profile.DeviceValue(scope, "airsync-synckey") == std::to_string(std::stoll(key) + 1)) {
+--- a/PocketOutlookRecord.cpp
++++ b/PocketOutlookRecord.cpp
+@@ -256,6 +256,17 @@
+     const auto* value = Find(record, id, timeType);
+     return value && value->data != TimeData(noDate) ? Date(value) : std::string();
+ }
++std::string DueTime(const RraRecord& record) {
++    const auto* value = Find(record, dueId, timeType);
++    if (!value || TaskDate(record, dueId).empty()) return {};
++    uint64_t ticks = 0;
++    for (auto i = value->data.rbegin(); i != value->data.rend(); ++i) ticks = ticks << 8 | *i;
++    const int minutes = int((ticks % dayTicks) / (dayTicks / dayMinutes));
++    if (!minutes) return {};
++    char text[16];
++    std::snprintf(text, sizeof(text), "%02d:%02d", minutes / 60, minutes % 60);
++    return text;
++}
+ void SetTaskDate(RraRecord& record, uint16_t id, const std::string& date) {
+     auto data = DateData(date);
+     Set(record, id, timeType, data.empty() ? TimeData(noDate) : std::move(data));
+@@ -466,7 +477,10 @@
+     const int from = clock("startTime"), to = clock("endTime");
+     out.allDay = from < 0;
+     out.start = day * dayMinutes + std::max(from, 0);
+-    out.length = out.allDay ? 1 : std::max(to - from, 0);
++    const auto end = Field(event, "endDate");
++    const auto days = end.empty() ? 0 : Days(KeptDate(end)) - day;
++    if (days < 0 || days > 1000000) return Timing{};
++    out.length = out.allDay ? 1 : std::max<int64_t>(days * dayMinutes + to - from, 0);
+     auto repeat = FieldRepeat(event);
+     repeat.start = DateText(day);
+     if (!repeat.until.empty() && KeptDate(repeat.until) < repeat.start) repeat.until = repeat.start;
+@@ -496,7 +510,9 @@
+     const auto from = timing.start % dayMinutes;
+     out["date"] = DateText(timing.start / dayMinutes);
+     out["startTime"] = timing.allDay ? "" : clock(from);
+-    out["endTime"] = timing.allDay ? "" : clock(std::min<int64_t>(from + timing.length, dayMinutes - 1));
++    out["endTime"] = timing.allDay ? "" : clock((from + timing.length) % dayMinutes);
++    out["endDate"] = !timing.allDay && from + timing.length >= dayMinutes
++                         ? DateText((timing.start + timing.length) / dayMinutes) : "";
+     auto& deleted = out["exceptions"];
+     for (const auto& date : timing.repeat.deleted) deleted += (deleted.empty() ? "" : ",") + date;
+     return out;
+@@ -547,10 +563,6 @@
+         return Set(record, recurrenceId, blobType, std::move(out));
+     }
+     if (had.start >= 0 && had.allDay && want.allDay) want.length = had.length;
+-    // It ends on a later day, which the profile doesn't show: that end stays unless one is set here.
+-    if (had.start >= 0 && !had.allDay && !want.allDay && had.start % dayMinutes + had.length >= dayMinutes &&
+-        want.start % dayMinutes + want.length == dayMinutes - 1)
+-        want.length = had.length - (want.start % dayMinutes - had.start % dayMinutes);
+     const auto text = ZoneText(Find(record, rraZoneId, blobType));
+     Set(record, beginsId, timeType, TimeData(uint64_t(ToUtc(text, want.start)) * (dayTicks / dayMinutes)));
+     SetNumber(record, lengthId, longType, uint32_t(want.length));
+@@ -689,6 +701,7 @@
+     if (!had || Text(in, subjectId) != Text(*had, subjectId)) Store(task, "summary", Text(in, subjectId));
+     if (const auto date = TaskDate(in, startId); !had || date != TaskDate(*had, startId)) Store(task, "startDate", date);
+     if (const auto date = TaskDate(in, dueId); !had || date != TaskDate(*had, dueId)) f["dueDate"] = date;
++    if (!had || DueTime(in) != DueTime(*had)) Store(task, "dueTime", DueTime(in));
+     const auto done = [](const RraRecord& record) {
+         const bool complete = Number(record, doneId) != 0;
+         return std::pair(complete, complete ? TaskDate(record, doneId) : std::string());
+@@ -748,9 +761,16 @@
+     const auto wants = Reminder(task), reminds = Reminder(record);
+     const auto repeat = TaskRepeat(task);
+     const auto repeats = TaskRepeat(record);
++    const auto time = Field(task, "dueTime");
++    if (start != Field(shown, "startDate")) SetTaskDate(record, startId, start);
++    if (due != Field(shown, "dueDate") || time != Field(shown, "dueTime")) {
++        int hour = 0, minute = 0;
++        if (!due.empty() && std::sscanf(time.c_str(), "%2d:%2d", &hour, &minute) == 2 &&
++            hour >= 0 && hour < 24 && minute >= 0 && minute < 60)
++            Set(record, dueId, timeType, TimeData(uint64_t(Days(due)) * dayTicks + (hour * 60 + minute) * (dayTicks / dayMinutes)));
++        else SetTaskDate(record, dueId, due);
++    }
+     if (start != Field(shown, "startDate") || due != Field(shown, "dueDate")) {
+-        SetTaskDate(record, startId, start);
+-        SetTaskDate(record, dueId, due);
+         SetNumber(record, 0x0003, shortType, start != due);
+     }
+     const bool complete = Field(task, "complete") == "1";
+@@ -829,6 +849,8 @@
+     }
+     const auto isPrivate = [](const RraRecord& record) { return Number(record, privateId) != 0; };
+     if (!had || isPrivate(in) != isPrivate(*had)) event.secret = isPrivate(in);
++    if (!had || Number(in, busyId) != Number(*had, busyId))
++        f["busyStatus"] = std::to_string(Number(in, busyId));
+     ApplyNote(in, event, had);
+     ApplyCategories(in, event, had);
+ }
+@@ -851,6 +873,9 @@
+     ApplyRraAppointment(record, shown);
+     for (const auto& [id, field] : {std::pair{subjectId, "summary"}, {placeId, "location"}})
+         if (const auto text = Field(event, field); text != Field(shown, field)) SetText(record, id, text);
++    const auto busy = Field(event, "busyStatus");
++    if (busy.size() == 1 && busy[0] >= '0' && busy[0] <= '3' && busy != Field(shown, "busyStatus"))
++        SetNumber(record, busyId, shortType, busy[0] - '0');
+     SetTiming(record, event);
+     if (const auto wants = Alarm(event); wants != Alarm(shown)) {
+         SetNumber(record, remindsId, shortType, wants.has_value());
+--- a/PocketOutlookSync.cpp
++++ b/PocketOutlookSync.cpp
+@@ -1,3 +1,4 @@
++#include "RecordPolicy.h"
+ #include "PocketOutlookSync.h"
+
+ #include <algorithm>
+@@ -35,7 +36,7 @@
+       "repeatUntil", "repeatOccurrences"},
+      RraTaskKeepsRepeat},
+     {PimKind::calendar, "Appointment", "Calendar", "appointments", "An appointment", ApplyRraAppointment, EditRraAppointment,
+-     {"date", "startTime", "endTime", "repeatType", "repeatInterval", "repeatOn", "repeatWeekStart", "repeatUntil",
++     {"date", "startTime", "endTime", "endDate", "repeatType", "repeatInterval", "repeatOn", "repeatWeekStart", "repeatUntil",
+       "repeatOccurrences", "exceptions"},
+      RraAppointmentKeepsRepeat, true},
+     {PimKind::memos, "Ink", "Notes", "notes", "A note", ApplyRraNote, EditRraNote, {}, nullptr, false, true}};
+@@ -117,14 +118,23 @@
+
+     void Run() {
+         Load();
++        previousLinks = links.size();
+         Fetch();
++        if (activeRules()) {
++            int up = 0;
++            for (const auto& [id,link] : links) {
++                auto item = profile.FindPimRecord(link.record);
++                if (item && Gone(*item) && handheld.Ids(type).count(id)) ++up;
++            }
++            removeThere = allowRemoval(rule(kind.kind),PimKindName(kind.kind),true,up,links.size());
++        }
+         // The linked ones first, so what is left on each side can be matched.
+         std::vector<uint32_t> known, others;
+         for (const auto& [id, raw] : incoming) (links.count(id) ? known : others).push_back(id);
+         InBatches(known, [&](uint32_t id) { Known(id); });
+         if (!others.empty())
+             for (const auto& local : profile.PimRecords(kind.kind))
+-                if (!local.archived && !byRecord.count(local.id) && !Stays(local)) localPlain.emplace(Plain(View(Shown(local))), local.id);
++                if (!local.archived && !byRecord.count(local.id) && !keepPrivate(local, false) && !Stays(local)) localPlain.emplace(Plain(View(Shown(local))), local.id);
+         if (kind.notes) InBatches(others, [&](uint32_t id) { SameNumber(id); });
+         InBatches(others, [&](uint32_t id) { Match(id); });
+         if (kind.notes)
+@@ -346,11 +356,11 @@
+                     wanted.push_back(id);
+                     continue;
+                 }
+-            bool read = action != PimAction::synchronize || link == links.end() || handheld.Changed(type).count(id) ||
++            bool read = activeRules() || action != PimAction::synchronize || link == links.end() || handheld.Changed(type).count(id) ||
+                         !link->second.readable || pending.count(link->second.record) || Elsewhere(link->second.raw);
+             if (!read) {
+                 const auto local = profile.FindPimRecord(link->second.record);
+-                read = !local || (Gone(*local) && !RraNoteIsKept(link->second.raw)) || local->revision != link->second.revision;
++                read = !local || local->secret || (Gone(*local) && !RraNoteIsKept(link->second.raw)) || local->revision != link->second.revision;
+             }
+             if (read) wanted.push_back(id);
+         }
+@@ -395,7 +405,7 @@
+             // Only now is it safe to say so.
+             std::vector<uint32_t> stored;
+             for (const auto id : some)
+-                if (links.count(id)) stored.push_back(id);
++                if (links.count(id) && !heldRecords.count(links.at(id).record)) stored.push_back(id);
+             handheld.Mark(type, stored);
+         }
+     }
+@@ -516,7 +526,7 @@
+     }
+     // The first part of its name that isn't empty, for the log.
+     std::string Called(const PimRecord& local) const {
+-        if (kind.notes && local.secret) return kind.one;
++        if (local.secret) return kind.one;
+         const auto name = NameOf(local);
+         const auto from = name.find_first_not_of('\n');
+         if (from == name.npos) return kind.one;
+@@ -546,7 +556,33 @@
+
+     // Takes the handheld's record over the profile's. With had, only what changed since then. With waits, some
+     // of what was changed in the profile's can't go to the handheld.
++    bool unchanged(uint32_t id, const RraRecord& was) {
++        bool same = false;
++        handheld.Read(type,{id},[&](const RraObject& object) {
++            std::string error;
++            const auto now = Read(object,error);
++            same = now && Same(Here(*now),was) && (!kind.notes || !RraNoteContentsDiffer(*now,was));
++        });
++        if (!same || handheld.Fresh(type).count(id)) {
++            counts.unfinished = true;
++            return false;
++        }
++        return true;
++    }
++
+     void Take(uint32_t id, PimRecord local, const RraRecord& raw, const RraRecord* had, bool waits = false) {
++        if (local.id && keepPrivate(local)) return;
++        if (activeRules() && (!rule(kind.kind).receive() || !links.count(id))) {
++            const auto shown = View(raw);
++            const auto choice = review(profile,kind.kind,local.id ? &local : nullptr,&shown,false,local.id != 0);
++            if (choice == Decision::defer || (choice == Decision::computer && Gone(local)) ||
++                ((local.id || rule(kind.kind).preview) && !unchanged(id,raw))) {
++                if (local.id) heldRecords.insert(local.id);
++                held.insert(id);
++                return;
++            }
++            if (choice == Decision::computer) return Link(id,local,0,raw);
++        }
+         const auto category = local.category;
+         kind.apply(raw, local, had);
+         if (Holds(raw, unseenCategoryId)) local.category = category;
+@@ -612,23 +648,15 @@
+         const auto at = view.fields.find(kind.notes ? "text" : "note");
+         return at == view.fields.end() ? std::string() : at->second;
+     }
+-    // Puts the times the handheld keeps in the profile's record. Returns whether they were others.
+-    bool TakeTimes(const RraRecord& raw, PimRecord& local) {
+-        if (!KeepsTimes(raw, local)) return false;
+-        const auto view = View(raw);
+-        for (const char* field : kind.more)
+-            if (const auto at = view.fields.find(field); at != view.fields.end()) local.fields[field] = at->second;
+-            else local.fields.erase(field);
+-        Log(Called(local) + " can't change when it is or how it repeats on the handheld. It has the handheld's times here now.");
+-        Save(local);
+-        return true;
+-    }
+-
+     void Known(uint32_t id) {
+         auto raw = incoming.at(id);
+         auto link = links.at(id);
+         auto local = profile.FindPimRecord(link.record);
+         if (!local) throw std::runtime_error("Missing mapped profile record");
++        if (keepPrivate(*local, false)) {
++            heldRecords.insert(local->id);
++            return;
++        }
+         // A change that was sent without an answer: when the handheld has it, that is what it was last sent.
+         if (const auto sent = pending.find(link.record); sent != pending.end()) {
+             if (sent->second.readable && Same(raw, Here(sent->second.raw))) {
+@@ -639,7 +667,7 @@
+             Must(profile.ClearPendingPimWrite(scope, link.record, error), error);
+             pending.erase(sent);
+         }
+-        const bool moved = link.readable && Elsewhere(link.raw) && Move(link, *local);
++        const bool moved = rule(kind.kind).direction == Direction::both && !rule(kind.kind).preview && link.readable && Elsewhere(link.raw) && Move(link, *local);
+         if (Holds(link.raw, unseenCategoryId) && RraCategories(raw).empty()) Drop(link.raw, rraCategoriesId), SetUnseen(raw, true);
+         if (const auto shown = RraCategories(link.raw); !shown.empty()) ShowRraCategory(raw, shown.front());
+         // A deleted memo's note is only still there because it's kept, and any change to it brings the memo back.
+@@ -647,6 +675,16 @@
+         // What was changed here and couldn't go to the handheld.
+         const bool waited = link.readable && !Gone(*local) && Waits(link.raw, *local);
+         const bool edits = local->revision != link.revision, localChanged = edits || waited;
++        if (activeRules() && guestChanged) {
++            const auto shown = View(raw);
++            const auto choice = review(profile,kind.kind,&*local,&shown,false,localChanged,!Gone(*local));
++            if (choice == Decision::defer || ((localChanged || rule(kind.kind).preview) && !unchanged(id,incoming.at(id)))) {
++                heldRecords.insert(local->id);
++                return;
++            }
++            if (choice == Decision::computer) return Link(id,*local,0,raw);
++            if (choice == Decision::handheld) return Take(id,*local,raw,nullptr);
++        }
+         if (!Gone(*local) || guestChanged) TellRepeat(raw, link.readable ? &link.raw : nullptr);
+         if (action == PimAction::desktopOverwrites) return Link(id, *local, link.revision, raw);
+         if (action == PimAction::handheldOverwrites) {
+@@ -678,7 +716,8 @@
+         if (Holds(raw, unseenCategoryId)) Drop(edited, rraCategoriesId);
+         const bool same = Same(raw, edited) && (NoteOf(raw) == NoteOf(link.raw) || !KeepsNote(raw, *local));
+         PimRecord copy = *local;
+-        if (TakeTimes(edited, *local) && same) ++counts.fromDevice;
++        if (KeepsTimes(edited, *local))
++            recordNotice(*local, "Pocket Outlook kept its own occurrence changes and times.");
+         if (same) return Link(id, *local, local->revision, raw);
+         // Both changed: the handheld's version becomes a record of its own, and the profile's goes back to the
+         // handheld, so each side ends with both.
+@@ -706,11 +745,11 @@
+         for (const auto id : ids) ++names[NameOf(View(incoming.at(id)))];
+         if (ids.empty()) return;
+         for (const auto& local : profile.PimRecords(kind.kind))
+-            if (!local.archived && !Stays(local)) localNames[NameOf(local)].push_back(local.id);
++            if (!local.archived && !keepPrivate(local, false) && !Stays(local)) localNames[NameOf(local)].push_back(local.id);
+         if (kind.more.empty()) return;
+         for (const auto id : ids) ++basics[Basics(incoming.at(id))];
+         for (const auto& local : profile.PimRecords(kind.kind))
+-            if (!local.archived && !byRecord.count(local.id)) localBasics[Basics(Shown(local))].push_back(local.id);
++            if (!local.archived && !keepPrivate(local, false) && !byRecord.count(local.id)) localBasics[Basics(Shown(local))].push_back(local.id);
+     }
+     // What other handhelds and AirSync have of a record too.
+     std::string Basics(const RraRecord& raw) const { return PimItemHash(Uncategorized(View(raw))); }
+@@ -772,6 +811,11 @@
+                 const auto local = profile.FindPimRecord(record);
+                 if (!local) continue;
+                 if (kind.notes && local->secret) return Adopt(id, record);
++                if (keepPrivate(*local)) {
++                    held.insert(id);
++                    heldRecords.insert(record);
++                    return;
++                }
+                 const auto linked = former.find(record);
+                 if (from == &pending && Gone(*local) && action == PimAction::synchronize && (linked == former.end() || linked->second.id != id)) {
+                     gone = local;
+@@ -916,6 +960,11 @@
+                 for (const auto& [record, was] : *from)
+                     if (!byRecord.count(record)) heldRecords.insert(record);
+         }
++        if (whole && !gone.empty() && deletes &&
++            !allowRemoval(rule(kind.kind),PimKindName(kind.kind),false,gone.size(),previousLinks)) {
++            for (auto id : gone) heldRecords.insert(links.at(id).record);
++            return;
++        }
+         if (whole && !gone.empty()) {
+             std::set<uint32_t> there;
+             handheld.Read(type, gone, [&](const RraObject& object) { there.insert(object.id); });
+@@ -942,7 +991,7 @@
+         Change change(profile);
+         std::string error;
+         for (const auto& local : profile.PimRecords(kind.kind)) {
+-            if (local.archived || byRecord.count(local.id) || Stays(local) || !Sendable(local)) continue;
++            if (keepPrivate(local) || local.archived || byRecord.count(local.id) || Stays(local) || !Sendable(local)) continue;
+             Must(profile.DeletePimRecord(local.id, local.revision, error), error);
+             Must(profile.ClearPendingPimWrite(scope, local.id, error), error);
+             ++counts.deleted;
+@@ -954,20 +1003,44 @@
+         const auto link = links.at(id);
+         const auto local = profile.FindPimRecord(link.record);
+         if (!local) throw std::runtime_error("Missing mapped profile record");
++        if (keepPrivate(*local, false)) {
++            heldRecords.insert(local->id);
++            return;
++        }
++        bool erase = false;
++        if (activeRules() && !Gone(*local)) {
++            const auto choice = review(profile,kind.kind,&*local,nullptr,false,local->revision != link.revision);
++            if (choice == Decision::defer || handheld.Fresh(type).count(id)) {
++                heldRecords.insert(local->id);
++                return;
++            }
++            erase = choice == Decision::handheld;
++        }
+         std::string error;
+         Must(profile.ClearPendingPimWrite(scope, link.record, error), error);
+         pending.erase(link.record);
+         Unlink(id);
+         // Changed here since: it goes back as a new one.
+         if (Gone(*local)) return;
+-        if (action == PimAction::desktopOverwrites || (action == PimAction::synchronize && (local->revision != link.revision || (link.readable && Waits(link.raw, *local)))))
++        if (!erase && (action == PimAction::desktopOverwrites || (action == PimAction::synchronize &&
++            (local->revision != link.revision || (link.readable && Waits(link.raw, *local))))))
+             return Theirs(local->id);
+         Must(profile.DeletePimRecord(local->id, local->revision, error), error);
+         ++counts.deleted;
+     }
+
+     // Deletes a linked record on the handheld.
++    bool removeThere{true};
++    int previousLinks{};
+     void Remove(uint32_t id) {
++        if (activeRules()) {
++            if (!removeThere || !rule(kind.kind).deletes) return;
++            const auto& link = links.at(id);
++            const auto local = profile.FindPimRecord(link.record);
++            const auto shown = View(link.raw);
++            if (!local || !Gone(*local) || review(profile,kind.kind,&*local,&shown,true) == Decision::defer ||
++                (!incoming.count(id) || !unchanged(id,incoming.at(id)))) return;
++        }
+         handheld.Delete(type, id);
+         Change change(profile);
+         Unlink(id);
+@@ -993,6 +1066,7 @@
+     bool Refused(const std::string& version) const { return std::find(refused.begin(), refused.end(), version) != refused.end(); }
+
+     void Send() {
++        if (!rule(kind.kind).send()) return;
+         if (action == PimAction::handheldOverwrites) return;
+         for (const auto id : extra) {
+             if (handheld.Fresh(type).count(id)) {
+@@ -1012,6 +1086,7 @@
+         std::stable_sort(all.begin(), all.end(), [&](const auto& a, const auto& b) { return turn(a) < turn(b); });
+         const bool chosen = !kind.notes || sendMemos.value_or(profile.PimActionChosen(deviceKey, kind.kind));
+         for (auto& local : all) {
++            if (keepPrivate(local)) continue;
+             // New ones with that category get no file either then.
+             if (sendMemos == false && !Gone(local) && !local.secret && IsFile(local) && !local.extras.count(noteFileField)) ++counts.heldBack;
+             if (kind.notes && local.secret && !Gone(local) && !byRecord.count(local.id) && (chosen || sendMemos)) {
+@@ -1110,6 +1185,12 @@
+     // Adds a record to the handheld (id 0), or changes the one it was last seen with.
+     void Put(PimRecord& local, uint32_t id, const RraRecord& had) {
+         std::string error;
++        if (keepPrivate(local)) return;
++        if (activeRules()) {
++            const auto shown = id ? View(had) : PimRecord{};
++            if (review(profile,kind.kind,&local,id ? &shown : nullptr,true) == Decision::defer ||
++                (id && (!incoming.count(id) || !unchanged(id,incoming.at(id))))) return;
++        }
+         auto raw = Edited(had, local);
+         const bool sends = !id || EncodeRraRecord(raw) != EncodeRraRecord(had);
+         Bytes bytes;
+--- a/SyncFiles.cpp
++++ b/SyncFiles.cpp
+@@ -233,10 +233,15 @@
+                     const auto start = QDate::fromString(field(record, "date"), Qt::ISODate);
+                     const bool timed = !field(record, "startTime").isEmpty();
+                     if (!start.isValid()) return fail(error, "An event needs a valid start date.");
+-                    if (!endDate.isEmpty() && endDate != (timed ? start : start.addDays(1)).toString(Qt::ISODate))
+-                        return fail(error, "Events covering more than one day aren't supported yet.");
++                    if (!endDate.isEmpty()) {
++                        const auto last = QDate::fromString(endDate, Qt::ISODate);
++                        if (timed != !field(record, "endTime").isEmpty() || last < start ||
++                            (!timed && last != start.addDays(1)))
++                            return fail(error, "Check the event's start and end dates and times.");
++                        if (timed && last > start) set(record, "endDate", endDate);
++                    }
+                     if (timed && endDate.isEmpty()) set(record, "endTime", field(record, "startTime"));
+-                    if (timed && field(record, "endTime") < field(record, "startTime"))
++                    if (timed && field(record, "endDate").isEmpty() && field(record, "endTime") < field(record, "startTime"))
+                         return fail(error, "An event ends before it starts.");
+                 }
+                 out.push_back(std::move(record));
+@@ -288,8 +293,10 @@
+             } else if (kind == PimKind::calendar && name == "DTEND") {
+                 endDate = date;
+                 if (!clock.isEmpty()) set(record, "endTime", clock);
+-            } else if (kind == PimKind::tasks && name == "DUE") set(record, "dueDate", date);
+-            else if (kind == PimKind::tasks && name == "COMPLETED") set(record, "completionDate", date);
++            } else if (kind == PimKind::tasks && name == "DUE") {
++                set(record, "dueDate", date);
++                if (!clock.isEmpty()) set(record, "dueTime", clock);
++            } else if (kind == PimKind::tasks && name == "COMPLETED") set(record, "completionDate", date);
+         } else if (kind == PimKind::tasks && name == "STATUS") set(record, "complete", value == "COMPLETED" ? "1" : "0");
+         else if (kind == PimKind::tasks && name == "PRIORITY") set(record, "priority", value);
+         else {
+@@ -375,10 +382,15 @@
+         if (start.isEmpty()) line(out, "DTSTART;VALUE=DATE:" + date);
+         else {
+             line(out, "DTSTART:" + date + 'T' + start + "00");
+-            if (end > start) line(out, "DTEND:" + date + 'T' + end + "00");
++            const auto last = compactDate(field(record, "endDate"));
++            if (!last.isEmpty() || end > start)
++                line(out, "DTEND:" + (last.isEmpty() ? date : last) + 'T' + end + "00");
+         }
+     } else {
+-        property(out, "DUE;VALUE=DATE", compactDate(field(record, "dueDate")));
++        const auto due = compactDate(field(record, "dueDate"));
++        const auto time = field(record, "dueTime").remove(':');
++        if (time.isEmpty()) property(out, "DUE;VALUE=DATE", due);
++        else line(out, "DUE:" + due + 'T' + time + "00");
+         property(out, "PRIORITY", field(record, "priority"));
+         line(out, field(record, "complete") == "1" ? "STATUS:COMPLETED" : "STATUS:NEEDS-ACTION");
+     }
+@@ -409,6 +421,8 @@
+ }  // namespace
+
+ namespace frondSyncFiles {
++bool splitCsv(QStringView text, QList<QStringList>& rows) { return csvRows(text, rows); }
++
+ QString filters(PimKind kind) {
+     const auto csv = QObject::tr("Frond CSV files (*.csv)");
+     switch (kind) {
+@@ -469,6 +483,9 @@
+             for (const auto& record : records) {
+                 if (kind == PimKind::calendar && !QDate::fromString(field(record, "date"), Qt::ISODate).isValid())
+                     return fail(error, "An event needs a valid date to export to iCalendar.");
++                if (!record.extras.empty() || !field(record, "completionDate").isEmpty() ||
++                    !field(record, "airsyncZone").isEmpty() || !field(record, "busyStatus").isEmpty())
++                    return fail(error, "Choose CSV to keep the original Outlook or Palm details.");
+                 if (record.fields.count("repeatType") || record.fields.count("exceptions") ||
+                     record.fields.count("alarmAdvance") || record.fields.count("alarmTime"))
+                     return fail(error, "Choose CSV to export records with repeats, exceptions or alarms.");
+--- a/ActiveSyncFiles.cpp
++++ b/ActiveSyncFiles.cpp
+@@ -1,3 +1,4 @@
++#include "SyncRules.h"
+ #include "ActiveSyncFiles.h"
+
+ #include <algorithm>
+@@ -529,6 +530,7 @@
+
+ NotePass ExportNotes(SyncProfile& profile, const fs::path& folder, bool syncNotes, const ActiveSyncNotes* apart) {
+     NotePass result;
++    if (!syncNotes && activeRules()) return result;
+     std::string error;
+     if (!profile.BeginPimChange(error)) throw std::runtime_error(error);
+     try {
+@@ -542,6 +544,11 @@
+                 continue;
+             }
+             const auto text = MemoText(memo);
++            if (!rule(PimKind::memos).send() || !fileRule().send() ||
++                (!text && (!fileRule().deletes || !rule(PimKind::memos).deletes))) {
++                if (!linked.empty() && text != NoteField(memo,noteTextField)) result.blocked.insert(linked);
++                continue;
++            }
+             if (linked.empty()) {
+                 if (!text || memo.category != notesCategory || (apart && !apart->newFiles)) continue;
+                 const auto data = WritePwiNote(*text);
+@@ -603,6 +610,7 @@
+
+ void ImportNotes(SyncProfile& profile, const fs::path& folder, const std::set<std::string>& unsettled,
+                  bool complete, NotePass& notes, const ActiveSyncNotes* apart) {
++    if (!rule(PimKind::memos).receive() || !fileRule().receive()) return;
+     const auto files = ReadHostDirectory(folder);
+     const auto available = [&](const std::string& key) {
+         return !unsettled.count(key) && !files.blocked.count(key);
+@@ -612,6 +620,17 @@
+     try {
+         std::vector<PimRecord> memos;
+         if (!profile.ReadPimRecords(PimKind::memos, true, memos, error)) throw std::runtime_error(error);
++        int linked = 0, missing = 0;
++        for (const auto& memo : memos) {
++            const auto key = NoteField(memo,noteFileField);
++            if (!IsNoteFile(key) || memo.secret || memo.archived || memo.deleted ||
++                (apart && apart->memos.count(memo.id))) continue;
++            ++linked;
++            if (complete && available(key) && !files.files.count(key) && MemoText(memo) == NoteField(memo,noteTextField))
++                ++missing;
++        }
++        const bool allowMissing = fileRule().deletes &&
++            allowRemoval(rule(PimKind::memos),"Typed notes",false,missing,linked);
+         std::set<std::string> linkedFiles;
+         for (auto& memo : memos) {
+             const auto key = NoteField(memo, noteFileField);
+@@ -620,8 +639,18 @@
+                 linkedFiles.insert(key);
+                 continue;
+             }
++            if ((!allowMissing || !rule(PimKind::memos).deletes || !fileRule().deletes) &&
++                (!files.files.count(key) || (apart && apart->files && apart->files->count(key)))) {
++                linkedFiles.insert(key);
++                continue;
++            }
+             if (apart && apart->files && apart->files->count(key) && !memo.secret && !memo.archived) {
+                 // Another note has its name on the handheld now. An edit here stays as a memo without a file.
++                if (activeRules() && MemoText(memo) == NoteField(memo,noteTextField) &&
++                    !allowRemoval(rule(PimKind::memos),"Moved note",false,1,linked,true)) {
++                    linkedFiles.insert(key);
++                    continue;
++                }
+                 memo.deleted |= MemoText(memo) == NoteField(memo, noteTextField);
+                 DetachPwiMemo(memo);
+                 if (!profile.SavePimRecord(memo, error)) throw std::runtime_error(error);
+@@ -635,6 +664,10 @@
+             const auto base = NoteField(memo, noteTextField);
+             const auto file = files.files.find(key);
+             if (file == files.files.end() && complete && (memo.deleted || text == base)) {
++                if (!memo.deleted && review(profile,PimKind::memos,&memo,nullptr,false) == Decision::defer) {
++                    linkedFiles.insert(key);
++                    continue;
++                }
+                 memo.deleted = true;
+                 DetachPwiMemo(memo);
+                 if (!profile.SavePimRecord(memo, error)) throw std::runtime_error(error);
+@@ -653,6 +686,9 @@
+                 continue;
+             }
+             if (memo.deleted || !updated) continue;
++            auto next = memo;
++            next.fields["text"] = *updated;
++            if (review(profile,PimKind::memos,&memo,&next,false) == Decision::defer) continue;
+             memo.fields["text"] = *updated;
+             SaveNoteLink(profile, memo, key, *updated);
+         }
+@@ -667,6 +703,7 @@
+                 PimRecord memo;
+                 memo.category = notesCategory;
+                 memo.fields["text"] = *text;
++                if (review(profile,PimKind::memos,nullptr,&memo,false) == Decision::defer) continue;
+                 SaveNoteLink(profile, memo, key, *text);
+             } else {
+                 notes.fileOnly.insert(key);
+@@ -734,6 +771,8 @@
+
+ std::string ExchangeActiveSyncFiles(FrondRapi* client, SyncProfile& profile, const std::string& device,
+                                     const std::string& profileFolder, bool syncNotes, ActiveSyncNotes* apart) {
++    const auto policy = fileRule();
++    if (policy.off()) return {};
+     const auto enabled = ActiveSyncFilesFolder(profileFolder);
+     if (enabled.empty()) return {};
+     const auto folder = fs::u8path(enabled);
+@@ -756,6 +795,14 @@
+     for (const auto& part : guest.parts) FrondRapiRemove(client, target.Path(part).data());
+     FolderState state(target, guest, profile, device, baselineKey);
+     auto keys = state.Keys();
++    int up = 0, down = 0;
++    for (const auto& key : keys) {
++        if (IsNoteFile(key) && !syncNotes) continue;
++        if (!host.files.count(key) && guest.files.count(key)) ++up;
++        if (host.files.count(key) && !guest.files.count(key)) ++down;
++    }
++    const bool removeThere = allowRemoval(policy,"Frond Sync",true,up,keys.size());
++    const bool removeHere = allowRemoval(policy,"Frond Sync",false,down,keys.size());
+     for (const auto& [key, file] : host.files) keys.insert(key);
+     for (const auto& [key, file] : guest.files) keys.insert(key);
+
+@@ -764,10 +811,10 @@
+     std::vector<std::string> order(first, keys.end());
+     order.insert(order.end(), keys.begin(), first);
+     std::string deferred;
+-    unsigned sent = 0, received = 0, conflicts = 0, removed = 0, waiting = 0;
++    unsigned sent = 0, received = 0, conflicts = 0, removed = 0, waiting = 0, skipped = 0;
+     std::set<std::string> unsettled = guest.blocked;
+     for (const auto& key : order) {
+-        if (!deferred.empty() || host.blocked.count(key) || guest.blocked.count(key) || notes.blocked.count(key) ||
++        if ((!syncNotes && IsNoteFile(key)) || !deferred.empty() || host.blocked.count(key) || guest.blocked.count(key) || notes.blocked.count(key) ||
+             notes.conflicts.count(key)) {
+             unsettled.insert(key);
+             continue;
+@@ -810,6 +857,34 @@
+             unsettled.insert(key);
+             continue;
+         }
++        const auto note = IsNoteFile(key) ? rule(PimKind::memos) : policy;
++        const bool removing = send ? !hasLocal : !hasRemote;
++        const bool allowed = send ? policy.send() && note.send() && (!removing || removeThere)
++                                  : policy.receive() && note.receive() && (!removing || removeHere);
++        if (!allowed || (removing && (!policy.deletes || !note.deletes))) {
++            unsettled.insert(key);
++            ++skipped;
++            continue;
++        }
++        if (policy.preview || note.preview) {
++            const auto rules = activeRules();
++            const auto message = key + (send ? "  Computer → handheld" : "  Handheld → computer") +
++                (removing ? "  Remove" : "  Copy") + "\nComputer  " + (hasLocal ? std::to_string(localData.size()) + " bytes" : "absent") +
++                "\nHandheld  " + (hasRemote ? std::to_string(remoteData.size()) + " bytes" : "absent");
++            if (!rules || !rules->ask || rules->ask(message,1) != "apply") {
++                unsettled.insert(key);
++                ++skipped;
++                continue;
++            }
++            Listing now;
++            if (!FrondRapiList(client,target.Path("*").data(),GuestEntry,&now) ||
++                (!hasRemote && (now.files.count(key) || now.blocked.count(key))) ||
++                (!hasLocal && ReadHostDirectory(folder).files.count(key)))
++                throw std::runtime_error("File list changed during preview. Sync again.");
++            if ((hasLocal && ReadHostFile(folder,local->second) != localData) ||
++                (hasRemote && ReadGuestFile(target,remote->second) != remoteData))
++                throw std::runtime_error("File changed during preview. Sync again.");
++        }
+         if (send && !state.Begin()) {
+             ++waiting;
+             unsettled.insert(key);
+@@ -847,7 +922,7 @@
+         notes = {};
+     } else if (syncNotes) ImportNotes(profile, folder, unsettled, deferred.empty(), notes, nullptr);
+     return "Files: " + std::to_string(sent) + " sent, " + std::to_string(received) + " received, " +
+-           std::to_string(conflicts) + " differed, " + std::to_string(host.skipped + guest.skipped) + " skipped, " +
++           std::to_string(conflicts) + " differed, " + std::to_string(host.skipped + guest.skipped + skipped) + " skipped, " +
+            std::to_string(removed) + " removed." +
+            (removed || sent || received ? " Replaced and removed files are kept in .frond-recovery." : "") +
+            (waiting == 0 ? "" : " The handheld refused a new file. Changes not sent: " + std::to_string(waiting) + ".") +
+--- a/SyncManager.cpp
++++ b/SyncManager.cpp
+@@ -152,7 +152,7 @@
+     if (last)
+         Update([&](SyncStatus& s) {
+             if (s.state == SyncStatus::State::syncing) return;
+-            if (transport == Transport::network &&
++            if ((transport == Transport::network || transport == Transport::infrared) &&
+                 (s.state == SyncStatus::State::done || s.state == SyncStatus::State::failed))
+                 return;
+             s.state = SyncStatus::State::off;
+@@ -170,14 +170,14 @@
+                     if (s.state == SyncStatus::State::syncing) return;
+                     s.state = SyncStatus::State::failed, s.transport = TransportName(transport), s.message = error, ++s.syncs;
+                 });
+-            if (transport == Transport::network) return;
++            if (transport == Transport::network || transport == Transport::infrared) return;
+             continue;
+         }
+         std::unique_lock sessionLock(sessionMutex, std::try_to_lock);
+         if (!sessionLock) {
+             DlpClient(*link).EndOfSync(dlpTermOther);
+             link->Finish();
+-            if (transport == Transport::network) return;
++            if (transport == Transport::network || transport == Transport::infrared) return;
+             continue;
+         }
+         Update([&](SyncStatus& s) {
+@@ -191,6 +191,6 @@
+             ++s.syncs;
+         });
+         link->Finish();
+-        if (transport == Transport::network) return;
++        if (transport == Transport::network || transport == Transport::infrared) return;
+     }
+ }

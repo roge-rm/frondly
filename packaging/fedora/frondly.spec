@@ -1,5 +1,5 @@
 Name:           frondly
-Version:        0.7.0
+Version:        0.8.0
 Release:        1%{?dist}
 Summary:        Sync Palm and Windows Mobile handhelds
 
@@ -22,8 +22,10 @@ BuildRequires:  mingw32-gcc-c++
 BuildRequires:  mingw64-binutils
 BuildRequires:  mingw64-gcc-c++
 BuildRequires:  ninja-build
+BuildRequires:  openssl
 BuildRequires:  python3
 BuildRequires:  pkgconfig(Qt6Network) >= 6.5
+BuildRequires:  pkgconfig(Qt6Multimedia) >= 6.5
 BuildRequires:  pkgconfig(Qt6SerialPort) >= 6.5
 BuildRequires:  pkgconfig(Qt6Widgets) >= 6.5
 BuildRequires:  pkgconfig(Qt6Xml) >= 6.5
@@ -55,7 +57,7 @@ and queues handheld apps for installation.
     -DCMAKE_INSTALL_DOCDIR=%{_licensedir}/%{name} \
     -DFRONDLY_TEST_CONNECTION=ON \
     -DFRONDLY_TEST_ONENOTE=ON \
-    -DFRONDLY_TEST_PIM=ON
+    -DFRONDLY_TEST_HOST=ON -DFRONDLY_TEST_PIM=ON
 %cmake_build
 
 %install
@@ -84,6 +86,9 @@ appstreamcli validate --no-net %{buildroot}%{_datadir}/metainfo/com.rm.frondly.m
 %license %{_licensedir}/%{name}/
 
 %changelog
+* Mon Dec 28 2026 Dan <roge-rm@users.noreply.github.com> - 0.8.0-1
+- Add read-only backups, recovery, sync rules and infrared through Pollen.
+
 * Sat Dec 26 2026 Dan <roge-rm@users.noreply.github.com> - 0.7.0-1
 - Add the USB rule and libslirp for Pocket PC and Windows Mobile
 

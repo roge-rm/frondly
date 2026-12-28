@@ -22,9 +22,10 @@ struct PocketPcPort {
     QString usb;       // its USB device, a new one each time it's plugged in
     int interface{};
     QString path;      // its serial port, or nothing while the driver is off
+    bool manual{};     // select the protocol and port explicitly, leave the USB driver attached
 };
 
-// The handhelds with the USB ID of Pocket PC 2003, which Windows Mobile 5 shares.
+// Linux ipaq serial interfaces.
 QList<PocketPcPort> pocketPcPorts(const QString& folder = "/sys/bus/usb/devices");
 // The handheld of this kind in this USB port, or with no port the only one there is. problem says why there is none.
 std::optional<PocketPcPort> choosePocketPc(const QList<PocketPcPort>& ports, const QString& socket, bool newer, QString& problem);
@@ -106,6 +107,7 @@ struct HandheldKind {
     int wokenGreetingMs{0};  // the same after a restart, with no second try
 };
 HandheldKind handheldKind(bool newer);
+std::unique_ptr<HandheldLink> infraredLink(bool newer, std::shared_ptr<frondSync::ActiveSyncSession> session);
 
 // Runs the link for one connection on a thread of its own.
 class PocketPcLink {

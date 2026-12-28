@@ -21,9 +21,11 @@ Build-Depends: appstream,
                libslirp-dev,
                lld-19,
                llvm-19,
+               openssl,
                pkgconf,
                python3,
                qt6-base-dev (>= 6.5),
+               qt6-multimedia-dev,
                qt6-serialport-dev
 Standards-Version: 4.7.2
 Rules-Requires-Root: no

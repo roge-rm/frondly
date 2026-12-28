@@ -719,7 +719,7 @@ void checkPages() {
         const auto before = note({"First", "One."});
         const auto result = syncPage(bench, pageStart + page.contents + "</one:Page>");
         check(result.error.isEmpty() && result.skipped == 1 && result.notices.size() == 1 && bench.desktop.writes == 1 &&
-              bench.mobile.notes[1] == before, page.name);
+              bench.mobile.notes[1] == before && result.originals.value(1)==before, page.name);
     }
     // OneNote 2007 has no quick styles, and puts what all the text has in common on the page or title.
     const auto page2007 = [](const QString& page, const QString& title, const QString& outlineStyle, const QString& html) {
@@ -1264,6 +1264,18 @@ void checkConnectedHandheld() {
 
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
+    {
+        Bench bench;
+        const auto mixed = sample() + "extra";
+        bench.mobile.notes[1] = mixed;
+        const auto result = bench.run();
+        check(result.skipped==1 && result.originals.value(1)==mixed && !bench.desktop.writes && !bench.mobile.writes,
+              "Unsupported mobile data is available unchanged for export");
+    }
+    if (app.arguments().contains("--originals")) {
+        checkPages();
+        return failed != 0;
+    }
     const Text original{"A mobile note", "First line."};
     const Text mobileEdit{"A mobile note", "Edited on mobile."};
     const Text desktopEdit{"A mobile note", "First line.\nEdited on desktop."};

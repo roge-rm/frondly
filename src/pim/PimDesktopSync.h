@@ -61,7 +61,6 @@ struct Preview {
     int links{};
     int deletions{};
     int skipped{};
-    int palmSkipped{};
     int otherSource{};  // Records last linked to another source.
     int relinked{};     // How many of those match a record here and will be linked.
     int linked{};       // Records linked to this source before the sync.
@@ -92,11 +91,13 @@ struct Outcome {
 };
 
 // Gives Status::unavailable while something else is using the profile.
-Error readSource(const Profile& selected, frondSync::PimKind kind, std::optional<Source>& result);
+Error sourceStamp(const Profile& selected, QString& stamp);
+Error readSource(const Profile& selected, frondSync::PimKind kind, std::optional<Source>& result, const QString& stamp = {});
 Error storeSource(const Profile& selected, frondSync::PimKind kind, const std::optional<Source>& source);
 Error previewSync(const Profile& selected, const Source& source, Provider& provider, bool includeDeletions, Preview& result);
 // Leaves out what largeDeletion() counts unless allowLargeDeletion is set. The preview offers it again next time.
 Error applySync(const Profile& selected, const Source& source, Provider& provider, bool includeDeletions,
-                const QString& ticket, Outcome& result, const Choices& choices = {}, bool allowLargeDeletion = false);
+                const QString& ticket, Outcome& result, const Choices& choices = {}, bool allowLargeDeletion = false,
+                bool deferOutbound = false);
 
 }  // namespace frondly::pim

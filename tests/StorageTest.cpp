@@ -1,0 +1,234 @@
+#include <QApplication>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QTableWidget>
+#include <QTimer>
+#include <thread>
+#include <QBuffer>
+#include "Storage.h"
+#include <QDir>
+#include <QJsonArray>
+#include <QTemporaryDir>
+#include <QDebug>
+using namespace storage;
+#define CHECK(x) do { if (!(x)) { qCritical()<<#x<<__LINE__;return 1; } } while(0)
+template<class F> bool fails(F f) {
+    try {f();} catch(const std::exception&) {return true;}
+    return false;
+}
+// Responses to one VFS directory walk, a two-packet read and one write.
+class Card : public frondSync::PacketLink {
+public:
+    using Bytes=frondSync::Bytes;
+    QList<Bytes> replies;
+    Bytes written;
+    bool writing=false;
+    std::string Name() const override {return "card";}
+    bool Send(const Bytes& packet) override {
+        using namespace frondSync;
+        if (writing) {
+            written=packet;
+            writing=false;
+            replies.append(DlpResponse(0x46,0,{}));
+            return true;
+        }
+        uint8_t op;
+        std::vector<DlpArg> args;
+        if (!DlpParseRequest(packet,op,args)) return false;
+        Bytes data;
+        switch (op) {
+        case 0x55: data={0,1,0,8};break;
+        case 0x56: data.resize(28);break;
+        case 0x57: data={'S','D',0};break;
+        case 0x59: data={0,0,0,10,0,1,0,0};break;
+        case 0x44: data={0,0,0,7};break;
+        case 0x51: data={255,255,255,255,0,0,0,1,0,0,0,0,'T','X',0,0};break;
+        case 0x5c: data={0,0,0,4};break;
+        case 0x4e: data={224,0,0,0};break;
+        case 0x47:
+            if (args.at(0).data!=Bytes{0,0,0,7,0,0,0,4}) return false;
+            replies.append(DlpResponse(op,0,{}));
+            replies.append(Bytes{'a','b'});
+            replies.append(Bytes{'c','d'});
+            return true;
+        case 0x43: if (args.at(0).data!=Bytes{0,8,'/','N',0}) return false;break;
+        case 0x45: break;
+        case 0x46: writing=true;break;
+        default: return false;
+        }
+        replies.append(DlpResponse(op,0,{{0x20,data}}));
+        return true;
+    }
+    bool Receive(Bytes& out,int) override {
+        if (replies.isEmpty()) return false;
+        out=replies.takeFirst();
+        return true;
+    }
+};
+bool browserWindow(QString base,QString card) {
+    QWidget parent;
+    auto browser=window(&parent,base,"device","Test");
+    bool shown=false,visited=false;
+    QTimer driver;
+    QObject::connect(&driver,&QTimer::timeout,[&]{
+        QWidget* active=QApplication::activeModalWidget();
+        if (!active) return;
+        if (auto* box=qobject_cast<QMessageBox*>(active)) {
+            if (auto* yes=box->button(QMessageBox::Yes)) yes->click();
+            else box->reject();
+            return;
+        }
+        auto* table=active->findChild<QTableWidget*>();
+        if (!table || table->rowCount()!=1 || !table->item(0,0)) return;
+        if (!shown && table->item(0,0)->text()=="Files/") {
+            shown=true;
+            table->cellDoubleClicked(0,0);
+        } else if (shown && table->item(0,0)->text()=="song") {
+            visited=true;
+            active->close();
+        }
+    });
+    driver.start(100);
+    std::thread worker([&]{
+        browser->run({local(card)},[]{return true;},"Test");
+        QMetaObject::invokeMethod(qApp,[]{QCoreApplication::quit();},Qt::QueuedConnection);
+    });
+    QTimer::singleShot(10000,&parent,[]{qFatal("Storage window timed out");});
+    QApplication::exec();
+    worker.join();
+    return visited;
+}
+
+int main(int argc,char** argv) try {
+    qputenv("QT_QPA_PLATFORM","offscreen");
+    QApplication app(argc,argv);
+    app.setQuitOnLastWindowClosed(false);
+    frondSync::PalmDb db;
+    db.name="Sample";
+    db.records.resize(1);
+    auto copy=db;
+    CHECK(matches(db,copy));
+    copy.records[0].attributes=frondSync::recSecret;
+    CHECK(!matches(db,copy));
+    copy.records[0].attributes=3;
+    CHECK(!matches(db,copy));
+    copy=db;
+    copy.attributes=frondSync::dbResource;
+    CHECK(!matches(db,copy));
+    copy=db;
+    copy.name="Other";
+    CHECK(!matches(db,copy));
+    Card wire;
+    frondSync::DlpClient dlp(wire);
+    frondSync::SysInfo sys;
+    sys.dlpMinor=2;
+    auto stores=palm(dlp,wire,sys,{},{},{});
+    CHECK(stores.size()==2 && stores[1].available()==65526);
+    auto entries=listing(stores[1],{});
+    CHECK(entries.size()==1 && entries[0].name=="TX" && entries[0].size==4);
+    QBuffer buffer;
+    buffer.open(QIODevice::ReadWrite);
+    fetch(stores[1],"/TX",&buffer);
+    CHECK(buffer.data()=="abcd" && buffer.seek(0));
+    stores[1].create("/N",buffer,{});
+    CHECK(wire.written==frondSync::Bytes({'a','b','c','d'}));
+    QTemporaryDir tmp;
+    auto base=tmp.path()+"/Frondly", pc=tmp.path()+"/Computer", card=tmp.path()+"/Card";
+    CHECK(QDir().mkpath(base) && QDir().mkpath(pc+"/été") && QDir().mkpath(card+"/Files"));
+    auto put=[](QString path,QByteArray data){
+        QFile f(path);
+        require(f.open(QIODevice::WriteOnly) && f.write(data)==data.size(),"write failed");
+    };
+    put(card+"/Files/song","123");
+    CHECK(browserWindow(base,card));
+    auto s=local(card);
+    auto pair=pairFolders(s,base,pc,"/Files","both","*.bak",{});
+    CHECK(fails([&]{checkPair(base,pc+"/été","/Other",{pair});}));
+    CHECK(fails([&]{checkPair(base,base,"/Other",{});}));
+    for (auto n:{"..","a/b","con.txt","x.","foo:bar","a\\b"}) CHECK(fails([&]{validName(n);}));
+    put(pc+"/été/photo.jpg",QByteArray(17*1024*1024,'z'));
+    put(pc+"/skip.bak","skip");
+    put(card+"/Files/song","123");
+    auto here=local(pc);
+    CHECK(sync(s,pair,base).startsWith("Files copied: 2"));
+    CHECK(!QFile::exists(card+"/Files/skip.bak"));
+    CHECK(fetch(here,"/été/photo.jpg")==fetch(s,"/Files/été/photo.jpg"));
+    CHECK(sync(s,pair,base)=="Files copied: 0");
+    put(pc+"/song","456");
+    auto low=s;
+    low.available=[] {return 1;};
+    CHECK(fails([&]{sync(low,pair,base);}));
+    auto cut=s;
+    cut.create=[&](QString path,QIODevice& input,QDateTime date){
+        QBuffer prefix;
+        prefix.setData(input.read(1));
+        prefix.open(QIODevice::ReadOnly);
+        s.create(path,prefix,date);
+        throw std::runtime_error("Disconnected");
+    };
+    const auto original=fetch(s,"/Files/song");
+    CHECK(fails([&]{sync(cut,pair,base);}));
+    CHECK(fetch(s,"/Files/song")==original);
+    auto broken=s;
+    broken.rename=[&](QString a,QString b){
+        if (a.endsWith(".part") && b.endsWith("song")) {
+            static int attempts=0;
+            require(attempts++>0,"cable cut");
+        }
+        s.rename(a,b);
+    };
+    CHECK(fails([&]{sync(broken,pair,base);}));
+    CHECK(fetch(s,"/Files/song")!=fetch(here,"/song"));
+    CHECK(sync(s,pair,base).startsWith("Files copied: 1"));
+    CHECK(sync(s,pair,base)=="Files copied: 0");
+    put(pc+"/song","789");
+    put(card+"/Files/song","abc");
+    const auto conflict=sync(s,pair,base);
+    CHECK(conflict.contains("Conflict") && sync(s,pair,base)==conflict);
+    auto second=tmp.path()+"/Music";
+    CHECK(QDir().mkdir(second) && QDir().mkdir(card+"/Media"));
+    auto music=pairFolders(s,base,second,"/Media","put","",{pair});
+    music["include"]="*.mp3";
+    put(second+"/track.MP3","audio");
+    put(second+"/other.txt","other");
+    put(card+"/Media/player.mp3","player");
+    CHECK(sync(s,music,base).startsWith("Files copied: 1"));
+    CHECK(QFile::remove(second+"/track.MP3") && QFile::remove(card+"/Media/track.MP3"));
+    CHECK(sync(s,music,base).startsWith("Files copied: 0"));
+    put(second+"/track.MP3","audio");
+    CHECK(sync(s,music,base).startsWith("Files copied: 1"));
+    CHECK(!QFile::exists(card+"/Media/other.txt") && !QFile::exists(second+"/player.mp3"));
+    CHECK(fails([&]{checkPair(base,second,"/Files/Sub",{pair});}));
+    music["mode"]="off";
+    CHECK(sync(low,music,base)=="Sync off");
+    music["mode"]="put";
+    music["deletes"]=true;
+    CHECK(QFile::remove(second+"/track.MP3"));
+    FolderPreview plan;
+    CHECK(sync(s,music,base,&plan).contains("Remove on handheld") && plan.removed==1);
+    put(card+"/Media/track.MP3","edit");
+    CHECK(fails([&]{sync(s,music,base,nullptr,&plan);}));
+    CHECK(sync(s,music,base,&plan).contains("Edit and deletion") && !plan.removed);
+    put(card+"/Media/track.MP3","audio");
+    CHECK(sync(s,music,base,&plan).contains("Remove on handheld"));
+    CHECK(sync(s,music,base,nullptr,&plan).contains("saved") && !QFile::exists(card+"/Media/track.MP3"));
+    CHECK(fails([&]{sync(s,music,base,nullptr,&plan);}));
+    CHECK(QFile::link(pc+"/song",second+"/linked"));
+    CHECK(fails([&]{sync(s,music,base);}));
+    put(pc+"/Song","collision");
+    CHECK(fails([&]{sync(s,pair,base);}));
+    CHECK(QFile::remove(pc+"/Song"));
+    EditMarker marker;
+    marker.begin(s,"/Files");
+    marker.check(s);
+    CHECK(QDir().rename(card+"/Files",card+"/Missing") && QDir().mkdir(card+"/Files"));
+    CHECK(fails([&]{sync(s,pair,base);}));
+    put(card+marker.path,QByteArray(32,'z'));
+    CHECK(fails([&]{marker.check(s);}));
+    CHECK(fails([&]{marker.finish(s);}));
+    CHECK(QFile::exists(card+marker.path));
+    put(card+"/Files/frondly-folder.id",QByteArray(32,'a'));
+    CHECK(fails([&]{sync(s,pair,base);}));
+    CHECK(QFile::exists(pc+"/song"));
+    return 0;
+} catch(const std::exception& e) {qCritical()<<e.what();return 1;}

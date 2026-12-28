@@ -65,6 +65,8 @@ struct Result {
     int conflicts{0};
     int skipped{0};
     bool usedDesktopPreflight{false};
+    QMap<quint32, QByteArray> originals;
+    qsizetype originalBytes{};
     QList<Conflict> versions;
     QList<Interrupted> interrupted;
 };

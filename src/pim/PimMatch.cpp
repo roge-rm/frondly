@@ -49,9 +49,9 @@ PimRecord desktopFields(const PimRecord& record) {
     static constexpr std::initializer_list<const char*> contacts{"firstName", "lastName", "company", "title", "note",
                                                                  "webpage", "birthday"};
     static constexpr std::initializer_list<const char*> events{
-        "summary", "note", "location", "date", "startTime", "endTime", "alarmAdvance", "alarmUnit", "repeatType",
+        "summary", "note", "location", "date", "startTime", "endTime", "endDate", "alarmAdvance", "alarmUnit", "repeatType",
         "repeatInterval", "repeatOn", "repeatWeekStart", "repeatUntil", "repeatOccurrences", "exceptions"};
-    static constexpr std::initializer_list<const char*> tasks{"summary", "note", "dueDate", "priority", "complete",
+    static constexpr std::initializer_list<const char*> tasks{"summary", "note", "dueDate", "dueTime", "priority", "complete",
                                                               "completionDate"};
     static constexpr std::initializer_list<const char*> memos{"text"};
     switch (record.kind) {

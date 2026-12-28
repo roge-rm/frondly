@@ -2,9 +2,35 @@
 
 [Back to the README](../README.md)
 
-[Install apps](#install-apps) · [Run a Windows installer](#run-a-windows-installer) · [Copy files to Windows Mobile](#copy-files-to-windows-mobile) · [Back up and restore a Palm](#back-up-and-restore-a-palm)
+[Browse storage](#browse-storage) · [Sync folders](#sync-folders) · [Install apps](#install-apps) · [Run a Windows installer](#run-a-windows-installer) · [Copy files to Windows Mobile](#copy-files-to-windows-mobile) · [Back up and restore a Palm](#back-up-and-restore-a-palm)
 
 These are tabs on the handheld's page in **Devices**. They can't be used while that handheld is syncing.
+
+## Browse storage
+
+1. On **Devices**, pick a handheld with a profile. Open **Files** and click **Connect to browse storage…**.
+2. Start HotSync on a Palm, or connect your Pocket PC or Windows Mobile handheld. Check the handheld name before opening its files.
+3. Choose the storage and double-click a folder to open it. On Windows Mobile and Pocket PC, look for the card in the top folder.
+4. Drag files from your computer into the list or click **Send…**. To copy a file back, select it and click **Save as…**.
+
+This connection leaves contacts, appointments and other syncs alone. Close the window when you're done. You can make folders. Choose **Enable edits…** to rename items or delete individual files. Frondly puts a temporary file in the folder to check for a card swap and removes it when you leave or refresh. Deleting a file keeps a recovery copy on your computer. The window shows where it went.
+
+For a Palm, choose **Internal databases** to save one database or install new ones. The list shows the creator, type and backup status reported by the Palm. **Confirmed** means Frondly read the installed contents back. For **Sent, unconfirmed**, check the Palm before trying again. Use **Apps** to replace an existing database or install something that needs a reset. Sending a PRC to a card copies the file there.
+
+Palm cards need VFS over HotSync. Windows Mobile doesn't report free space or file times through the current connection. Frondly checks the copy before renaming it. A broken connection can leave a file called `frondly-….part`. Check it and the recovery copies before removing it.
+
+## Sync folders
+
+1. Open the handheld folder in **Files**, **Connect to browse storage…**. Use a separate folder from `Frond Sync`.
+2. Click **Pair this folder…** and choose a folder on your computer.
+3. Choose **All files**, **Photos**, **Recordings** or **Music** and a direction. To skip names, enter patterns separated by semicolons, for example `*.bak;Cache`.
+4. Select the pair and click **Sync pair**. Repeat for other folders. Pairs run when you click this button.
+
+Subfolders are included. Click **Rules…** to change the direction or turn a pair off. **Copy file deletions** starts off. Turn it on to remove the other copy of a previously synced file if that copy hasn't changed. Check **Show Details** before accepting. Removed files have a recovery copy. Empty folders stay. If both copies changed, the window lists both recovery paths. Compare the files and put the version you want on both sides.
+
+Keep `frondly-folder.id` in both folders. If a card is missing or the file doesn't match, the pair stops. A cloned card with the same marker looks like the original. **Forget pair…** leaves the files in place. To reuse the folders after forgetting a pair, remove the two marker files.
+
+Files can exceed 16 MiB. The upper limit is 4 GiB less one byte, and the handheld may have a lower limit. Windows Mobile accepts Unicode names. Palm card names need to fit in Latin-1. Avoid names that differ only by case.
 
 ## Install apps
 
@@ -40,10 +66,10 @@ Open **Files** and click **Open sync folder…**. From then on, that folder sync
 
 - File names can only use plain ASCII characters that Windows allows, and files can be up to 16 MB.
 - Subfolders are skipped.
-- Deleting a file on one side deletes it on the other. Replaced and deleted files are kept in `.frond-recovery` in the folder they were in.
+- Deleting a file on one side deletes it on the other if [sync rules](connect.md#sync-rules-and-history) allow it. Replaced and deleted files are kept in `.frond-recovery` in the folder they were in.
 - If both sides change a file, each side keeps its own version.
 
-Notes made in the handheld's Notes app and saved in `Frond Sync` (`.pwi` files) also show up in **Memos** if they're plain text, in the `WM5 Notes` category. Give a memo that category to send it to the handheld as a note. On Pocket PC 2003 this needs [**Send this profile's memos to the handheld**](connect.md#pocket-pc-2003) on. If it's off, a memo that isn't on the handheld yet stays in Frondly.
+Notes made in the handheld's Notes app and saved in `Frond Sync` (`.pwi` files) also show up in **Memos** if they're plain text, in the `WM5 Notes` category. Give a memo that category to send it to the handheld as a note. Both **Memos** and **Frond Sync** must allow sending.
 
 ## Back up and restore a Palm
 

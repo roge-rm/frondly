@@ -263,7 +263,9 @@ bool serialPorts() {
     }
     CHECK(names == QStringList({"ttyUSB2", "ttyUSB10", "ttyAMA0", "ttyS2", "ttyS4", "ttyS10"}));
     CHECK(labels[0] == "ttyUSB2" && labels[1] == "ttyUSB10 (FT232R)" && labels[4] == "ttyS4 (Built-in serial port)");
-    CHECK(chosenSerialPort(&box) == "ttyUSB2");
+    CHECK(chosenSerialPort(&box).isEmpty());
+    fillSerialPorts(&box, {{"rfcomm0", {}, false}}, "rfcomm0");
+    CHECK(chosenSerialPort(&box) == "rfcomm0" && box.currentText().contains("Bluetooth"));
     fillSerialPorts(&box, ports, "ttyS4");
     CHECK(box.currentIndex() == 4 && chosenSerialPort(&box) == "ttyS4");
     // Unplugged or typed in.
@@ -336,6 +338,12 @@ bool usbChoice(const QString& root) {
         auto* connection = dialog->findChild<QComboBox*>("deviceConnection");
         CHECK(connection->findText("USB cable") >= 0);
         connection->setCurrentIndex(connection->findText("USB cable"));
+        auto* usb = dialog->findChild<QComboBox*>("deviceUsbPort");
+        CHECK(usb->isVisible());
+        auto* profile = dialog->findChild<QComboBox*>("deviceProfile");
+        profile->setCurrentText("Read-only, choose later");
+        usb->addItem("USB port 2-3", "2-3");
+        usb->setCurrentIndex(usb->count() - 1);
         CHECK(!dialog->findChild<QComboBox*>("deviceSerialPort")->isVisible());
         CHECK(!dialog->findChild<QLineEdit*>("deviceHost")->isVisible() && !dialog->findChild<QLineEdit*>("devicePeer")->isVisible());
         dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
@@ -346,7 +354,10 @@ bool usbChoice(const QString& root) {
         if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) dialog->reject();
     });
     const auto saved = configureDevice(nullptr, root, nullptr);
-    CHECK(passed && saved && saved->mode == Mode::palmUsb && saved->serialPort.isEmpty() && saved->host.isEmpty());
+    CHECK(passed && saved && saved->mode == Mode::palmUsb && saved->serialPort == "2-3" && saved->host.isEmpty());
+    CHECK(changeDevices(root, *saved, DeviceChange::add));
+    CHECK(loadDevices(root).last().serialPort == "2-3" && !loadDevices(root).last().profileId);
+    CHECK(changeDevices(root, *saved, DeviceChange::remove));
     return true;
 }
 #endif
@@ -458,6 +469,13 @@ bool pocketPcChoice(const QString& root) {
     QComboBox box;
     fillPocketPcPorts(&box, {newer, older}, false, {});
     CHECK(box.count() == 2 && box.currentText() == "Any" && box.itemData(1).toString() == "3-3.2");
+    const PocketPcPort extra{"3-2:1.2 (1234:5678)", false, {}, 2, "/dev/ttyUSB2", true};
+    for (bool mobile : {false, true}) {
+        fillPocketPcPorts(&box, {extra}, mobile, {});
+        CHECK(box.currentText() == "Any" && box.itemData(1).toString() == extra.socket);
+        fillPocketPcPorts(&box, {extra}, mobile, extra.socket);
+        CHECK(box.currentData().toString() == extra.socket);
+    }
     // The saved one stays while it's unplugged.
     fillPocketPcPorts(&box, {}, false, "3-9");
     CHECK(box.currentText() == "USB port 3-9" && box.currentData().toString() == "3-9");
@@ -610,7 +628,7 @@ bool windowsMobileChoice(const QString& root) {
         dialog->findChild<QLineEdit*>("deviceName")->setText("rx");
         box(dialog, "deviceFamily")->setCurrentIndex(box(dialog, "deviceFamily")->findText("Windows Mobile"));
         auto* connection = box(dialog, "deviceConnection");
-        CHECK(connection->count() == 2 && connection->itemText(0) == "ActiveSync over IP" && connection->itemText(1) == "USB cable");
+        CHECK(connection->count() == 3 && connection->itemData(2).toInt() == int(Mode::windowsMobileIr) && connection->itemText(0).contains("PPP, RNDIS") && connection->itemText(1) == "USB cable");
         CHECK(connection->currentIndex() == 0 && shows(dialog, true));
         connection->setCurrentIndex(1);
         CHECK(shows(dialog, false) && box(dialog, "deviceUsbPort")->currentText() == "Any");
@@ -649,6 +667,40 @@ bool windowsMobileChoice(const QString& root) {
 }
 #endif
 
+bool infraredSetup(const QString& root) {
+    const auto pin = QString("ab").repeated(32);
+    for (auto mode : {Mode::palmIr,Mode::pocketPcIr,Mode::windowsMobileIr}) {
+        for (bool network : {false,true}) {
+            SavedDevice device;
+            device.mode = mode;
+            device.id = "ir";
+            device.name = "IR";
+            device.serialPort = network ? "" : "ttyACM8";
+            device.host = network ? "pollen.local" : "";
+            device.peer = network ? pin : "";
+            CHECK(changeDevices(root,device,DeviceChange::add));
+            auto restored = loadDevices(root).last();
+            CHECK(restored.mode == mode && restored.serialPort == device.serialPort &&
+                  restored.host == device.host && restored.peer == device.peer);
+            CHECK(changeDevices(root,device,DeviceChange::remove));
+#if defined(FRONDLY_SERIAL) && defined(FRONDLY_POCKET_PC)
+            bool correct = false;
+            QTimer::singleShot(0,[&] {
+                auto* d = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                correct = d->findChild<QComboBox*>("deviceSerialPort")->isVisible() != network &&
+                    d->findChild<QLineEdit*>("pollenFingerprint")->isVisible() == network;
+                d->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+                if (d->isVisible()) d->reject();
+            });
+            auto edited = configureDevice(nullptr,root,&restored);
+            CHECK(correct && edited && edited->mode == mode && edited->serialPort == device.serialPort &&
+                  edited->host == device.host && edited->peer == device.peer);
+#endif
+        }
+    }
+    return true;
+}
+
 bool question() {
     CHECK(handheldQuestionText("My Palm", "Home", dan, {"palm:00005678:Sam", "Sam"})
               .startsWith("My Palm syncs with “Dan”, but “Sam” connected."));
@@ -679,6 +731,7 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     QTemporaryDir data;
     if (!data.isValid() || !savedDevices(data.path()) || !usbDevice(data.path()) || !devicesFrom060(data.path()) || !damagedDevices(data.path()) || !changes(data.path()) || !serialPorts()) return 1;
+    if (!infraredSetup(data.path())) return 1;
     if (!expected(data.path()) || !question() || !dialogErrors(data.path())) return 1;
 #ifdef FRONDLY_SERIAL
     if (!savedPort(data.path())) return 1;

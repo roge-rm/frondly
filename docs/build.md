@@ -35,6 +35,8 @@ Use source and build folders without spaces in their paths for the installer hel
 
 Use MinGW-w64 with Qt. Run `tools/fetch-frond.sh` in a POSIX shell such as Git Bash.
 
+See [Windows and Mac test packages](desktop-hosts.md#building-a-test-package) for the cross-build and macOS instructions.
+
 ## Update Frond
 
 `tools/fetch-frond.sh` downloads the Frond revision in `frond-revision`. If you have Frond checked out, pass its folder to use that copy of the revision.

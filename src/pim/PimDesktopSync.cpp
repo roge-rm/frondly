@@ -1,3 +1,5 @@
+#include "../RecordSnapshot.h"
+#include "../SyncRules.h"
 #include "PimDesktopSync.h"
 
 #include <QCoreApplication>
@@ -45,10 +47,6 @@ bool stopped() {
     return QThread::currentThread()->isInterruptionRequested();
 }
 
-bool palmAssignment(const frondSync::Assignment& assignment, const Profile& profile) {
-    return assignment.profileId == profile.id && assignment.kind == "palm";
-}
-
 QString kindKey(PimKind kind) {
     return QString::fromLatin1(frondSync::PimKindName(kind));
 }
@@ -83,37 +81,6 @@ bool decodeSource(const QJsonObject& value, Source& source) {
 QString sourceKey(const Source& source) {
     return hash({{"provider", source.provider}, {"account", source.account}, {"collection", source.collection.id},
                  {"kind", kindKey(source.collection.kind)}});
-}
-
-QJsonObject dataOf(const PimRecord& record) {
-    QJsonObject fields;
-    QJsonObject extras;
-    for (const auto& [key, value] : record.fields)
-        fields.insert(QString::fromStdString(key), QString::fromStdString(value));
-    for (const auto& [key, value] : record.extras) {
-        const auto* data = reinterpret_cast<const char*>(value.data());
-        extras.insert(QString::fromStdString(key), QString::fromLatin1(QByteArray(data, qsizetype(value.size())).toBase64()));
-    }
-    return {{"fields", fields}, {"extras", extras}, {"category", QString::fromStdString(record.category)},
-            {"secret", record.secret}, {"archived", record.archived}, {"deleted", record.deleted}};
-}
-
-PimRecord recordOf(PimKind kind, const QJsonObject& value) {
-    PimRecord record;
-    record.kind = kind;
-    record.category = value.value("category").toString().toStdString();
-    record.secret = value.value("secret").toBool();
-    record.archived = value.value("archived").toBool();
-    record.deleted = value.value("deleted").toBool();
-    const auto fields = value.value("fields").toObject();
-    for (auto it = fields.begin(); it != fields.end(); ++it)
-        record.fields.emplace(it.key().toStdString(), it.value().toString().toStdString());
-    const auto extras = value.value("extras").toObject();
-    for (auto it = extras.begin(); it != extras.end(); ++it) {
-        const auto decoded = QByteArray::fromBase64(it.value().toString().toLatin1());
-        record.extras.emplace(it.key().toStdString(), frondSync::Bytes(decoded.begin(), decoded.end()));
-    }
-    return record;
 }
 
 bool excluded(const PimRecord& record) {
@@ -359,7 +326,6 @@ struct Entry {
     Item item;
     std::optional<Change> change;
     QHash<int, Change> choices;
-    bool overPalmLimits{};
 };
 
 // Two unlinked records that may be the same one.
@@ -371,95 +337,14 @@ struct Pair {
 
 PimRecord mergeRemote(PimRecord local, const QJsonObject& previous, const PimRecord& remote);
 
-using CategoryNames = QSet<QString>;
-
-QStringList palmDatabases(PimKind kind) {
-    switch (kind) {
-        case PimKind::contacts: return {"AddressDB", "ContactsDB-PAdd"};
-        case PimKind::calendar: return {"DatebookDB", "CalendarDB-PDat"};
-        case PimKind::tasks: return {"ToDoDB", "TasksDB-PTod"};
-        case PimKind::memos: return {"MemoDB", "MemosDB-PMem"};
-    }
-    return {};
-}
-
-std::optional<CategoryNames> backupCategories(Ledger& ledger, const std::string& device, const std::string& name) {
-    frondSync::Bytes file;
-    frondSync::PalmDb database;
-    std::string error;
-    if (!ledger.store.LoadBackup(device, name, file) || !frondSync::PalmDb::Read(file, database, error) ||
-        database.appInfo.size() < 276) return std::nullopt;
-    CategoryNames result;
-    // Palm category slot zero is uncategorized. The remaining labels are 16 bytes each.
-    for (size_t slot = 1; slot < 16; ++slot) {
-        const auto begin = database.appInfo.begin() + 2 + slot * 16;
-        const auto end = std::find(begin, begin + 16, 0);
-        if (begin != end) result.insert(QString::fromStdString(frondSync::PalmPimText(frondSync::Bytes(begin, end))));
-    }
-    return result;
-}
-
-bool fitsPalm(const PimRecord& record) {
-    frondSync::Bytes bytes;
-    std::string error;
-    if (!frondSync::EncodePalmPimText(record.category, bytes) || bytes.size() > 15) return false;
-    for (const auto format : {frondSync::PalmPimFormat::classic, frondSync::PalmPimFormat::garnet})
-        if (!frondSync::EncodePalmPim(record, format, bytes, error) || bytes.size() > 0xffff - 8) return false;
-    return true;
-}
-
-// Keeps imports within what a Palm can store. Does nothing for a profile with only Windows Mobile handhelds.
-class PalmLimits {
- public:
-    void open(const Profile& profile, Ledger& ledger, PimKind kind, const QMap<qint64, PimRecord>& local) {
-        const auto assignments = ledger.library.Assignments();
-        const auto assignedPalm = [&](const frondSync::Assignment& assignment) {
-            return palmAssignment(assignment, profile);
-        };
-        if (profile.hasOnlyWindowsMobile && profile.hasOnlyWindowsMobile(ledger.store.PcId()) &&
-            std::none_of(assignments.begin(), assignments.end(), assignedPalm)) return;
-        active = true;
-        CategoryNames localNames;
-        for (const auto& record : local)
-            if (!record.deleted && !record.archived && !record.category.empty())
-                localNames.insert(QString::fromStdString(record.category));
-        known = {localNames};
-        for (const auto& assignment : assignments) {
-            if (!assignedPalm(assignment)) continue;
-            for (const auto& name : palmDatabases(kind)) {
-                const auto stored = backupCategories(ledger, assignment.deviceKey, name.toStdString());
-                if (stored) known.append(localNames | *stored);
-            }
-        }
-    }
-
-    bool fits(const PimRecord& record) const {
-        if (!active) return true;
-        const auto category = QString::fromStdString(record.category);
-        return (category.isEmpty() || std::all_of(known.cbegin(), known.cend(), [&](const auto& names) {
-                    return names.size() < 15 || names.contains(category);
-                })) && fitsPalm(record);
-    }
-
-    bool take(const PimRecord& record) {
-        if (!fits(record)) return false;
-        if (!record.category.empty()) for (auto& names : known) names.insert(QString::fromStdString(record.category));
-        return true;
-    }
-
- private:
-    bool active{};
-    QList<CategoryNames> known;
-};
-
 struct Plan {
     Preview preview;
     QMap<qint64, PimRecord> local;
     QMap<QString, RemoteRecord> remote;
     QList<Entry> entries;
     QList<Pair> pairs;
-    PalmLimits limits;
     Collection collection;
+    bool uncertainAbsence{};
     QString scope;
 };
 
@@ -477,6 +362,8 @@ Error load(Provider& provider, const Source& source, Ledger& ledger, Plan& plan)
     });
     if (match == collections.cend()) return fail(tr("The selected collection is no longer available."), Status::conflict);
     plan.collection = *match;
+    // EventKit has a bounded date range. Desktop access can also change between reads.
+    plan.uncertainAbsence = source.provider == "apple" || source.provider == "outlook" || source.provider == "graph";
     Snapshot snapshot;
     if (const auto error = provider.snapshot(plan.collection, snapshot); error.status != Status::ok) return error;
     if (!snapshot.complete) return fail(tr("The desktop source returned an incomplete list. No changes were made."), Status::retryLater);
@@ -677,6 +564,8 @@ class Planner {
     }
 
     void planLinked(const PimRecord& record, const RemoteRecord* item, const QJsonObject& link) {
+        if (!item && plan.uncertainAbsence && !link.value("remote").toString().isEmpty())
+            return void(skip(&record, nullptr, tr("The linked item is outside the current desktop list.")));
         const QString id = link.value("remote").toString();
         const auto local = dataOf(record);
         const auto remote = item ? dataOf(item->record) : QJsonObject{};
@@ -902,26 +791,6 @@ PimRecord imported(const Provider& provider, const Plan& plan, const Ledger& led
                     plan.local.value(change.local), plan.remote.value(change.remote).record, change.whole);
 }
 
-void applyPalmLimits(const Provider& provider, const Ledger& ledger, Plan& plan) {
-    for (auto& entry : plan.entries) {
-        if (!entry.change || entry.change->action != Change::Action::import ||
-            plan.limits.take(imported(provider, plan, ledger, *entry.change))) continue;
-        entry.change.reset();
-        entry.item.action = Item::Action::skip;
-        entry.item.reason = tr("Exceeds Palm limits.");
-        entry.overPalmLimits = true;
-    }
-    for (auto& entry : plan.entries) {
-        const auto choice = static_cast<int>(Choice::keepDesktop);
-        const auto found = entry.choices.constFind(choice);
-        if (found == entry.choices.cend() || found->action != Change::Action::import ||
-            plan.limits.fits(imported(provider, plan, ledger, *found))) continue;
-        entry.choices.remove(choice);
-        entry.item.options.removeIf([](const Option& option) { return option.choice == Choice::keepDesktop; });
-        entry.item.reason += ' ' + tr("The desktop version exceeds Palm limits.");
-    }
-}
-
 void count(Plan& plan) {
     using Shown = Item::Action;
     auto& preview = plan.preview;
@@ -936,7 +805,6 @@ void count(Plan& plan) {
             case Shown::link: ++preview.links; break;
             case Shown::skip:
                 ++preview.skipped;
-                preview.palmSkipped += entry.overPalmLimits;
                 break;
             case Shown::conflict: break;
         }
@@ -948,10 +816,8 @@ Error planSync(const Profile& profile, Provider& provider, const Source& source,
                bool includeDeletions, Plan& plan) {
     if (const auto error = load(provider, source, ledger, plan); error.status != Status::ok) return error;
     plan.scope = sourceKey(source);
-    plan.limits.open(profile, ledger, plan.collection.kind, plan.local);
     if (const auto error = Planner(plan, ledger, provider, plan.scope, includeDeletions).run(); error.status != Status::ok)
         return error;
-    applyPalmLimits(provider, ledger, plan);
     count(plan);
 
     QJsonArray locals, remotes, planned;
@@ -972,14 +838,7 @@ Error planSync(const Profile& profile, Provider& provider, const Source& source,
 }
 
 // Turns the plan and the choices into the changes to make. Nothing has been written yet.
-Error resolve(const Provider& provider, const Ledger& ledger, Plan& plan, const Choices& choices, QList<Change>& changes,
-              QStringList& skipped) {
-    // The preview checked each choice alone. Together they can still need too many Palm categories.
-    const auto append = [&](const Change& change) {
-        if (change.action != Change::Action::import || plan.limits.take(imported(provider, plan, ledger, change)))
-            changes.append(change);
-        else skipped.append(tr("%1: %2").arg(title(plan.remote.value(change.remote).record), tr("Exceeds Palm limits.")));
-    };
+Error resolve(Plan& plan, const Choices& choices, QList<Change>& changes) {
     QSet<QString> unused(choices.keyBegin(), choices.keyEnd());
     QSet<qint64> joinedLocal;
     QSet<QString> joinedRemote;
@@ -1001,7 +860,7 @@ Error resolve(const Provider& provider, const Ledger& ledger, Plan& plan, const 
             joinedLocal.insert(change->local);
             joinedRemote.insert(change->remote);
         }
-        append(*change);
+        changes.append(*change);
     }
     if (!unused.isEmpty())
         return fail(tr("A choice no longer fits its record. Preview the records again."), Status::conflict);
@@ -1022,7 +881,7 @@ Error resolve(const Provider& provider, const Ledger& ledger, Plan& plan, const 
             changes.append({Change::Action::exportRecord, pair.local, {}});
         const auto& item = plan.remote[pair.remote];
         if (separateRemote.take(pair.remote) && !joinedRemote.contains(pair.remote) && item.supported && !excluded(item.record))
-            append({Change::Action::import, 0, pair.remote});
+            changes.append({Change::Action::import, 0, pair.remote});
     }
     // A write that keeps failing can't hold up the others.
     std::stable_partition(changes.begin(), changes.end(), [](const Change& change) { return !change.retry; });
@@ -1193,7 +1052,7 @@ Error changeRemote(Provider& provider, const Collection& collection, Ledger& led
 }
 
 bool isLarge(int deletions, int linked) {
-    return deletions && (deletions >= linked || deletions >= 20 || (deletions >= 3 && deletions * 4 >= linked));
+    return frondSync::largeRemoval(deletions,linked);
 }
 
 Error applyChanges(Provider& provider, const Plan& plan, Ledger& ledger, const QString& scope,
@@ -1230,9 +1089,18 @@ Error applyChanges(Provider& provider, const Plan& plan, Ledger& ledger, const Q
 
 }  // namespace
 
-Error readSource(const Profile& selected, PimKind kind, std::optional<Source>& result) {
+Error sourceStamp(const Profile& selected, QString& stamp) {
     Ledger ledger;
     if (const auto error = ledger.open(selected); error.status != Status::ok) return error;
+    stamp = hash(ledger.sources);
+    return {};
+}
+
+Error readSource(const Profile& selected, PimKind kind, std::optional<Source>& result, const QString& stamp) {
+    Ledger ledger;
+    if (const auto error = ledger.open(selected); error.status != Status::ok) return error;
+    if (!stamp.isEmpty() && stamp != hash(ledger.sources))
+        return fail(tr("Sync sources changed. Check them and start a new sync."), Status::conflict);
     const auto saved = ledger.sources.value(kindKey(kind));
     result.reset();
     if (saved.isUndefined()) return {};
@@ -1296,7 +1164,7 @@ Error previewSync(const Profile& selected, const Source& source, Provider& provi
 }
 
 Error applySync(const Profile& selected, const Source& source, Provider& provider, bool includeDeletions,
-                const QString& ticket, Outcome& result, const Choices& choices, bool allowLargeDeletion) {
+                const QString& ticket, Outcome& result, const Choices& choices, bool allowLargeDeletion, bool deferOutbound) {
     Ledger ledger;
     if (const auto error = ledger.open(selected); error.status != Status::ok) return error;
     Plan plan;
@@ -1304,13 +1172,16 @@ Error applySync(const Profile& selected, const Source& source, Provider& provide
     if (ticket.isEmpty() || plan.preview.ticket != ticket)
         return fail(tr("The records changed after the preview. Preview them again."), Status::conflict);
     QList<Change> changes;
-    if (const auto error = resolve(provider, ledger, plan, choices, changes, result.skipped); error.status != Status::ok) return error;
+    if (const auto error = resolve(plan, choices, changes); error.status != Status::ok) return error;
     if (const auto large = largeDeletion(plan.preview, choices); large && !allowLargeDeletion) {
         result.kept = int(changes.removeIf([&](const Change& change) {
             return (large.local && change.action == Change::Action::removeLocal) ||
                    (large.desktop && change.action == Change::Action::removeRemote);
         }));
     }
+    if (deferOutbound) changes.removeIf([](const Change& change) {
+        return change.action == Change::Action::exportRecord || change.action == Change::Action::removeRemote;
+    });
     const auto error = applyChanges(provider, plan, ledger, sourceKey(source), changes, result);
     // Everything is saved already, so a failure here only leaves the changes for the next run.
     if (ledger.changes) ledger.save();

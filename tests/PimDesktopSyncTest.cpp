@@ -253,6 +253,39 @@ void testExtraEntries() {
     check(desktop.phones().size() == 8 && desktop.streets().size() == 4, "An import changed the desktop");
 }
 
+void testRecordDetails() {
+    QString error;
+    PimRecord row;
+    const QByteArray card = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c\r\nFN:Alex\r\nN:;Alex;;;\r\n"
+        "PHOTO;ENCODING=b;TYPE=JPEG:SGVsbG8=\r\nX-CUSTOM:kept\r\nBDAY:1980-01-02\r\nEND:VCARD\r\n";
+    check(decodeVCard(card, row, error), "Read contact");
+    row.fields["title"] = "Carpenter";
+    const auto changed = encodeVCard(row, {}, card, error);
+    check(changed.contains("SGVsbG8=") && changed.contains("X-CUSTOM:kept") && decodeVCard(changed, row, error)
+          && row.fields["birthday"] == "1980-01-02", "Contact detail lost");
+    for (const bool event : {true, false}) {
+        const auto kind = event ? PimKind::calendar : PimKind::tasks;
+        const QByteArray component = event ? "VEVENT" : "VTODO";
+        const QByteArray dates = event
+            ? "DTSTART;TZID=America/Toronto:20260307T231500\r\nDTEND;TZID=America/Toronto:20260308T031500\r\nTRANSP:TRANSPARENT\r\n"
+            : "DUE;TZID=America/Toronto:20260308T151500\r\nSTATUS:COMPLETED\r\nCOMPLETED:20260308T171523Z\r\n";
+        const auto raw = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:" + component + "\r\nUID:a\r\nSUMMARY:One\r\n" +
+            dates + "X-OTHER:kept\r\nEND:" + component + "\r\nEND:VCALENDAR\r\n";
+        check(decodeICalendar(raw, kind, row, error), "Read timed record");
+        check(event ? row.fields["endDate"] == "2026-03-08" && row.fields["endTime"] == "03:15"
+                    : row.fields["dueTime"] == "15:15", "Missing time");
+        row.fields["summary"] = "Two";
+        auto output = encodeICalendar(row, {}, raw, error);
+        PimRecord again;
+        check(output.contains("X-OTHER:kept") && output.contains("America/Toronto") &&
+              output.contains(event ? "TRANSP:TRANSPARENT" : "COMPLETED:20260308T171523Z") &&
+              decodeICalendar(output, kind, again, error) && again.fields == row.fields, "Unrelated edit lost details");
+        row.fields[event ? "endTime" : "dueTime"] = "16:15";
+        output = encodeICalendar(row, {}, output, error);
+        check(decodeICalendar(output, kind, again, error) && again.fields == row.fields, "Time edit lost details");
+    }
+}
+
 void testGuests() {
     TextProvider calendar(PimKind::calendar);
     const QByteArray plain = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:guests\r\n"
@@ -1867,13 +1900,13 @@ int main(int argc, char** argv) {
     handheldRemote.records.insert("category", {"category", "1", longCategory});
     handheldRemote.records.insert("size", {"size", "1", longNote});
     const auto portable = preview(unassigned, contacts, handheldRemote);
-    check(portable.palmSkipped == 3 && !portable.hasChanges(), "Unknown handheld profile admitted out-of-range records");
+    check(portable.toFrondly == 3, "Palm limits blocked a profile import");
     check(preview(winmo, contacts, handheldRemote).toFrondly == 3, "Windows Mobile-only profile was restricted to Palm data");
 
     const std::string palmDevice = "palm:range-test";
     check(library.Assign(palmDevice, handheldInfo.id, error, "palm"), "Assign Palm profile");
     const auto mixed = preview(winmo, contacts, handheldRemote);
-    check(mixed.palmSkipped == 3 && !mixed.hasChanges(), "Palm assignment did not override Windows Mobile config");
+    check(mixed.toFrondly == 3, "Palm limits blocked a profile import");
     frondSync::SyncProfile handheldLocal;
     check(handheldLocal.Open(library.ProfilePath(handheldInfo), error), "Open handheld range profile");
     frondSync::PalmDb palmBook;
@@ -1893,9 +1926,9 @@ int main(int argc, char** argv) {
     newCategory.category = "Full 15";
     handheldRemote.records.insert("existing", {"existing", "1", newCategory});
     const auto categoryRoom = preview(winmo, contacts, handheldRemote);
-    check(categoryRoom.palmSkipped == 4 && categoryRoom.toFrondly == 1, "Known Palm category capacity was ignored");
-    apply(winmo, contacts, handheldRemote, categoryRoom, 1);
-    check(handheldLocal.PimRecords(PimKind::contacts).size() == 1, "Unsupported Palm contacts were imported");
+    check(categoryRoom.toFrondly == 5, "Palm limits blocked a profile import");
+    apply(winmo, contacts, handheldRemote, categoryRoom, 5);
+    check(handheldLocal.PimRecords(PimKind::contacts).size() == 5, "Rich profile contacts missing");
 
     handheldRemote.book.kind = PimKind::calendar;
     handheldRemote.records.clear();
@@ -1906,11 +1939,12 @@ int main(int argc, char** argv) {
     event.fields = {{"summary", "Future event"}, {"date", "2035-01-01"}};
     handheldRemote.records.insert("date", {"date", "1", event});
     const auto future = preview(winmo, calendar, handheldRemote);
-    check(future.palmSkipped == 1 && !future.hasChanges(), "Date outside the Palm range was admitted");
+    check(future.toFrondly == 1, "Palm limits blocked a profile import");
 #if defined(FRONDLY_PIM_DAV) || defined(FRONDLY_PIM_EVOLUTION)
     TextProvider card(PimKind::contacts);
     testContactSlots(vCardDesktop(card));
     testExtraEntries();
+    testRecordDetails();
     testGuests();
     testFailedWrites();
     testFailedDeletes();

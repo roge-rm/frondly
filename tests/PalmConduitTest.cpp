@@ -16,6 +16,7 @@
 #include "HelperPaths.h"
 #include "PalmConduitProcess.h"
 #include "PalmSimulator.h"
+#include "SyncSample.h"
 #include "sync/SyncManager.h"
 
 #define CHECK(condition) \
@@ -104,6 +105,50 @@ bool withoutConduits(const char* name, const std::string& expected) {
     return true;
 }
 
+bool recordDetails(const std::string& root) {
+    using namespace frondSync;
+    SyncProfile store;
+    std::string error;
+    SyncLibrary library;
+    ProfileInfo info;
+    CHECK(library.Open(root, error) && library.CreateProfile("Details", info, error));
+    CHECK(store.Open(library.ProfilePath(info), error));
+    for (auto format : {PalmPimFormat::classic, PalmPimFormat::garnet}) {
+        for (auto source : syncSample::records()) {
+            const bool contact = source.kind == PimKind::contacts;
+            if (contact) {
+                source.fields["phone1"] = "555";
+                source.fields["phoneLabel1"] = "7";
+                source.fields["phone7"] = "456";
+                source.fields["street2"] = "Second";
+                source.fields["birthday"] = "1980-10-20";
+                source.fields["custom9"] = "Extra";
+            }
+            const auto tail = format == PalmPimFormat::classic ? "palm-classic.tail" : "palm-garnet.tail";
+            source.extras[tail] = {0, 0x81, 0xff};
+            source.extras["other"] = {4, 5};
+            Bytes raw;
+            CHECK(EncodePalmPim(source, format, raw, error));
+            PimRecord native;
+            CHECK(DecodePalmPim(source.kind, format, raw, native, error));
+            native.category = source.category;
+            native.secret = source.secret;
+            auto row = source;
+            ApplyPalmPim(native, format, row);
+            CHECK(store.SavePimRecord(row, error));
+            auto saved = store.FindPimRecord(row.id);
+            CHECK(saved && saved->extras == source.extras && syncSample::containsFields(*saved, source));
+            saved->category = "Edited";
+            CHECK(store.SavePimRecord(*saved, error));
+            const auto again = store.FindPimRecord(row.id);
+            Bytes changed;
+            CHECK(again && again->secret == source.secret && again->category == "Edited");
+            CHECK(EncodePalmPim(*again, format, changed, error) && changed == raw);
+        }
+    }
+    return true;
+}
+
 // Wine isn't to blame when the computer is out of something.
 bool outOfFiles() {
     rlimit before{};
@@ -138,6 +183,8 @@ int main(int argc, char** argv) {
         qInfo("%s: %s", name, passed ? "passed" : "FAILED");
         failures += !passed;
     };
+    run("Record details", recordDetails(options.root));
+    if (app.arguments().contains("--details")) return failures ? 1 : 0;
     run("finding the helper", lookup());
     qunsetenv(hostVariable);
     run("no helper", withoutConduits("No helper", "The helper PalmConduitHost.exe is missing."));

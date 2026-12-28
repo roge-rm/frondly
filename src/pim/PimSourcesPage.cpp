@@ -1,3 +1,4 @@
+#include "../PreviewColumns.h"
 #include "PimSourcesPage.h"
 
 #include <QCheckBox>
@@ -29,6 +30,9 @@
 #include <memory>
 
 #include "Theme.h"
+#include "native/NativeProvider.h"
+#include "native/Graph.h"
+#include <QUuid>
 
 #ifdef FRONDLY_PIM_EVOLUTION
 #include "evolution/EvolutionProvider.h"
@@ -57,15 +61,23 @@ QLabel* label(const QString& text = {}, QWidget* parent = nullptr) {
 }
 
 QString providerName(const QString& id) {
+    if (id == "outlook") return tr("Classic Outlook");
+    if (id == "apple") return tr("Apple Contacts and Calendar");
     if (id == "evolution") return tr("Evolution and GNOME");
     if (id == "dav") return tr("CardDAV and CalDAV");
+    if (id == "graph") return tr("Microsoft 365");
     if (id == "google") return tr("Google");
     return tr("Frondly local profile");
 }
 
 std::unique_ptr<Provider> makeProvider(const QString& id, const QJsonObject& settings, const QString& secret, PimKind kind) {
+    if (id == "graph") return native::graph(kind, secret);
 #ifdef FRONDLY_PIM_EVOLUTION
     if (id == "evolution") return makeEvolutionProvider();
+#elif defined(Q_OS_WIN)
+    if (id == "outlook") return native::provider(kind, native::openStore());
+#elif defined(Q_OS_MACOS)
+    if (id == "apple") return native::provider(kind, native::openStore());
 #endif
 #ifdef FRONDLY_PIM_DAV
     if (id == "dav") return makeDavProvider(QUrl(settings.value("endpoint").toString()),
@@ -119,8 +131,6 @@ QString summary(const Preview& changes) {
     if (changes.otherSource)
         text += '\n' + tr("Records linked to another source %1  ·  Matching ones to link again %2")
             .arg(changes.otherSource).arg(changes.relinked);
-    if (changes.palmSkipped)
-        text += '\n' + tr("Skipped %1 that exceed Palm limits.").arg(changes.palmSkipped);
     return text;
 }
 
@@ -177,6 +187,8 @@ SourcesPage::SourcesPage(QWidget* parent) : QWidget(parent) {
     providerBox->addItem(providerName("local"), "local");
 #ifdef FRONDLY_PIM_EVOLUTION
     providerBox->addItem(providerName("evolution"), "evolution");
+#elif defined(Q_OS_WIN)
+    providerBox->addItem(providerName("outlook"), "outlook");
 #endif
 #ifdef FRONDLY_PIM_DAV
     providerBox->addItem(providerName("dav"), "dav");
@@ -195,17 +207,15 @@ SourcesPage::SourcesPage(QWidget* parent) : QWidget(parent) {
     usernameLabel->setBuddy(usernameBox);
     form->addRow(usernameLabel, usernameBox);
 
-#ifdef FRONDLY_PIM_GOOGLE
-    googleAccountButton = new QPushButton(tr("Change Google account…"), this);
-    googleAccountButton->setObjectName("pimGoogleAccount");
-    form->addRow(googleAccountButton);
-    connect(googleAccountButton, &QPushButton::clicked, this, [this] {
-        googleSessions.remove(static_cast<int>(currentKind()));
+    accountButton = new QPushButton(tr("Change account…"), this);
+    accountButton->setObjectName("pimGoogleAccount");
+    form->addRow(accountButton);
+    connect(accountButton, &QPushButton::clicked, this, [this] {
+        cloudSessions.remove(static_cast<int>(currentKind()) + (providerBox->currentData() == "graph" ? 4 : 0));
         discovered = {};
         collectionBox->clear();
         discover();
     });
-#endif
 
     auto* collections = new QHBoxLayout;
     collectionBox = new QComboBox(this);
@@ -220,7 +230,18 @@ SourcesPage::SourcesPage(QWidget* parent) : QWidget(parent) {
     form->addRow(tr("Collection"), collectionRow);
     layout->addLayout(form);
     selectButton = new QPushButton(tr("Use source"), this);
-    layout->addWidget(selectButton, 0, Qt::AlignLeft);
+    auto* selection = new QHBoxLayout;
+    selection->addWidget(selectButton);
+    reconnectButton = new QPushButton(tr("Reconnect saved source…"), this);
+    selection->addWidget(reconnectButton);
+    selection->addStretch();
+    layout->addLayout(selection);
+    connect(reconnectButton, &QPushButton::clicked, this, [this] {
+        if (!activeSource || worker) return;
+        forget({activeSource->provider, activeSource->settings, {}, currentKind()});
+        deletionsBox->setChecked(false);
+        preview();
+    });
 
     evolutionNotice = label(tr("Finish editing in Evolution before syncing."), this);
     layout->addWidget(evolutionNotice);
@@ -296,6 +317,16 @@ void SourcesPage::refresh() {
     usernameBox->clear();
     deletionsBox->setChecked(false);
     providerBox->setCurrentIndex(0);
+    const int graph = providerBox->findData("graph");
+    const bool cloud = currentKind() == PimKind::contacts || currentKind() == PimKind::calendar;
+    if (cloud && graph < 0) providerBox->addItem(providerName("graph"), "graph");
+    if (!cloud && graph >= 0) providerBox->removeItem(graph);
+#ifdef Q_OS_MACOS
+    const int apple = providerBox->findData("apple");
+    const bool supported = currentKind() == PimKind::contacts || currentKind() == PimKind::calendar;
+    if (supported && apple < 0) providerBox->addItem(providerName("apple"), "apple");
+    if (!supported && apple >= 0) providerBox->removeItem(apple);
+#endif
 #ifdef FRONDLY_PIM_GOOGLE
     const auto kind = currentKind();
     const auto googleIndex = providerBox->findData("google");
@@ -344,23 +375,22 @@ void SourcesPage::refreshControls() {
     selectButton->setEnabled(ready && (local ? activeSource.has_value() : collectionBox->currentIndex() >= 0));
     const bool active = activeSource && providerBox->findData(activeSource->provider) >= 0;
     evolutionNotice->setVisible(active && activeSource->provider == "evolution");
-#ifdef FRONDLY_PIM_GOOGLE
-    googleAccountButton->setVisible(id == "google" && googleSessions.contains(static_cast<int>(currentKind())));
-    googleAccountButton->setEnabled(ready);
-#endif
+    accountButton->setVisible((id == "google" || id == "graph") &&
+        cloudSessions.contains(static_cast<int>(currentKind()) + (id == "graph" ? 4 : 0)));
+    accountButton->setEnabled(ready);
+    reconnectButton->setVisible(active);
+    reconnectButton->setEnabled(ready && active);
     previewButton->setEnabled(ready && active);
     deletionsBox->setEnabled(ready && active);
 }
 
-std::optional<SourcesPage::Credentials> SourcesPage::credentials(const QString& provider, const QJsonObject& settings) {
-    Credentials result{provider, settings, {}, currentKind()};
-#ifdef FRONDLY_PIM_GOOGLE
-    if (provider == "google") {
-        result.secret = authorizeGoogle(result.kind);
+std::optional<SourcesPage::Credentials> SourcesPage::credentials(const QString& provider, const QJsonObject& settings, PimKind kind) {
+    Credentials result{provider, settings, {}, kind};
+    if (provider == "google" || provider == "graph") {
+        result.secret = authorizeCloud(result.kind, provider == "graph");
         if (result.secret.isEmpty()) return std::nullopt;
         return result;
     }
-#endif
     if (provider != "dav") return result;
     const auto endpoint = QUrl(settings.value("endpoint").toString());
     const auto username = settings.value("username").toString();
@@ -384,27 +414,38 @@ std::optional<SourcesPage::Credentials> SourcesPage::credentials(const QString& 
     return result;
 }
 
-#ifdef FRONDLY_PIM_GOOGLE
-QString SourcesPage::authorizeGoogle(PimKind kind) {
-    const int cacheKey = static_cast<int>(kind);
-    const auto saved = googleSessions.value(cacheKey);
+QString SourcesPage::authorizeCloud(PimKind kind, bool microsoft) {
+    const int cacheKey = static_cast<int>(kind) + (microsoft ? 4 : 0);
+    const auto saved = cloudSessions.value(cacheKey);
     if (saved.expires > QDateTime::currentDateTimeUtc()) return saved.token;
-    if (googleClientFile.isEmpty()) {
-        googleClientFile = QFileDialog::getOpenFileName(this, tr("Choose Google desktop OAuth client"),
-                                                       {}, tr("JSON files (*.json)"));
-        if (googleClientFile.isEmpty()) return {};
-    }
     google::OAuthClient client;
-    if (const auto error = google::readDesktopClient(googleClientFile, client); error.status != Status::ok) {
-        googleClientFile.clear();
-        report(error);
-        return {};
+    if (microsoft) {
+        bool ok = false;
+        const auto id = QInputDialog::getText(this, tr("Microsoft 365"), tr("Application (client) ID"),
+                                               QLineEdit::Normal, microsoftClient, &ok);
+        if (!ok) return {};
+        if (QUuid(id.trimmed()).isNull()) {
+            report({Status::failed, tr("Enter the application ID from Microsoft Entra.")});
+            return {};
+        }
+        microsoftClient = QUuid(id.trimmed()).toString(QUuid::WithoutBraces);
+        client = {microsoftClient, {}, true};
+    } else {
+        if (googleClientFile.isEmpty()) {
+            googleClientFile = QFileDialog::getOpenFileName(this, tr("Choose Google desktop OAuth client"),
+                                                           {}, tr("JSON files (*.json)"));
+            if (googleClientFile.isEmpty()) return {};
+        }
+        if (const auto error = google::readDesktopClient(googleClientFile, client); error.status != Status::ok) {
+            googleClientFile.clear();
+            report(error);
+            return {};
+        }
     }
-
     QDialog signIn(this);
-    signIn.setWindowTitle(tr("Sign in to Google"));
+    signIn.setWindowTitle(microsoft ? tr("Sign in to Microsoft 365") : tr("Sign in to Google"));
     auto* layout = new QVBoxLayout(&signIn);
-    layout->addWidget(label(tr("Finish Google sign-in in your browser."), &signIn));
+    layout->addWidget(label(tr("Finish sign-in in your browser."), &signIn));
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, &signIn);
     connect(buttons, &QDialogButtonBox::rejected, &signIn, &QDialog::reject);
     layout->addWidget(buttons);
@@ -433,14 +474,13 @@ QString SourcesPage::authorizeGoogle(PimKind kind) {
     }
     thread->wait();
     if (error.status != Status::ok) {
-        if (browserFailed->load()) error.message = tr("Could not open the browser for Google sign-in.");
+        if (browserFailed->load()) error.message = tr("Could not open the browser for sign-in.");
         report(error);
         return {};
     }
-    googleSessions.insert(cacheKey, session);
+    cloudSessions.insert(cacheKey, session);
     return session.token;
 }
-#endif
 
 void SourcesPage::discover() {
     QJsonObject settings;
@@ -449,7 +489,7 @@ void SourcesPage::discover() {
         settings.insert("endpoint", endpointBox->text().trimmed());
         settings.insert("username", usernameBox->text().trimmed());
     }
-    const auto auth = credentials(provider, settings);
+    const auto auth = credentials(provider, settings, currentKind());
     if (!auth) return;
     const auto profileId = profile.id;
     const auto requestedKind = currentKind();
@@ -469,10 +509,14 @@ void SourcesPage::discover() {
             report(result->error);
             return;
         }
+        QHash<QString, int> labels;
+        for (const auto& item : discovered.collections)
+            if (item.kind == requestedKind) ++labels[item.label];
         for (qsizetype index = 0; index < discovered.collections.size(); ++index) {
             const auto& item = discovered.collections.at(index);
             if (item.kind != requestedKind) continue;
-            collectionBox->addItem(item.writable ? item.label : tr("%1 (read-only)").arg(item.label), index);
+            const auto label = labels[item.label] > 1 ? tr("%1 (%2)").arg(item.label, item.id) : item.label;
+            collectionBox->addItem(item.writable ? label : tr("%1 (read-only)").arg(label), index);
             if (activeSource && item.id == activeSource->collection.id) collectionBox->setCurrentIndex(collectionBox->count() - 1);
         }
         showStatus(collectionBox->count() ? QString{} : tr("No collections of this type were found."));
@@ -495,7 +539,7 @@ void SourcesPage::selectSource() {
 void SourcesPage::preview() {
     if (!activeSource) return;
     const auto source = *activeSource;
-    const auto auth = credentials(source.provider, source.settings);
+    const auto auth = credentials(source.provider, source.settings, currentKind());
     if (!auth) return;
     const bool deletions = deletionsBox->isChecked();
     const auto selected = profile;
@@ -518,6 +562,13 @@ void SourcesPage::showPreview(const Preview& changes, const Source& source, cons
     showStatus(summary(changes));
     const auto items = changes.conflicts + changes.items;
     if (!changes.hasChanges() && items.isEmpty()) return;
+    Choices choices;
+    bool allowLargeDeletion = false;
+    if (confirm(changes, choices, allowLargeDeletion)) apply(changes, source, auth, deletions, choices, allowLargeDeletion);
+}
+
+bool SourcesPage::confirm(const Preview& changes, Choices& choices, bool& allowLargeDeletion) {
+    const auto items = changes.conflicts + changes.items;
     QDialog dialog(this);
     dialog.setWindowTitle(tr("Preview desktop sync"));
     auto* layout = new QVBoxLayout(&dialog);
@@ -552,8 +603,6 @@ void SourcesPage::showPreview(const Preview& changes, const Source& source, cons
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     auto* sync = buttons->addButton(tr("Sync desktop changes"), QDialogButtonBox::AcceptRole);
 
-    Choices choices;
-    bool allowLargeDeletion = false;
     connect(sync, &QPushButton::clicked, &dialog, [&] {
         if (const auto large = largeDeletion(changes, choices)) {
             const auto answer = askLargeDeletion(&dialog, large, changes);
@@ -617,16 +666,8 @@ void SourcesPage::showPreview(const Preview& changes, const Source& source, cons
     });
 
     auto* columns = new QHBoxLayout;
-    auto* local = new QPlainTextEdit(&dialog);
-    auto* external = new QPlainTextEdit(&dialog);
-    for (const auto& [title, editor] : {std::pair{tr("Frondly"), local}, std::pair{tr("Desktop"), external}}) {
-        editor->setReadOnly(true);
-        editor->setAccessibleName(title);
-        auto* column = new QVBoxLayout;
-        column->addWidget(label(title, &dialog));
-        column->addWidget(editor);
-        columns->addLayout(column);
-    }
+    auto* local = previewColumn(columns, tr("Frondly"));
+    auto* external = previewColumn(columns, tr("Desktop"));
     connect(records, &QTreeWidget::currentItemChanged, &dialog, [&items, records, local, external](QTreeWidgetItem* row) {
         if (!row) return;
         const auto& item = items.at(records->indexOfTopLevelItem(row));
@@ -638,14 +679,13 @@ void SourcesPage::showPreview(const Preview& changes, const Source& source, cons
     layout->addWidget(buttons);
     dialog.resize(780, 520);
     if (previewReady) previewReady();
-    if (dialog.exec() == QDialog::Accepted) apply(changes, source, auth, deletions, choices, allowLargeDeletion);
+    return dialog.exec() == QDialog::Accepted;
 }
 
 void SourcesPage::apply(const Preview& changes, const Source& source, const Credentials& auth, bool deletions,
                         const Choices& choices, bool allowLargeDeletion) {
     const auto selected = profile;
     const auto ticket = changes.ticket;
-    const int palmSkipped = changes.palmSkipped;
     const auto result = std::make_shared<Outcome>();
     const auto error = std::make_shared<Error>();
     auto* thread = QThread::create([auth, selected, source, deletions, ticket, choices, allowLargeDeletion, result, error] {
@@ -653,7 +693,7 @@ void SourcesPage::apply(const Preview& changes, const Source& source, const Cred
         *error = client ? applySync(selected, source, *client, deletions, ticket, *result, choices, allowLargeDeletion)
                         : unavailable();
     });
-    connect(thread, &QThread::finished, this, [this, selected, result, error, palmSkipped, auth] {
+    connect(thread, &QThread::finished, this, [this, selected, result, error, auth] {
         if (error->status == Status::unauthorized) forget(auth);
         if (result->completed && recordsChanged) recordsChanged();
         if (profile.id != selected.id || profile.root != selected.root) return;
@@ -665,18 +705,71 @@ void SourcesPage::apply(const Preview& changes, const Source& source, const Cred
         }
         if (result->kept)
             message += '\n' + tr("Records kept instead of deleted: %1.").arg(result->kept);
-        if (palmSkipped)
-            message += '\n' + tr("Skipped %1 that exceed Palm limits.").arg(palmSkipped);
         if (error->status != Status::ok) message += '\n' + error->message;
         showStatus(message);
     });
     setBusy(thread, tr("Syncing desktop changes…"));
 }
 
+// Use the same tickets and write receipts as a manual desktop sync.
+void SourcesPage::syncKind(PimKind kind, const QString& stamp, bool before, bool previewFirst, Finished done) {
+    const auto selected = profile;
+    std::optional<Source> saved;
+    const auto name = kindBox->itemText(kindBox->findData(int(kind)));
+    if (auto error = readSource(selected, kind, saved, stamp); error.status != Status::ok)
+        return done({name, 0, 0, error.message.isEmpty() ? tr("Could not open the source.") : error.message});
+    if (!saved) return done({{}, 0, 0, {}});
+    const auto source = *saved;
+    const auto auth = credentials(source.provider, source.settings, kind);
+    if (!auth || closing) return done({name, 0, 0, tr("Sign in to continue.")});
+    auto changes = std::make_shared<Preview>();
+    auto error = std::make_shared<Error>();
+    auto* reader = QThread::create([=] {
+        auto client = makeProvider(auth->provider, auth->settings, auth->secret, kind);
+        *error = client ? previewSync(selected, source, *client, true, *changes) : unavailable();
+    });
+    setBusy(reader, tr("Reading desktop records…"));
+    connect(reader, &QThread::finished, this, [=, this] {
+        if (error->status == Status::unauthorized) forget(*auth);
+        if (closing || profile.id != selected.id || profile.root != selected.root)
+            return done({name, 0, 0, tr("Stopped.")});
+        if (error->status != Status::ok) return done({name, 0, 0, error->message.isEmpty() ? tr("Could not read the source.") : error->message});
+        const int skipped = changes->skipped;
+        if (!changes->hasChanges() && changes->conflicts.isEmpty())
+            return done({name, 0, skipped, {}});
+        if (!before && (changes->toFrondly || !changes->conflicts.isEmpty() ||
+                        std::any_of(changes->items.begin(), changes->items.end(), [](const Item& item) {
+                            return item.action == Item::Action::deleteLocal;
+                        })))
+            return done({name, 0, skipped, tr("New desktop edits arrived. Sync everything again."), true});
+        Choices choices;
+        bool large = false;
+        const bool review = previewFirst || changes->deletions || !changes->conflicts.isEmpty();
+        if (review && !confirm(*changes, choices, large))
+            return done({name, 0, skipped, tr("Preview cancelled.")});
+        for (const auto& item : changes->conflicts)
+            if (!choices.contains(item.key)) return done({name, 0, skipped, tr("Choose what to keep first.")});
+        if (closing) return done({name, 0, skipped, tr("Stopped.")});
+        auto outcome = std::make_shared<Outcome>();
+        auto* writer = QThread::create([=] {
+            auto client = makeProvider(auth->provider, auth->settings, auth->secret, kind);
+            *error = client ? applySync(selected, source, *client, true, changes->ticket, *outcome,
+                                        choices, large, before && !review) : unavailable();
+        });
+        setBusy(writer, tr("Syncing desktop changes…"));
+        connect(writer, &QThread::finished, this, [=, this] {
+            if (error->status == Status::unauthorized) forget(*auth);
+            QString problem;
+            if (error->status != Status::ok) problem = error->message.isEmpty() ? tr("Could not sync the source.") : error->message;
+            else if (outcome->kept || !outcome->skipped.isEmpty()) problem = tr("Some changes are still waiting.");
+            done({name, outcome->completed, skipped + outcome->kept + outcome->skipped.size(), problem});
+        });
+    });
+}
+
 void SourcesPage::forget(const Credentials& refused) {
-#ifdef FRONDLY_PIM_GOOGLE
-    if (refused.provider == "google") googleSessions.remove(static_cast<int>(refused.kind));
-#endif
+    if (refused.provider == "graph") cloudSessions.remove(static_cast<int>(refused.kind) + 4);
+    if (refused.provider == "google") cloudSessions.remove(static_cast<int>(refused.kind));
     if (refused.provider == "dav") passwords.remove(passwordKey(refused.settings));
 }
 

@@ -241,6 +241,74 @@ QByteArray calendarItem(const QByteArray& type, const QByteArray& lines) {
     return "BEGIN:" + type + "\r\nUID:item\r\nDTSTAMP:20260301T120000Z\r\n" + lines + "END:" + type + "\r\n";
 }
 
+QByteArray response(QByteArray path, QByteArray properties) {
+    return "<d:response><d:href>" + path + "</d:href><d:propstat><d:prop>" + properties +
+           "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>";
+}
+
+QByteArray listing(QByteArray items) {
+    return "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\" "
+           "xmlns:a=\"urn:ietf:params:xml:ns:carddav\">" + items + "</d:multistatus>";
+}
+
+void discovery() {
+    Server server;
+    const QByteArray root = "/remote.php/dav/", principal = root + "principals/users/dan/";
+    const auto home = root + "calendars/dan/";
+    server.listings[root] = listing(response(root, "<d:current-user-principal><d:href>" + principal +
+                                            "</d:href></d:current-user-principal>"));
+    server.listings[principal] = listing(response(principal, "<c:calendar-home-set><d:href>" + home +
+                                                 "</d:href></c:calendar-home-set>"));
+    const QByteArray calendar = "<d:resourcetype><d:collection/><c:calendar/></d:resourcetype>"
+                                "<c:supported-calendar-component-set><c:comp name=\"VEVENT\"/></c:supported-calendar-component-set>";
+    server.listings[home] = listing(response(home + "personal/", calendar) +
+        response(home + "shared/", calendar + "<d:current-user-privilege-set><d:privilege><d:read/>"
+            "</d:privilege></d:current-user-privilege-set>"));
+    auto nextcloud = makeDavProvider(server.url().resolved(QUrl(QString::fromLatin1(root))), {}, {});
+    QString account;
+    QList<Collection> books;
+    CHECK(nextcloud->collections(account, books).status == Status::ok && books.size() == 2);
+    CHECK(books[0].kind == PimKind::calendar && books[1].kind == PimKind::calendar && books[0].writable);
+    CHECK(!books[1].writable && !books[1].deletable && books[0].id != books[1].id);
+
+    const QByteArray notes = "/dan/journal/";
+    const QByteArray journal = "<d:resourcetype><d:collection/><c:calendar/></d:resourcetype>"
+        "<c:supported-calendar-component-set><c:comp name=\"VJOURNAL\"/></c:supported-calendar-component-set>";
+    server.listings[notes] = listing(response(notes, journal) + response(notes + "one.ics", "<d:resourcetype/>"));
+    server.put(notes + "one.ics", calendarText(calendarItem("VJOURNAL", "SUMMARY:First\r\nDESCRIPTION:First\r\n")));
+    auto radicale = makeDavProvider(server.url().resolved(QUrl("/dan/journal/")), {}, {});
+    CHECK(radicale->collections(account, books).status == Status::ok && books.size() == 1 && books[0].kind == PimKind::memos);
+    Snapshot snapshot;
+    CHECK(radicale->snapshot(books[0], snapshot).status == Status::ok && snapshot.records.size() == 1);
+    auto memo = snapshot.records.first();
+    CHECK(memo.supported && memo.record.fields.at("text") == "First");
+    memo.record.fields["text"] = "Second";
+    RemoteRecord saved;
+    CHECK(radicale->write(books[0], {WriteRequest::Operation::update, memo.record, memo.id, memo.revision, {}}, saved).status == Status::ok);
+    CHECK(saved.record.fields.at("text") == "Second" && server.writes.size() == 1);
+}
+
+void paged() {
+    Server server;
+    auto dav = makeDavProvider(server.url(), {}, {});
+    QString account;
+    QList<Collection> books;
+    CHECK(dav->collections(account, books).status == Status::ok);
+    server.put("/book/a.vcf", card("a", "A"));
+    server.put("/book/b.vcf", card("b", "B"));
+    server.listings["/book/"] = listing(response("/book/", "<d:resourcetype><d:collection/></d:resourcetype>") +
+                                       response("/book/a.vcf", "<d:resourcetype/>"));
+    server.listings["/book/?page=2"] = listing(response("/book/b.vcf", "<d:resourcetype/>"));
+    server.links["/book/"] = "<?page=2>; rel=\"next\"";
+    Snapshot result;
+    CHECK(dav->snapshot(books.first(), result).status == Status::ok && result.complete && result.records.size() == 2);
+    for (const auto link : {"<?page=2>; rel=next", "</other/?page=3>; rel=next", "broken"}) {
+        server.links["/book/?page=2"] = link;
+        CHECK(dav->snapshot(books.first(), result).status != Status::ok && !result.complete);
+    }
+    CHECK(server.writes.isEmpty());
+}
+
 // Events and tasks in one calendar. Each kind leaves the other alone.
 void sharedCalendar() {
     Server server;
@@ -279,6 +347,8 @@ void sharedCalendar() {
 
 int main(int argc, char** argv) {
     QCoreApplication application(argc, argv);
+    discovery();
+    paged();
     provider();
     redirected();
     compressed();

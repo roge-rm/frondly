@@ -1,4 +1,14 @@
+#include "RulesWindow.h"
 #include "AppWindow.h"
+#include "Storage.h"
+#include "BackupPolicy.h"
+#include "PortableProfile.h"
+#include <QInputDialog>
+#include "Wipe.h"
+#include <QDir>
+#include <QLockFile>
+#include <QCryptographicHash>
+#include <QSettings>
 
 #include <QApplication>
 #include <QCheckBox>
@@ -8,6 +18,8 @@
 #include <QDialogButtonBox>
 #include <QEvent>
 #include <QFrame>
+#include <QFileDialog>
+#include <QPlainTextEdit>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
@@ -126,6 +138,175 @@ QString openFiles(frondSync::SyncLibrary& library, qint64 id) {
 
 }  // namespace
 
+static QString runKey(const SavedDevice& device) {
+    return QString("sync/%1-%2/%3/").arg(device.profileId).arg(device.profilePcId)
+        .arg(QString::fromLatin1(device.id.toUtf8().toHex()));
+}
+
+// Only compare revisions between sessions, after the engine has released the profile.
+static QByteArray profileVersion(frondSync::SyncLibrary& library, const SavedDevice& device) {
+    frondSync::SyncProfile store;
+    std::string error;
+    const auto info = library.FindProfile(deviceProfileName(library, device).toStdString());
+    if (!info || !store.Open(library.ProfilePath(*info), error)) return {};
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    for (int i = 0; i < 4; ++i) {
+        std::vector<frondSync::PimRecord> rows;
+        if (!store.ReadPimRecords(frondSync::PimKind(i), true, rows, error)) return {};
+        for (const auto& row : rows) {
+            if (!row.secret) hash.addData(QString("%1/%2/%3;").arg(i).arg(row.id).arg(row.revision).toLatin1());
+        }
+    }
+    return hash.result();
+}
+
+void AppWindow::updateRunControls(const SavedDevice& device) {
+    const auto key = runKey(device);
+    const QSignalBlocker block(automatic);
+    automatic->setChecked(journal->value(key + "auto").toBool());
+    const bool ready = !connected && !run && device.profileId;
+    automatic->setVisible(ready);
+    syncAll->setVisible(ready);
+    previewAll->setVisible(ready);
+    retrySync->setVisible(ready && journal->contains(key + "phase"));
+    if (run) {
+        add->setEnabled(false);
+        edit->setEnabled(false);
+        remove->setEnabled(false);
+        deviceList->setEnabled(false);
+        rulesButton->setEnabled(false);
+        for (auto* button : {connectDevice, withPrivate, rescue, schedule}) button->hide();
+    }
+}
+
+bool AppWindow::confirmBackup(const SavedDevice& device) {
+    return !DeviceConnection::usesActiveSync(device.mode) || !BackupPolicy::enabled(root, device.id) ||
+            QMessageBox::warning(this, tr("Outlook changes"),
+                tr("Scheduled backups save Outlook records from the computer. Unsynced contacts, appointments and tasks "
+                   "on the handheld could be overwritten. Continue syncing?"),
+                QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Yes;
+}
+
+void AppWindow::saveBeforeSources(const SavedDevice& device) {
+    const auto destination = BackupPolicy::due(root, device.id, device.handheld.key);
+    if (destination.isEmpty()) return;
+    frondSync::ProfileSyncLock lock;
+    std::string error;
+    frondSync::SyncProfile store;
+    if (!lock.Acquire(root.toStdString(), device.profileId, error)) throw std::runtime_error(error);
+    const auto info = library.FindProfile(deviceProfileName(library, device).toStdString());
+    if (!info || !store.Open(library.ProfilePath(*info), error) || store.PcId() != device.profilePcId)
+        throw std::runtime_error("Cannot open the device profile for backup.");
+    frondSync::backupDesktop(store, destination, device.id.toStdString());
+}
+
+void AppWindow::syncEverything(bool retry) {
+    const auto* device = selectedDevice();
+    if (!device || run || connected || busy() || stopping) return;
+    if (deviceProfileName(library, *device).isEmpty() || portable::paused(root, device->profileId))
+        return showResult(tr("Choose an active profile first."));
+    auto lock = std::make_unique<QLockFile>(root + "/Sync-" + QString::number(device->profileId) + ".lock");
+    lock->setStaleLockTime(0);
+    if (!lock->tryLock()) return showResult(tr("This profile is already syncing."));
+    run = std::move(lock);
+    journal->sync();
+    const auto key = runKey(*device);
+    phase = retry ? journal->value(key + "phase").toInt() : 0;
+    if (phase < 0 || phase > 9) phase = 0;
+    // The desktop may have changed while the handheld was away.
+    if (phase <= 4) phase = 0;
+    totals = retry && phase > 4 ? journal->value(key + "counts").toStringList() : QStringList{};
+    QString stamp;
+    const auto error = frondly::pim::sourceStamp({root, device->profileId, {}}, stamp);
+    if (error.status != frondly::pim::Status::ok) return finishRun(error.message.isEmpty() ? tr("Cannot open the profile.") : error.message);
+    if (retry && journal->value(key + "sources").toString() != stamp)
+        return finishRun(tr("Sync sources changed. Check them and start a new sync."));
+    if (phase > 4 && (journal->value(key + "sent").toByteArray().isEmpty() ||
+                      journal->value(key + "sent").toByteArray() != profileVersion(library, *device)))
+        return finishRun(tr("Computer records changed. Start a new sync."));
+    if (retry && journal->value(key + "preview").toBool()) previewAll->setChecked(true);
+    journal->setValue(key + "preview", previewAll->isChecked());
+    if (!phase) {
+        journal->setValue(key + "sources", stamp);
+        journal->setValue(key + "start", profileVersion(library, *device));
+    }
+    profiles->selectProfile(device->profileId);
+    if (profiles->selectedProfileId() != device->profileId) return finishRun(tr("Choose the device profile first."));
+    updateSources();
+    navigation->setEnabled(false);
+    deviceTabs->setCurrentIndex(0);
+    showDevice();
+    if (!phase) {
+        try {
+            if (!confirmBackup(*device)) return finishRun(tr("Cancelled."));
+            saveBeforeSources(*device);
+        } catch (const std::exception& e) {
+            return finishRun(QString::fromUtf8(e.what()));
+        }
+    }
+    nextDestination();
+}
+
+// 0–3 read the four sources, 4 runs the handheld, 5–8 reconcile the sources.
+void AppWindow::nextDestination() {
+    if (!run || stopping) return;
+    const auto& device = *selectedDevice();
+    const auto key = runKey(device);
+    journal->setValue(key + "phase", phase);
+    journal->setValue(key + "counts", totals);
+    journal->sync();
+    if (journal->status() != QSettings::NoError) return finishRun(tr("Can't save sync progress."));
+    if (phase == 9) return finishRun();
+    if (phase == 4) {
+        showResult({});
+        startConnection(false);
+        if (!connected && run) finishRun(result.isEmpty() ? tr("Connection cancelled.") : result);
+        return;
+    }
+    const bool before = phase < 4;
+    const int index = before ? phase : phase - 5;
+    const auto kind = frondSync::PimKind(index);
+    const auto direction = before ? tr("Before handheld") : tr("After handheld");
+    showResult(tr("%1 · Reading %2…").arg(direction, QString::fromLatin1(frondSync::PimKindName(kind))));
+    sources->syncKind(kind, journal->value(key + "sources").toString(), before, previewAll->isChecked(), [this, direction](const auto& outcome) {
+        const auto& [name, count, skipped, problem, needsHandheld] = outcome;
+        if (!run || stopping) return;
+        if (!name.isEmpty()) totals << tr("%1 · %2 · %3 completed, %4 skipped").arg(direction, name).arg(count).arg(skipped);
+        if (!problem.isEmpty()) {
+            if (needsHandheld) {
+                journal->setValue(runKey(*selectedDevice()) + "phase", 0);
+                journal->setValue(runKey(*selectedDevice()) + "pending", true);
+            }
+            return finishRun(problem);
+        }
+        ++phase;
+        nextDestination();
+    });
+}
+
+void AppWindow::finishRun(const QString& problem) {
+    const auto key = runKey(*selectedDevice());
+    const auto version = profileVersion(library, *selectedDevice());
+    if (version.isEmpty() || journal->value(key + "start").toByteArray() != version) {
+        for (const auto& other : devices)
+            if (other.profileId == selectedDevice()->profileId && other.id != selectedDevice()->id)
+                journal->setValue(runKey(other) + "pending", true);
+    }
+    if (problem.isEmpty()) {
+        journal->remove(key + "preview");
+        journal->remove(key + "start");
+        journal->remove(key + "phase");
+        journal->remove(key + "counts");
+    }
+    journal->sync();
+    run.reset();
+    navigation->setEnabled(true);
+    profiles->refresh();
+    updateSources();
+    showResult((totals + QStringList{problem.isEmpty() ? tr("Sync finished.") : problem}).join('\n'), problem);
+    showDevice();
+}
+
 AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     : root(syncRoot), devices(loadDevices(root)), connection(activeSyncPort) {
     setWindowTitle(tr("Frondly"));
@@ -207,6 +388,28 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     theme::setMainAction(connectDevice);
     disconnect = new QPushButton(tr("Disconnect"));
     actions->addWidget(connectDevice);
+    withPrivate = new QPushButton(tr("Include private…"));
+    actions->addWidget(withPrivate);
+    connect(withPrivate, &QPushButton::clicked, this, [this] {
+        const auto* device = selectedDevice();
+        if (!device) return;
+        const auto expected = expectedHandheld(library, root, *device);
+        if (expected.key.isEmpty()) {
+            QMessageBox::information(this, tr("Private records"), tr("Connect once to identify the handheld first."));
+            return;
+        }
+        if (QMessageBox::question(this, tr("Private records"),
+                tr("Sync private records with %1 for this connection? Some handhelds show them as ordinary records.").arg(device->name),
+                QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Yes)
+            startConnection(false, {}, {}, false, true);
+    });
+    rescue = new QPushButton(tr("Connect read-only…"));
+    actions->addWidget(rescue);
+    schedule = new QPushButton(tr("Backups…"));
+    actions->addWidget(schedule);
+    connect(schedule, &QPushButton::clicked, this, [this] {
+        if (const auto* device = selectedDevice()) BackupPolicy::configure(this, root, device->id);
+    });
     actions->addWidget(disconnect);
     actions->addStretch();
     edit = new QPushButton(tr("Edit…"));
@@ -234,6 +437,32 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     lastSync = label({}, "muted");
     overviewLayout->addWidget(deviceStatus);
     overviewLayout->addWidget(lastSync);
+    rulesButton = new QPushButton(tr("Sync rules and history…"));
+    overviewLayout->addWidget(rulesButton,0,Qt::AlignLeft);
+    connect(rulesButton,&QPushButton::clicked,this,[this] {
+        if (const auto* device = selectedDevice()) configureRules(this,library,root,*device);
+        profiles->refresh();
+    });
+    connect(&connection,&DeviceConnection::rulePreview,this,[this](auto id, const QString& text, int choices) {
+        showRulePreview(this,connection,id,text,choices);
+    });
+    journal = std::make_unique<QSettings>(root + "/SyncProgress.ini", QSettings::IniFormat);
+    syncAll = new QPushButton(tr("Sync everything"));
+    retrySync = new QPushButton(tr("Retry unfinished sync"));
+    auto* row = new QHBoxLayout;
+    row->addWidget(syncAll);
+    row->addWidget(retrySync);
+    row->addStretch();
+    overviewLayout->addLayout(row);
+    previewAll = new QCheckBox(tr("Preview changes when syncing everything"));
+    automatic = new QCheckBox(tr("Sync everything when I connect or listen for HotSync"));
+    overviewLayout->addWidget(previewAll);
+    overviewLayout->addWidget(automatic);
+    connect(syncAll, &QPushButton::clicked, this, [this] { syncEverything(false); });
+    connect(retrySync, &QPushButton::clicked, this, [this] { syncEverything(true); });
+    connect(automatic, &QCheckBox::toggled, this, [this](bool enabled) {
+        if (const auto* device = selectedDevice()) journal->setValue(runKey(*device) + "auto", enabled);
+    });
     overviewLayout->addStretch();
     devicePanels->addWidget(overview);
 
@@ -242,6 +471,9 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     fileLayout->setContentsMargins(0, 6, 0, 0);
     filesInfo = label({}, "muted");
     fileLayout->addWidget(filesInfo);
+    browseFiles = new QPushButton(tr("Connect to browse storage…"));
+    fileLayout->addWidget(browseFiles, 0, Qt::AlignLeft);
+    connect(browseFiles, &QPushButton::clicked, this, [this] { startConnection(true, {}, {}, true); });
     openFolder = new QPushButton(tr("Open sync folder…"));
     fileLayout->addWidget(openFolder, 0, Qt::AlignLeft);
     fileLayout->addStretch();
@@ -275,9 +507,15 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     const auto backups = tr("Backups");
     const auto apps = tr("Apps");
     const auto log = tr("Sync log");
+    profileMenu->addAction(tr("Browse dated backups…"), this, [this] { browseBackup(); });
     profileMenu->addAction(backups, this, [this, backups] { showProfileTool(1, backups); });
     profileMenu->addAction(apps, this, [this, apps] { showProfileTool(2, apps); });
     profileMenu->addAction(log, this, [this, log] { showProfileTool(3, log); });
+    profileMenu->addSeparator();
+    exportAction = profileMenu->addAction(tr("Export profile…"), this, &AppWindow::exportProfile);
+    profileMenu->addAction(tr("Recover desktop data…"), this, &AppWindow::importDesktop);
+    profileMenu->addAction(tr("Import profile…"), this, &AppWindow::importProfile);
+    reviewAction = profileMenu->addAction(tr("Review imported profile…"), this, &AppWindow::reviewProfile);
     profileTools->setMenu(profileMenu);
     personalActions->addWidget(profileTools);
     personalLayout->addLayout(personalActions);
@@ -381,6 +619,12 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     connect(&connection, &DeviceConnection::stopped, this, [this] {
         rememberSync();
         connected = false;
+        restoring = false;
+        if (!compareTarget.isEmpty()) {
+            const auto from = std::exchange(compareSource, {});
+            const auto to = std::exchange(compareTarget, {});
+            QTimer::singleShot(0, this, [this, from, to] { browseBackup(from, to); });
+        }
         if (oneNotePage) oneNotePage->setHandheld({});
         partnership->hide();
         profiles->refresh();
@@ -404,6 +648,15 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
         updateSources();
         // A Disconnect still waiting for OneNote ends with its link. Closing the window keeps it set.
         if (!stopping) disconnecting = false;
+        if (run && !stopping) {
+            if (!synced || status.state != frondSync::SyncStatus::State::done || !connection.upToDate() ||
+                connection.passwordCancelled())
+                return finishRun(result.isEmpty() ? tr("Handheld sync unfinished.") : result);
+            totals << selectedDevice()->name + " · " + result;
+            journal->setValue(runKey(*selectedDevice()) + "sent", profileVersion(library, *selectedDevice()));
+            phase = 5;
+            nextDestination();
+        }
     });
 
     connect(navigation, &QListWidget::currentRowChanged, this, &AppWindow::showPage);
@@ -425,7 +678,43 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     connect(first, &QPushButton::clicked, this, [this] { editDevice(false); });
     connect(edit, &QPushButton::clicked, this, [this] { editDevice(true); });
     connect(remove, &QPushButton::clicked, this, &AppWindow::removeDevice);
-    connect(connectDevice, &QPushButton::clicked, this, &AppWindow::startConnection);
+    connect(connectDevice, &QPushButton::clicked, this, [this] {
+        if (automatic->isChecked()) syncEverything(false);
+        else if (!run) startConnection(false);
+    });
+    connect(rescue, &QPushButton::clicked, this, [this] { startConnection(true); });
+    connect(&connection, &DeviceConnection::restorePreview, this, [this](quint64 id, const QString& text) {
+        QMessageBox confirm(QMessageBox::Warning, tr("Restore to this Palm?"), text,
+                            QMessageBox::Yes | QMessageBox::Cancel, this);
+        confirm.setTextFormat(Qt::PlainText);
+        confirm.setDefaultButton(QMessageBox::Cancel);
+        connect(&connection, &DeviceConnection::stopped, &confirm, &QMessageBox::reject);
+        connection.answerRescue(id, confirm.exec() == QMessageBox::Yes ? "restore" : "");
+    });
+    connect(&connection, &DeviceConnection::rescuePreview, this, [this](quint64 id, const QString& inventory) {
+        QDialog preview(this);
+        preview.setWindowTitle(restoring ? tr("Back up the Palm before restoring") : tr("Read-only backup"));
+        auto* layout = new QVBoxLayout(&preview);
+        auto* list = new QPlainTextEdit(inventory);
+        list->setReadOnly(true);
+        layout->addWidget(list);
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
+        auto* save = buttons->addButton(tr("Back up now…"), QDialogButtonBox::AcceptRole);
+        layout->addWidget(buttons);
+        connect(buttons, &QDialogButtonBox::rejected, &preview, &QDialog::reject);
+        connect(save, &QPushButton::clicked, &preview, &QDialog::accept);
+        connect(&connection, &DeviceConnection::stopped, &preview, &QDialog::reject);
+        preview.resize(560, 420);
+        QString parent;
+        if (preview.exec() == QDialog::Accepted) {
+            QFileDialog folder(this, tr("Create a new backup in"));
+            folder.setOption(QFileDialog::DontUseNativeDialog);
+            folder.setFileMode(QFileDialog::Directory);
+            connect(&connection, &DeviceConnection::stopped, &folder, &QDialog::reject);
+            if (folder.exec() == QDialog::Accepted) parent = folder.selectedFiles().value(0);
+        }
+        connection.answerRescue(id, parent);
+    });
     connect(disconnect, &QPushButton::clicked, this, [this] {
         // OneNote finishes its note and clears its files off the handheld first. A second click doesn't wait.
         const bool wait = oneNoteUsesLink() && !disconnecting;
@@ -503,6 +792,11 @@ void AppWindow::showDeviceTab(int index) {
     if (tab == filesTab) {
         devicePanels->setCurrentIndex(filesTab);
         deviceTools->selectProfile(0);
+        browseFiles->setEnabled(!connected && !busy());
+        const bool mobile = DeviceConnection::usesActiveSync(device->mode);
+        openFolder->setVisible(mobile);
+        filesInfo->setVisible(mobile);
+        if (!mobile) return;
         openFolder->setEnabled(!profileInUse());
         const auto folder = handheldFilesFolder(library, root, *device);
         filesInfo->setText(folder.isEmpty()
@@ -562,25 +856,117 @@ void AppWindow::showProfileTool(int section, const QString& heading) {
     dialog.exec();
 }
 
+void AppWindow::exportProfile() {
+    const auto id = profiles->selectedProfileId();
+    if (!id || busy()) return;
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Export %1").arg(profiles->selectedProfile()));
+    QVBoxLayout layout(&dialog);
+    QCheckBox palm(tr("Include Palm backups from the profile"));
+    palm.setChecked(true);
+    layout.addWidget(&palm);
+    QListWidget copies;
+    layout.addWidget(&copies);
+    for (const auto& device : devices) {
+        if (device.profileId != id) continue;
+        try {
+            const auto folder = BackupPolicy::folder(root, device.id);
+            if (folder.isEmpty()) continue;
+            for (const auto& entry : QDir(folder).entryInfoList({"Frondly-*"}, QDir::Dirs | QDir::NoSymLinks, QDir::Name | QDir::Reversed)) {
+                if (entry.fileName().endsWith(".partial")) continue;
+                auto* row = new QListWidgetItem(device.name + "   " + entry.fileName(), &copies);
+                row->setData(Qt::UserRole, entry.filePath());
+                row->setCheckState(Qt::Unchecked);
+            }
+        } catch (const std::exception& e) {
+            QMessageBox::warning(this, dialog.windowTitle(), QString::fromUtf8(e.what()));
+            return;
+        }
+    }
+    copies.setVisible(copies.count() > 0);
+    QPushButton browse(tr("Add a dated backup…"));
+    layout.addWidget(&browse);
+    connect(&browse, &QPushButton::clicked, &dialog, [&] {
+        const auto folder = QFileDialog::getExistingDirectory(&dialog, tr("Dated backup"));
+        if (folder.isEmpty()) return;
+        auto* row = new QListWidgetItem(folder, &copies);
+        row->setData(Qt::UserRole, folder);
+        row->setCheckState(Qt::Checked);
+        copies.show();
+    });
+    QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    layout.addWidget(&buttons);
+    connect(&buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    if (dialog.exec() != QDialog::Accepted) return;
+    QStringList dated;
+    for (int i = 0; i < copies.count(); ++i) {
+        const auto* row = copies.item(i);
+        if (row->checkState() != Qt::Checked) continue;
+        const auto path = row->data(Qt::UserRole).toString();
+        if (!frondSync::VerifyBackup(path)) {
+            QMessageBox::warning(this, dialog.windowTitle(), tr("Cannot verify %1.").arg(path));
+            return;
+        }
+        dated << path;
+    }
+    dated.removeDuplicates();
+    const auto parent = QFileDialog::getExistingDirectory(this, tr("Save the portable profile in"));
+    if (parent.isEmpty()) return;
+    QString destination;
+    const auto error = portable::exportProfile(root, id, parent, palm.isChecked(), destination, dated);
+    if (!error.isEmpty()) QMessageBox::warning(this, dialog.windowTitle(), error);
+    else QMessageBox::information(this, dialog.windowTitle(), tr("Saved in %1").arg(destination));
+}
+
+void AppWindow::importProfile() {
+    if (busy()) return;
+    const auto folder = QFileDialog::getExistingDirectory(this, tr("Open a portable profile"));
+    if (folder.isEmpty()) return;
+    const auto name = QInputDialog::getText(this, tr("Import profile"), tr("New profile name"));
+    if (name.isEmpty()) return;
+    qint64 id{};
+    const auto error = portable::importProfile(root, folder, name, id);
+    if (!error.isEmpty()) return void(QMessageBox::warning(this, tr("Import profile"), error));
+    profiles->refresh();
+    profiles->selectProfile(id);
+    updateSources();
+    QMessageBox::information(this, tr("Import profile"),
+        tr("Sync is paused. Check the records and queued apps, then choose Review imported profile in Profile tools."));
+}
+
+void AppWindow::reviewProfile() {
+    const auto id = profiles->selectedProfileId();
+    const auto info = library.FindProfile(id);
+    if (!info || busy() || !portable::paused(root, id)) return;
+    QMessageBox dialog(QMessageBox::Question, tr("Review imported profile"),
+        tr("Enable sync for %1? Queued installs and changes can be sent on the next sync. "
+           "Choose a device and reconnect services separately.").arg(profiles->selectedProfile()),
+        QMessageBox::Yes | QMessageBox::Cancel, this);
+    dialog.setDefaultButton(QMessageBox::Cancel);
+    auto* browse = dialog.addButton(tr("Open profile folder"), QMessageBox::ActionRole);
+    const auto answer = dialog.exec();
+    if (dialog.clickedButton() == browse)
+        QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(library.ProfilePath(*info))));
+    else if (answer == QMessageBox::Yes) {
+        const auto error = portable::resume(root, id);
+        if (!error.isEmpty()) QMessageBox::warning(this, dialog.windowTitle(), error);
+        updateSources();
+        showDevice();
+    }
+}
+
 void AppWindow::updateSources() {
     const auto name = profiles->selectedProfile();
     const auto profile = library.FindProfile(name.toStdString());
     const auto id = profile ? profile->id : 0;
-    bool hasHandheld = false;
-    bool hasPalm = false;
-    for (const auto& device : devices) {
-        if (device.profileId != id || deviceProfileName(library, device).isEmpty()) continue;
-        hasHandheld = true;
-        hasPalm = !DeviceConnection::usesActiveSync(device.mode);
-        if (hasPalm) break;
+    const bool paused = id && portable::paused(root, id);
+    exportAction->setEnabled(id != 0);
+    reviewAction->setVisible(paused);
+    if (paused) {
+        sources->setProfile({root, 0, {}}, {});
+        return;
     }
-    bool hasRetainedBackups = false;
-    if (profile && hasHandheld && !hasPalm) {
-        frondSync::SyncProfile store;
-        std::string error;
-        if (store.Open(library.ProfilePath(*profile), error)) hasRetainedBackups = !store.BackupDevices(true).empty();
-    }
-    profileTools->setVisible(id && (!hasHandheld || hasRetainedBackups));
     sources->setProfile({root, id, [syncRoot = root, id](uint32_t pcId) {
         bool windowsMobile = false;
         for (const auto& device : loadDevices(syncRoot)) {
@@ -598,9 +984,10 @@ void AppWindow::refreshDeviceLabels() {
         const auto profile = deviceProfileName(library, device);
         const auto state = connected && row == deviceList->currentRow()
             ? (DeviceConnection::usesActiveSync(device.mode) ? tr("ActiveSync open") : tr("HotSync open"))
+            : journal->value(runKey(device) + "pending").toBool() ? tr("Sync pending")
             : device.lastSync.isValid() ? tr("Last sync %1").arg(QLocale().toString(device.lastSync.toLocalTime().date(), QLocale::ShortFormat))
             : tr("Never synced");
-        deviceList->item(row)->setText(tr("%1\n%2\n%3").arg(device.name, profile.isEmpty() ? tr("Profile needed") : profile, state));
+        deviceList->item(row)->setText(tr("%1\n%2\n%3").arg(device.name, !device.profileId ? tr("Read-only") : profile.isEmpty() ? tr("Profile needed") : profile, state));
     }
 }
 
@@ -643,7 +1030,7 @@ void AppWindow::showDevice() {
         const auto windowsMobile = DeviceConnection::usesActiveSync(device->mode);
         const auto tabs = profile.isEmpty() ? QList<DeviceTab>{overviewTab} : windowsMobile
             ? QList<DeviceTab>{overviewTab, filesTab, appsTab, logTab}
-            : QList<DeviceTab>{overviewTab, appsTab, backupsTab, logTab};
+            : QList<DeviceTab>{overviewTab, filesTab, appsTab, backupsTab, logTab};
         QList<DeviceTab> current;
         for (int i = 0; i < deviceTabs->count(); ++i) current.append(DeviceTab(deviceTabs->tabData(i).toInt()));
         if (tabs != current) {
@@ -659,25 +1046,32 @@ void AppWindow::showDevice() {
         deviceTabs->setCurrentIndex(tabs.contains(selected) && usable(selected) ? deviceTabIndex(selected) : 0);
     }
     deviceName->setText(device->name);
-    const auto address = device->mode == Mode::palmSerial ? device->serialPort
+    const auto address = DeviceConnection::infrared(device->mode)
+        ? (device->host.isEmpty() ? device->serialPort : device->host)
+        : device->mode == Mode::palmSerial ? device->serialPort
         : !DeviceConnection::usesPocketPcCable(device->mode) ? device->peer
         : device->serialPort.isEmpty() ? QString{} : tr("port %1").arg(device->serialPort);
     const auto kind = deviceConnectionName(device->mode);
     deviceDetails->setText(tr("%1  ·  %2").arg(device->mode == Mode::palmUsb || address.isEmpty() ? kind : tr("%1 (%2)").arg(kind, address),
-                            profile.isEmpty() ? tr("Profile needed") : profile));
+                            !device->profileId ? tr("Read-only") : profile.isEmpty() ? tr("Profile needed") : profile));
     lastSync->setText(device->lastSync.isValid()
         ? tr("Last sync %1").arg(QLocale().toString(device->lastSync.toLocalTime(), QLocale::ShortFormat))
         : tr("Never synced"));
     connectDevice->setText(DeviceConnection::usesActiveSync(device->mode) ? tr("Connect") : tr("Listen for HotSync"));
     connectDevice->setVisible(!connected);
+    withPrivate->setVisible(!connected && !profile.isEmpty());
+    rescue->setVisible(!connected);
+    schedule->setVisible(!connected && !profile.isEmpty());
+    rulesButton->setEnabled(!connected && !profile.isEmpty());
     connectDevice->setEnabled(!profile.isEmpty());
     disconnect->setVisible(connected);
     disconnect->setEnabled(true);
     edit->setEnabled(!connected);
     remove->setEnabled(!connected);
+    updateRunControls(*device);
     if (device->id != resultDevice) result.clear();
     if (!connected)
-        deviceStatus->setText(profile.isEmpty() ? tr("Choose a profile in Edit device.") : result.isEmpty() ? tr("Disconnected") : result);
+        deviceStatus->setText(!result.isEmpty() ? result : profile.isEmpty() && device->profileId ? tr("Choose a profile in Edit device.") : tr("Disconnected"));
     if (navigation->currentRow() == devicesPage) showDeviceTab(deviceTabs->currentIndex());
     else updateNotice();
 }
@@ -709,23 +1103,52 @@ void AppWindow::removeDevice() {
     refreshDevices({});
 }
 
-void AppWindow::startConnection() {
+void AppWindow::startConnection(bool readOnly, frondSync::RestorePlan restore, QString compare, bool storageMode, bool includePrivate) {
     const auto* device = selectedDevice();
     if (!device) return;
     shownSyncCount = savedSyncCount = lastSyncCount = frondSync::SyncManager::Get().Status().syncs;
-    const bool keepOpen = oneNotePage && oneNotePage->usesHandheld() &&
+    const bool keepOpen = !run && !readOnly && oneNotePage && oneNotePage->usesHandheld() &&
                           (device->mode == Mode::activeSync || device->mode == Mode::windowsMobileUsb);
     connection.setKeepOpen(keepOpen);
     deviceTabs->setCurrentIndex(0);
+    try {
+        if (!readOnly && !run && !confirmBackup(*device)) return;
+    } catch (const std::exception& e) {
+        return showResult(QString::fromUtf8(e.what()), QString::fromUtf8(e.what()));
+    }
+    frondSync::BackupPlan backup{device->id.toStdString(),
+        [root = root, id = device->id](const auto& key) { return BackupPolicy::due(root, id, QString::fromStdString(key)).toStdString(); },
+        [root = root, id = device->id](const auto& key) { BackupPolicy::completed(root, id, QString::fromStdString(key)); }};
+    compareSource = compare;
+    compareTarget.clear();
+    if (!compare.isEmpty()) restore.compare = [this](const QString& folder) {
+        QMetaObject::invokeMethod(this, [this, folder] { compareTarget = folder; }, Qt::QueuedConnection);
+    };
+    const bool writing = !restore.folder.empty();
+    backup.restore = std::move(restore);
+    if (storageMode) backup.browser = storage::window(this, root, device->id, device->name);
+    PollenAddress bridge;
+    if (DeviceConnection::infrared(device->mode) && !device->host.isEmpty()) {
+        bridge.host = device->host;
+        bridge.fingerprint = QByteArray::fromHex(device->peer.toLatin1());
+        bool ok = false;
+        auto password = QInputDialog::getText(this,tr("Connect to Pollen"),tr("Pollen IR key"),
+                                              QLineEdit::Password,{},&ok);
+        if (!ok) return;
+        bridge.password = password.toUtf8();
+        Wipe(password.data(),size_t(password.size()) * sizeof(QChar));
+    }
     const auto error = connection.start(device->mode,
                                         {deviceProfileName(library, *device), device->profileId, device->profilePcId,
-                                         expectedHandheld(library, root, *device), device->sendMemos}, device->serialPort,
-                                        QHostAddress(device->host), QHostAddress(device->peer));
+                                         expectedHandheld(library, root, *device), device->sendMemos, readOnly && !writing && !storageMode, std::move(backup), writing, includePrivate, device->id.toStdString(), bool(run), run && previewAll->isChecked()}, device->serialPort,
+                                        QHostAddress(device->host), QHostAddress(device->peer), std::move(bridge));
     if (!error.isEmpty()) {
         showResult(error, error);
         return;
     }
     showResult({});
+    restoring = writing;
+    rescuing = readOnly;
     connected = true;
     if (oneNotePage) oneNotePage->setHandheld({}, keepOpen);
     connectingFor.start();
@@ -767,6 +1190,8 @@ void AppWindow::updateStatus(const QString& text) {
     using State = frondSync::SyncStatus::State;
     const bool ended = status.syncs > lastSyncCount && (status.state == State::done || status.state == State::failed);
     if (ended) {
+        if (run && shownSyncCount != status.syncs && (device->mode == Mode::palmUsb || device->mode == Mode::palmSerial))
+            QTimer::singleShot(0, this, [this] { if (run && connected) endConnection(); });
         rememberSync();
         if (shownSyncCount != status.syncs) {
             shownSyncCount = status.syncs;
@@ -790,12 +1215,14 @@ void AppWindow::updateStatus(const QString& text) {
         message = tr("Waiting for the handheld to be unlocked");
     } else if (status.state == State::syncing && connection.checkingPassword()) {
         message = tr("Waiting for the handheld to check the password…");
+    } else if (DeviceConnection::infrared(device->mode) && !connection.answered()) {
+        message = connection.pollenStatus();
     } else if (device->mode == Mode::pocketPc && status.state == State::syncing && status.stage == "waiting") {
         message = tr("%1 isn't ready to sync yet. Trying again…").arg(device->name);
         // The next try gets its own time to connect.
         connectingFor.start();
     } else if (status.state == State::syncing && status.stage != "connecting") {
-        message = tr("Syncing %1…").arg(device->name);
+        message = (restoring ? tr("Recovering %1…") : rescuing ? tr("Reading %1…") : tr("Syncing %1…")).arg(device->name);
         if (!status.item.empty()) message += QStringLiteral(" ") + QString::fromStdString(status.item);
         if (status.total > 0) message += tr(" (%1 of %2)").arg(status.done).arg(status.total);
     } else if (DeviceConnection::usesActiveSync(device->mode)) {
@@ -811,6 +1238,7 @@ void AppWindow::updateStatus(const QString& text) {
 }
 
 void AppWindow::rememberSync() {
+    if (rescuing) return;
     const auto status = frondSync::SyncManager::Get().Status();
     if (status.syncs <= savedSyncCount || status.state != frondSync::SyncStatus::State::done ||
         deviceList->currentRow() < 0 || status.time <= 0) return;
@@ -818,6 +1246,12 @@ void AppWindow::rememberSync() {
     auto& device = devices[deviceList->currentRow()];
     if (const auto handheld = connection.handheld(); !handheld.key.isEmpty()) device.handheld = handheld;
     const bool whole = connection.upToDate();
+    try {
+        BackupPolicy::synced(root, device.id);
+    } catch (const std::exception& error) {
+        QMessageBox::warning(this, tr("Backup schedule"), QString::fromUtf8(error.what()));
+    }
+    if (whole) journal->setValue(runKey(device) + "pending", false);
     if (whole) device.lastSync = QDateTime::fromSecsSinceEpoch(status.time).toUTC();
     changeDevices(root, device, DeviceChange::rememberSync);
     if (!whole) return;
@@ -944,7 +1378,7 @@ bool AppWindow::eventFilter(QObject* object, QEvent* event) {
 }
 
 // The engine has finished with the profile once it only keeps the link open.
-bool AppWindow::profileInUse() const { return connected && !connection.kept(); }
+bool AppWindow::profileInUse() const { return run || (connected && !connection.kept()); }
 
 // A sync with the emulator leaves the link alone.
 bool AppWindow::oneNoteUsesLink() const {

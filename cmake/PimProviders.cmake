@@ -1,3 +1,7 @@
+target_sources(frondly-pim PRIVATE src/pim/google/GoogleHttp.cpp src/pim/google/GoogleOAuth.cpp
+    src/pim/native/NativeProvider.cpp src/pim/native/Graph.cpp)
+target_link_libraries(frondly-pim PRIVATE Qt6::Network)
+
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     return()
 endif()
@@ -24,8 +28,6 @@ if(FRONDLY_PIM_GOOGLE AND TARGET PkgConfig::FRONDLY_ICAL)
     target_sources(frondly-pim PRIVATE
         src/pim/google/GoogleContacts.cpp
         src/pim/google/GoogleEvents.cpp
-        src/pim/google/GoogleHttp.cpp
-        src/pim/google/GoogleOAuth.cpp
         src/pim/google/GoogleProvider.cpp
     )
     target_compile_definitions(frondly-pim PUBLIC FRONDLY_PIM_GOOGLE)

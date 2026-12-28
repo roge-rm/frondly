@@ -60,6 +60,8 @@ These are skipped and left as they are:
 - deletions, so a note deleted on one side stays on the other
 - edits on the handheld that take paragraphs out of the desktop page
 
+If Frondly skips an unsupported note or page, choose **Export skipped mobile note…** and pick the number in the sync result. Save it before switching handhelds, changing sections or syncing again. The `.bin` file contains the original data returned by OneNote Mobile. It can't be opened as a desktop notebook. Frondly holds up to 512 skipped notes or 32 MiB in memory for export.
+
 Frondly remembers which page it made for each note, even if you change `--sync-root`. If that record is lost, it skips notes that match an existing page's title or sync marker, so you don't get a second copy.
 
 While it reads or writes a note, Frondly keeps a copy in the handheld's `\Temp` folder and removes it afterwards. If the connection drops, the next sync removes what was left.

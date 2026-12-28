@@ -13,7 +13,7 @@ override_dh_auto_configure:
 		-DCMAKE_INSTALL_LIBEXECDIR=libexec \
 		-DFRONDLY_TEST_CONNECTION=ON \
 		-DFRONDLY_TEST_ONENOTE=ON \
-		-DFRONDLY_TEST_PIM=ON
+		-DFRONDLY_TEST_HOST=ON -DFRONDLY_TEST_PIM=ON
 
 # The full GPL is in /usr/share/common-licenses.
 execute_after_dh_auto_install:

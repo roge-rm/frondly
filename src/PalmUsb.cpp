@@ -41,7 +41,11 @@ QList<PalmUsbPort> palmUsbPorts(const QString& folder) {
         if (port.isEmpty() || !drivers.contains(QFileInfo(QFileInfo(port + "/driver").canonicalFilePath()).fileName())) continue;
         const auto usb = QDir::cleanPath(port + "/../..");
         if (!vendors.contains(read(usb + "/idVendor").toInt(nullptr, 16))) continue;
-        ports.append({usb + '#' + read(usb + "/devnum"), read(port + "/port_number").toInt(), "/dev/" + name});
+        bool valid = false;
+        const int number = read(port + "/port_number").toInt(&valid);
+        const auto devnum = read(usb + "/devnum");
+        if (!valid || number < 0 || devnum.toInt() <= 0 || !name.startsWith("ttyUSB")) continue;
+        ports.append({usb + '#' + devnum, number, "/dev/" + name});
     }
     std::sort(ports.begin(), ports.end(), [](const auto& a, const auto& b) {
         return std::tie(a.device, a.number) < std::tie(b.device, b.number);
@@ -165,9 +169,18 @@ void PalmUsb::openPorts(const QList<PalmUsbPort>& ports) {
         const int file = ::open(QFile::encodeName(port.path).constData(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
         termios settings{};
         if (file >= 0 && !tcgetattr(file, &settings)) {
+            // The Zire starts sending as soon as the driver opens. Disable echo before scanning sysfs.
+            const auto original = settings;
             cfmakeraw(&settings);
             settings.c_cflag |= CLOCAL | CREAD;
             if (!tcsetattr(file, TCSANOW, &settings)) {
+                // Linux can reuse a tty number between discovery and open.
+                if (!find().contains(port)) {
+                    tcsetattr(file, TCSANOW, &original);
+                    ::close(file);
+                    missing = true;
+                    continue;
+                }
                 ioctl(file, TIOCEXCL);
                 note("opened " + port.path);
                 if (open.empty()) waiting.start();

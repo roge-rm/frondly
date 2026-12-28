@@ -1,3 +1,9 @@
+#include "HandheldCheck.h"
+#include "RapiRead.h"
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QBuffer>
+#include "Storage.h"
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -10,6 +16,11 @@
 #include <QFile>
 #include <QRegularExpression>
 #include <QTcpSocket>
+#include <QProcess>
+#include <QSslServer>
+#include <QSslKey>
+#include <QSslConfiguration>
+#include <QtEndian>
 #include <QTemporaryDir>
 #include <QTemporaryFile>
 #include <QThread>
@@ -27,8 +38,14 @@
 #endif
 
 #include "DeviceConnection.h"
+#include "PortAccess.h"
+#include "Recovery.h"
+#include "PortableProfile.h"
 #include "MobileSimulator.h"
+#include "SyncSample.h"
 #include "PalmSimulator.h"
+#include "sync/PalmDb.h"
+#include "sync/PwiNote.h"
 #ifdef FRONDLY_POCKET_PC
 #include "PocketPcSimulator.h"
 #include <signal.h>
@@ -37,7 +54,6 @@
 #endif
 #if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
 #include "PalmUsb.h"
-#include "PortAccess.h"
 #ifdef FRONDLY_PALM_USB
 #include "UsbCable.h"
 #endif
@@ -244,6 +260,7 @@ struct Session {
 struct NetworkPalm : PalmSimulator {
     QTcpSocket socket;
     NetworkPalm(uint32_t id, const std::string& name) : PalmSimulator(id, name, false) {
+        disconnect = [this] { socket.abort(); };
         send = [this](const QByteArray& bytes) { socket.write(bytes); };
         QObject::connect(&socket, &QTcpSocket::connected, [this] { start(); });
         QObject::connect(&socket, &QTcpSocket::readyRead, [this] { receive(socket.readAll()); });
@@ -256,6 +273,131 @@ bool succeeded() { return status().state == SyncStatus::State::done; }
 bool failed() { return status().state == SyncStatus::State::failed; }
 
 const Handheld dan{"palm:00001234:Dan", "Dan"};
+
+// IrCOMM carries SLP, but the Palm must not change the speed of Pollen's USB port.
+bool infraredEndpoint() {
+    using namespace frondSync;
+    TestProfile profile("Infrared");
+    auto& manager = SyncManager::Get();
+    auto options = manager.Options();
+    options.profile = profile.info.name;
+    manager.Configure(options);
+    for (bool interrupted : {true, false}) {
+        PalmEndpoint endpoint;
+        PalmSimulator palm(0x1234, "Dan", true);
+        palm.topRate = 115200;
+        if (interrupted) palm.holdAt = dlpReadUserInfo;
+        auto before = status().syncs;
+        endpoint.Start(Transport::infrared);
+        auto* pipe = endpoint.Pipe();
+        palm.send = [&](const QByteArray& bytes) {
+            for (char byte : bytes) pipe->DeviceToHost(reinterpret_cast<const uint8_t*>(&byte), 1);
+        };
+        palm.start();
+        CHECK(until([&] {
+            uint8_t packet[37];
+            auto n = pipe->HostToDevice(packet, sizeof(packet));
+            if (n) palm.receive({reinterpret_cast<const char*>(packet), qsizetype(n)});
+            return palm.held || status().syncs > before;
+        }));
+        CHECK(palm.lineRate == 9600 && status().transport == "infrared");
+        if (interrupted) {
+            CHECK(palm.held && !palm.ended);
+            pipe->Close();
+        } else CHECK(palm.ended && succeeded());
+        endpoint.Stop();
+    }
+    return true;
+}
+
+bool txRecovery() {
+    using namespace frondSync;
+    TestProfile profile("TX recovery");
+    Session session;
+    CHECK(session.listen(profile.target(dan)));
+    session.connection.requestStop();
+    CHECK(until([&] { return session.stopped; }, stopMs));
+
+    SyncProfile store;
+    std::string error;
+    CHECK(store.Open(profile.folder.toStdString(), error));
+    PalmDb db;
+    db.name = "TestInstall";
+    db.creator = FourCc("TEST");
+    db.type = FourCc("DATA");
+    Bytes file;
+    InstallItem item;
+    CHECK(db.Write(file) && store.QueueInstall(dan.key.toStdString(), "Test.pdb", file, item, error));
+    for (int pass = 0; pass < 3; ++pass) {
+        session.stopped = false;
+        CHECK(session.listen(profile.target(dan)));
+        NetworkPalm palm(0x1234, "Dan");
+        palm.databases = {"TXData"};
+        palm.recordCount = 87;
+        if (pass < 2) {
+            palm.stallAtRecord = 86;
+            CHECK(until([&] { return palm.held || session.stopped; }, 15000));
+            if (!palm.held) qWarning() << status().Describe().c_str() << palm.count(dlpReadRecord) << session.connection.leftOut();
+            CHECK(palm.held && palm.count(dlpReadRecord) == 87);
+            if (!pass) session.connection.requestStop();
+            CHECK(until([&] { return session.stopped; }, pass ? 25000 : stopMs));
+            if (pass) CHECK(failed());
+        } else {
+            CHECK(until([&] { return session.stopped; }, 15000));
+            CHECK(succeeded() && palm.ended && palm.count(dlpReadRecord) == 87 && session.connection.leftOut().isEmpty());
+        }
+        CHECK(palm.count(dlpCreateDB) == (pass == 0) && store.InstallQueue(true).empty());
+    }
+    return true;
+}
+
+bool palmSampleFormats() {
+    using namespace frondSync;
+    for (auto format : {PalmPimFormat::classic, PalmPimFormat::garnet}) {
+        for (const auto& row : syncSample::records()) {
+            Bytes bytes;
+            std::string error;
+            PimRecord decoded;
+            CHECK(EncodePalmPim(row, format, bytes, error));
+            CHECK(DecodePalmPim(row.kind, format, bytes, decoded, error));
+            CHECK(syncSample::containsFields(decoded, row));
+        }
+    }
+    return true;
+}
+
+// Neither an empty Palm nor a guest file exchange should change the profile's records.
+bool sampleSessions(bool palm) {
+    TestProfile profile(palm ? "Sample Palm" : "Sample Mobile");
+    frondSync::SyncProfile store;
+    std::string error;
+    CHECK(store.Open(profile.folder.toStdString(), error) && syncSample::seed(store, profile.folder));
+    if (!palm) {
+        CHECK(!frondSync::ActiveSyncFilesFolder(profile.folder.toStdString(), true).empty());
+    }
+    for (int pass = 0; pass < 3; ++pass) {
+        Session session;
+        if (palm) {
+            CHECK(session.listen(profile.target(dan)));
+            NetworkPalm device(0x1234, "Dan");
+            if (!pass) device.cutOnCall = 1;
+            CHECK(until([&] { return session.stopped; }));
+            CHECK(pass ? succeeded() && device.ended : failed() && device.calls.size() == 1);
+        } else {
+            QObject::connect(&session.connection, &DeviceConnection::partnershipRequested,
+                             [] { frondSync::SyncManager::Get().AnswerPartnership(false); });
+            const Handheld known{"winmo:" + QString("ab").repeated(16), "Sam"};
+            CHECK(session.connection.start(DeviceConnection::Mode::activeSync, profile.target(known), {}, local, local).isEmpty());
+            MobileSimulator device(19990);
+            if (!pass) device.cutOnCall = 1;
+            CHECK(until([&] { return session.stopped; }));
+            CHECK(pass ? succeeded() && device.operations.contains(0x1a) : failed() && device.operations.size() == 1);
+            CHECK(device.program.isEmpty());
+        }
+        CHECK(syncSample::intact(store, profile.folder));
+    }
+    return true;
+}
 
 bool firstSync() {
     TestProfile profile("First");
@@ -544,13 +686,18 @@ bool mobilePassword() {
 }
 
 // Windows Mobile 6 only takes it on its own screen.
-bool mobileUnlock() {
+bool mobileUnlock(bool phone = false) {
     TestProfile profile("Mobile unlock");
     CHECK(!frondSync::ActiveSyncFilesFolder(profile.folder.toStdString(), true).empty());
     enum { unlocked, refused, cancelled, stopping };
     for (const int how : {unlocked, refused, cancelled, stopping}) {
         LockedSession session(UINT32_MAX, {});
-        CHECK(session.open(profile) && until([&] { return session.stopped || (session.unlocks && session.mobile->unlockScreens); }) && !session.stopped);
+        CHECK(session.open(profile));
+        if (phone) {
+            session.mobile->platform = "SmartPhone";
+            session.mobile->model = "Keypad";
+        }
+        CHECK(until([&] { return session.stopped || (session.unlocks && session.mobile->unlockScreens); }) && !session.stopped);
         CHECK(!until([&] { return session.stopped || session.unlocksEnded; }, 300) && !session.connection.syncing());
         if (how == unlocked) session.mobile->unlock();
         else if (how == refused) session.mobile->unlock(false);
@@ -637,13 +784,17 @@ bool pocketPcWrites() {
 struct UsbTree {
     QTemporaryDir folder;
     int number{10};
-    bool add(const QString& socket, const QByteArray& serial, const QString& tty, const QByteArray& product = "1016") {
+    bool add(const QString& socket, const QByteArray& serial, const QString& tty, const QByteArray& product = "1016",
+             const QByteArray& vendor = "03f0", int numberOfInterface = 0) {
         const auto device = folder.path() + '/' + socket;
         const auto write = [&](const char* name, const QByteArray& text) {
             QFile file(device + '/' + name);
             return file.open(QIODevice::WriteOnly) && file.write(text + '\n') > 0;
         };
-        return QDir().mkpath(device + '/' + socket + ":1.0/" + tty) && write("idVendor", "03f0") && write("idProduct", product) &&
+        const auto interface = device + '/' + socket + ":1." + QString::number(numberOfInterface);
+        const auto driver = folder.path() + "/drivers/ipaq";
+        return QDir().mkpath(driver) && QDir().mkpath(interface + '/' + tty) &&
+               QFile::link(driver, interface + "/driver") && write("idVendor", vendor) && write("idProduct", product) &&
                write("busnum", "3") && write("devnum", QByteArray::number(++number)) && write("bConfigurationValue", "1") &&
                (serial.isEmpty() || write("serial", serial));
     }
@@ -657,8 +808,11 @@ bool pocketPcChoice() {
         UsbTree usb;
         CHECK(usb.add("3-1", serial, swapped ? "ttyUSB1" : "ttyUSB0") && usb.add("3-3.2", {}, swapped ? "ttyUSB0" : "ttyUSB1"));
         CHECK(usb.add("3-4", {}, "ttyUSB2", "2016"));
+        CHECK(usb.add("3-5", serial, "ttyUSB3"));
+        const auto link = usb.folder.path() + "/3-5/3-5:1.0/driver";
+        CHECK(QFile::remove(link) && QFile::link(usb.folder.path() + "/drivers", link));
         const auto ports = pocketPcPorts(usb.folder.path());
-        CHECK(ports.size() == 2);
+        CHECK(ports.size() == 3 && ports.last().manual);
         const auto found = choosePocketPc(ports, {}, false, problem);
         CHECK(found && !found->newer && found->socket == "3-3.2" && found->path == (swapped ? "/dev/ttyUSB0" : "/dev/ttyUSB1"));
         CHECK(choosePocketPc(ports, "3-3.2", false, problem));
@@ -671,6 +825,15 @@ bool pocketPcChoice() {
         CHECK(!choosePocketPc(ports, "3-3.2", true, problem) && problem.endsWith("Add it as Pocket PC 2003."));
         CHECK(!choosePocketPc(ports, "3-9", true, problem) && problem.startsWith("The handheld isn't in USB port 3-9."));
     }
+    UsbTree other;
+    CHECK(other.add("3-6", "serial", "ttyUSB7", "5678", "1234", 2));
+    const auto explicitPorts = pocketPcPorts(other.folder.path());
+    for (bool mobile : {false, true}) {
+        CHECK(!choosePocketPc(explicitPorts, {}, mobile, problem));
+        CHECK(!choosePocketPc(explicitPorts, "3-6", mobile, problem));
+        const auto selected = choosePocketPc(explicitPorts, "3-6:1.2 (1234:5678)", mobile, problem);
+        CHECK(selected && selected->interface == 2 && selected->path == "/dev/ttyUSB7");
+    }
     UsbTree newer;
     CHECK(newer.add("3-1", serial, "ttyUSB0"));
     CHECK(!choosePocketPc(pocketPcPorts(newer.folder.path()), {}, false, problem) && problem.contains("newer Windows Mobile"));
@@ -680,7 +843,7 @@ bool pocketPcChoice() {
     CHECK(!choosePocketPc(ports, {}, false, problem) && problem.startsWith("More than one"));
     CHECK(choosePocketPc(ports, "3-2", false, problem) && choosePocketPc(ports, "3-2", false, problem)->path == "/dev/ttyUSB1");
     CHECK(!choosePocketPc({}, {}, false, problem) && problem.startsWith("No older Pocket PC"));
-    CHECK(!choosePocketPc({}, {}, true, problem) && problem.startsWith("No Windows Mobile handheld"));
+    CHECK(!choosePocketPc({}, {}, true, problem) && problem.contains("PPP or RNDIS"));
     UsbTree both;
     CHECK(both.add("3-1", serial, "ttyUSB0") && both.add("3-2", serial, "ttyUSB1"));
     CHECK(!choosePocketPc(pocketPcPorts(both.folder.path()), {}, true, problem) && problem.startsWith("More than one Windows Mobile handheld"));
@@ -728,7 +891,8 @@ constexpr int pingMs = 60000;
 struct PocketPcSession : Session {
     PocketPcSimulator device;
     DeviceConnection::Mode mode{DeviceConnection::Mode::pocketPc};
-    bool sendMemos{false};
+    std::string rulesId;
+    bool sendMemos{false}, includePrivate{false};
     int partnerships{0};                    // times the partnership question came
     int unasked{0};                         // changes on the handheld before it came
     std::optional<bool> partnership{false};  // the answer to it, or none to leave it open
@@ -744,6 +908,8 @@ struct PocketPcSession : Session {
         connection.setPocketPcOpen(device.opener());
         auto target = profile.target(expected);
         target.sendMemos = sendMemos;
+        target.includePrivate = includePrivate;
+        target.rulesId = rulesId;
         const auto error = connection.start(mode, target, {}, {}, {});
         if (!error.isEmpty()) qCritical().noquote() << error;
         return error.isEmpty();
@@ -1262,6 +1428,520 @@ QStringList memos(PocketPcSimulator& device) {
         frondSync::ApplyRraNote(*note, all.back());
     }
     return memos(all);
+}
+
+bool pocketPcOriginal() {
+    using frondSync::PimKind;
+    OutlookSession session("Mixed note");
+    auto raw = handheldNote("Drawing", "Business");
+    const auto start = raw.indexOf("{\\pwi");
+    CHECK(start>0);
+    if (qEnvironmentVariableIsSet("FRONDLY_TEST_PWI")) {
+        QFile file(qEnvironmentVariable("FRONDLY_TEST_PWI"));
+        CHECK(file.open(QIODevice::ReadOnly));
+        raw = raw.left(start) + file.readAll();
+    } else {
+        raw.append(QByteArray::fromHex("8300dd000c008300"));
+    }
+    session.device.addRecord(PocketPcSimulator::notes,raw);
+    const auto before = session.device.storedRecords(PocketPcSimulator::notes);
+    CHECK(session.sync() && before==session.device.storedRecords(PocketPcSimulator::notes));
+    session.save(PimKind::contacts, {{"lastName","Example"}});
+    for (int i=0;i<2;++i) {
+        CHECK(session.sync());
+        CHECK(before==session.device.storedRecords(PocketPcSimulator::notes));
+        CHECK(session.store.PimRecords(PimKind::memos).empty());
+    }
+    return true;
+}
+
+bool airDetails(frondSync::PimKind kind) {
+    using namespace frondSync;
+    const bool calendar = kind == PimKind::calendar;
+    const bool contact = kind == PimKind::contacts;
+    TestProfile test(contact ? "Contact details" : calendar ? "Calendar details" : "Task details");
+    SyncProfile profile;
+    std::string error;
+    CHECK(profile.Open(test.folder.toStdString(), error));
+    AirSyncServer server(profile, "winmo:details", {kind});
+    server.SetDeviceTimeZone(AirSyncBase64(Bytes(172)));
+    WbxmlNode original(0, 0x1d);
+    const int page = contact ? 1 : calendar ? 4 : 9;
+    const int title = contact ? 0x1f : calendar ? 0x26 : 0x20;
+    if (contact) {
+        original.Add(1, 0x1f, "Alex");
+        original.Add(1, 0x3c, "SGVsbG8=");
+        original.Add(1, 0x08, "1980-02-01T00:00:00.000Z");
+        for (int tag : {0x13, 0x0c, 0x27, 0x20, 0x12, 0x26, 0x2b, 0x32, 0x1b})
+            original.Add(1, tag, std::to_string(tag));
+        auto& categories = original.Add(1, 0x15);
+        categories.Add(1, 0x16, "Work");
+        categories.Add(1, 0x16, "School");
+    } else if (calendar) {
+        original.Add(4, 0x05, AirSyncBase64(Bytes(172)));
+        original.Add(4, 0x06, "0");
+        original.Add(4, 0x07).Add(4, 0x08).Add(4, 0x09, "guest@example.test");
+        original.Add(4, 0x0d, "1");
+        original.Add(4, 0x27, "20270201T230000Z");
+        original.Add(4, 0x12, "20270202T020000Z");
+        original.Add(4, 0x26, "Night");
+        original.Add(4, 0x28, "same-series");
+        original.Add(4, 0x24, "15");
+        auto& repeat = original.Add(4, 0x1b);
+        repeat.Add(4, 0x1c, "0");
+        repeat.Add(4, 0x1f, "1");
+        auto& list = original.Add(4, 0x14);
+        auto& gone = list.Add(4, 0x13);
+        gone.Add(4, 0x15, "1");
+        gone.Add(4, 0x16, "20270203T230000Z");
+        auto& moved = list.Add(4, 0x13);
+        moved.Add(4, 0x16, "20270204T230000Z");
+        moved.Add(4, 0x27, "20270204T220000Z");
+    } else {
+        original.Add(9, 0x20, "Task");
+        original.Add(9, 0x0c, "2027-02-01T14:45:00.000Z");
+        original.Add(9, 0x0f).Add(9, 0x10, "0");
+        original.Add(9, 0x1b, "1");
+        original.Add(9, 0x1c, "2027-02-01T14:30:00.000Z");
+    }
+    std::string key = "0", serverId;
+    for (int pass = 0; pass < 5; ++pass) {
+        WbxmlNode request(0, 5);
+        auto& folder = request.Add(0, 0x1c).Add(0, 0x0f);
+        folder.Add(0, 0x0b, key);
+        folder.Add(0, 0x12, AirSyncFolderId(kind));
+        if (pass == 1) {
+            auto& item = folder.Add(0, 0x16).Add(0, 7);
+            item.Add(0, 0x0c, "example");
+            item.children.push_back(original);
+        }
+        if (pass == 2) folder.Add(0, 0x13, "1");
+        if (pass == 3) {
+            auto& item = folder.Add(0, 0x16).Add(0, 8);
+            item.Add(0, 0x0d, serverId);
+            auto& updated = item.Add(0, 0x1d);
+            for (const auto& node : original.children) {
+                if (calendar && (node.tag == 7 || node.tag == 0x14)) continue;
+                if (kind == PimKind::tasks && (node.tag == 0x0f || node.tag == 0x1b || node.tag == 0x1c)) continue;
+                updated.children.push_back(node);
+            }
+        }
+        if (pass == 4) folder.Add(0, 0x16).Add(0, 9).Add(0, 0x0d, serverId);
+        const auto reply = server.Handle({"POST", "/Microsoft-Server-ActiveSync?Cmd=Sync", {}, EncodeWbxml(request)});
+        WbxmlNode result;
+        CHECK(reply.status == 200 && DecodeWbxml(reply.body.data(), reply.body.size(), result, error));
+        const auto* list = result.Find(0, 0x1c);
+        const auto* collection = list ? list->Find(0, 0x0f) : nullptr;
+        CHECK(collection && collection->Text(0, 0x0e) == "1");
+        key = collection->Text(0, 0x0b);
+        if (pass == 1) {
+            auto rows = profile.PimRecords(kind);
+            CHECK(rows.size() == 1);
+            auto& row = rows.front();
+            if (!contact) CHECK(calendar ? row.fields["endDate"] == "2027-02-02" : row.fields["dueTime"] == "14:45");
+            row.fields[contact ? "firstName" : "summary"] = "Edited";
+            CHECK(profile.SavePimRecord(row, error));
+        } else if (pass == 2) {
+            const auto* commands = collection->Find(0, 0x16);
+            CHECK(commands && commands->children.size() == 1);
+            serverId = commands->children.front().Text(0, 0x0d);
+            CHECK(!serverId.empty());
+            const auto* data = commands->children.front().Find(0, 0x1d);
+            CHECK(data && data->Text(page, title) == "Edited");
+            for (const auto& node : original.children) {
+                if (node.tag == title) continue;
+                const auto* after = data->Find(node.page, node.tag);
+                if (!after || EncodeWbxml(*after) != EncodeWbxml(node)) qWarning("Changed tag %x", node.tag);
+                CHECK(after && EncodeWbxml(*after) == EncodeWbxml(node));
+            }
+        } else if (pass == 3) {
+            auto rows = profile.PimRecords(kind);
+            CHECK(rows.size() == 1);
+            auto& row = rows.front();
+            CHECK(!row.extras.count("airsync.moved") && !row.extras.count("airsync.attendees") &&
+                  !row.extras.count("airsync.taskRepeat") && !row.extras.count("airsync.reminderTime"));
+            row.secret = true;
+            CHECK(profile.SavePimRecord(row, error));
+        } else if (pass == 4) {
+            const auto rows = profile.PimRecords(kind);
+            CHECK(rows.size() == 1 && rows.front().secret);
+        }
+    }
+    return true;
+}
+
+bool airRules() {
+    using namespace frondSync;
+    TestProfile test("AirSync rules");
+    SyncProfile profile;
+    std::string error;
+    CHECK(profile.Open(test.folder.toStdString(),error));
+    HandheldCheck check;
+    check.rules = std::make_shared<SyncRules>();
+    auto& rules = *check.rules;
+    rules.scope = "frondly-rules:air";
+    int asked = 0;
+    rules.ask = [&](const std::string&, int) { ++asked; return "apply"; };
+    struct Reset { ~Reset() { SetHandheldCheck({}); } } reset;
+    SetHandheldCheck(check);
+    const auto kind = PimKind::contacts;
+    PimRecord local;
+    local.kind = kind;
+    local.fields["firstName"] = "Computer";
+    CHECK(profile.SavePimRecord(local,error));
+    const auto folderId = AirSyncFolderId(kind);
+    AirSyncServer server(profile,"winmo:rules",{kind});
+    std::string key = "0", id;
+    for (int pass = 0; pass < 6; ++pass) {
+        rules.items[0] = {pass < 2 ? Direction::receive : pass == 3 ? Direction::send : Direction::both, pass != 4,false};
+        WbxmlNode frame(0,5);
+        auto& folder = frame.Add(0,0x1c).Add(0,0x0f);
+        folder.Add(0,0x0b,key);
+        folder.Add(0,0x12,folderId);
+        if (pass) folder.Add(0,0x13,"1");
+        if (pass == 3) {
+            auto& change = folder.Add(0,0x16).Add(0,8);
+            change.Add(0,0x0d,id);
+            change.Add(0,0x1d).Add(1,0x1f,"Handheld");
+        }
+        if (pass >= 4) folder.Add(0,0x16).Add(0,9).Add(0,0x0d,id);
+        const auto request = AirSyncRequest{"POST","/Microsoft-Server-ActiveSync?Cmd=Sync",{},EncodeWbxml(frame)};
+        const auto answer = server.Handle(request);
+        WbxmlNode result;
+        CHECK(answer.status == 200 && DecodeWbxml(answer.body.data(),answer.body.size(),result,error));
+        const auto* collections = result.Find(0,0x1c);
+        const auto* reply = collections ? collections->Find(0,0x0f) : nullptr;
+        CHECK(reply && reply->Text(0,0x0e) == "1");
+        key = reply->Text(0,0x0b);
+        const auto* changes = reply->Find(0,0x16);
+        if (pass == 2) {
+            CHECK(changes && changes->children.size() == 1);
+            id = changes->children.front().Text(0,0x0d);
+            CHECK(!id.empty());
+        } else CHECK(!changes);
+        if (pass < 5) { CHECK(profile.FindPimRecord(local.id)->revision == local.revision && !asked); }
+        else {
+            CHECK(profile.FindPimRecord(local.id)->deleted && asked == 1);
+            CHECK(server.Handle(request).body == answer.body && asked == 1);
+        }
+    }
+    rules.items[0].preview = true;
+    auto edited = local;
+    edited.id = 0;
+    edited.secret = true;
+    edited.fields["firstName"] = "Hidden value";
+    CHECK(profile.SavePimRecord(edited,error));
+    auto stale = edited;
+    rules.ask = [&](const std::string& text,int) {
+        if (text.find("Hidden value") != std::string::npos) return "leaked";
+        profile.SavePimRecord(edited,error);
+        return "apply";
+    };
+    bool rejected = false;
+    try { review(profile,kind,&stale,nullptr,true); }
+    catch (const std::runtime_error&) { rejected = true; }
+    CHECK(rejected);
+    rules.finish(profile,1);
+    CHECK(profile.DeviceValue(rules.scope,"changes").find("Hidden value") == std::string::npos);
+    return true;
+}
+
+bool fileRules() {
+    using namespace frondSync;
+    OutlookSession session("File rules");
+    session.rulesId = "file";
+    SyncRules rules;
+    rules.scope = "frondly-rules:file";
+    const auto folder = QString::fromStdString(ActiveSyncFilesFolder(session.profile.folder.toStdString(),true));
+    const QString path = "\\My Documents\\Frond Sync\\";
+    QFile localFile(folder + "/new.txt");
+    CHECK(localFile.open(QIODevice::WriteOnly) && localFile.write("local") == 5);
+    localFile.close();
+    session.device.store(path+"incoming.txt","remote");
+    const auto note = WritePwiNote("A test memo");
+    CHECK(note);
+    session.device.store(path+"note.pwi",QByteArray(reinterpret_cast<const char*>(note->data()),note->size()));
+    rules.items[3].direction = Direction::off;
+    for (auto direction : {Direction::off,Direction::receive,Direction::send}) {
+        rules.items[4].direction = direction;
+        rules.save(session.store);
+        CHECK(session.sync());
+        CHECK(session.device.stored().contains(path+"new.txt") == (direction == Direction::send));
+        CHECK(QFile::exists(folder+"/incoming.txt") == (direction != Direction::off));
+        CHECK(!QFile::exists(folder+"/note.pwi") && session.store.PimRecords(PimKind::memos).empty());
+    }
+    rules.items[3] = {Direction::receive,true,true};
+    rules.items[4].direction = Direction::receive;
+    rules.save(session.store);
+    int previews = 0;
+    QObject::connect(&session.connection,&DeviceConnection::rulePreview,[&](quint64 id,const QString&,int) {
+        ++previews;
+        session.connection.answerRescue(id,"apply");
+    });
+    CHECK(session.sync() && previews && QFile::exists(folder+"/note.pwi"));
+    CHECK(session.store.PimRecords(PimKind::memos).size() == 1);
+    return true;
+}
+
+bool directionRules() {
+    using namespace frondSync;
+    CHECK(!largeRemoval(0,0) && largeRemoval(1,1) && !largeRemoval(2,4));
+    CHECK(largeRemoval(3,12) && !largeRemoval(3,13) && !largeRemoval(19,100) && largeRemoval(20,100));
+    OutlookSession session("Rule matrix");
+    SyncRules rules;
+    rules.scope = "frondly-rules:matrix";
+    std::string error;
+    CHECK(session.store.SetPimAction("old",PimKind::tasks,PimAction::skip,error));
+    rules.load(session.store,"old",true,false);
+    CHECK(rules.items[2].off() && !rules.items[3].send() && rules.items[3].receive());
+    rules.save(session.store);
+    SyncRules other;
+    other.scope = "frondly-rules:second";
+    other.load(session.store,"old",true,true);
+    CHECK(other.items[3].send());
+    auto& device = session.device;
+    session.rulesId = "matrix";
+    const auto kind = PimKind::contacts;
+    const auto type = PocketPcSimulator::contacts;
+    const auto remote = device.addRecord(type, handheldContact({{"lastName","Remote"}}));
+    session.save(kind,{{"lastName","Local"}});
+    auto& contacts = rules.items[0];
+    contacts.direction = Direction::off;
+    rules.save(session.store);
+    CHECK(session.sync() && session.contacts().size() == 1 && device.storedRecords(type).size() == 1);
+    int prompts = 0;
+    QString answer = "apply";
+    QObject::connect(&session.connection,&DeviceConnection::rulePreview,[&](quint64 id, const QString&, int choices) {
+        ++prompts;
+        session.connection.answerRescue(id,choices == 1 && answer == "computer" ? QString("apply") : answer);
+        session.connection.answerRescue(id,"computer");
+    });
+    contacts = {Direction::receive,false,true};
+    rules.save(session.store);
+    CHECK(session.sync() && prompts == 1 && session.contacts().size() == 2 && device.storedRecords(type).size() == 1);
+    auto runs = rules.history(session.store);
+    const auto added = runs.first().toObject()["records"].toArray().first().toObject();
+    CHECK(added["id"].toInteger() == session.contact("Remote")->id);
+    CHECK(session.sync() && prompts == 1);
+    auto edit = [&](const char* company) {
+        device.changeRecord(type,remote,handheldContact({{"lastName","Remote"},{"company",company}},device.storedRecords(type).value(remote)));
+    };
+    edit("Away");
+    CHECK(session.sync() && session.contact("Remote")->fields["company"] == "Away");
+    auto changed = rules.history(session.store).first().toObject()["records"].toArray().first().toObject();
+    CHECK(!rules.undo(session.store,added) && rules.undo(session.store,changed) && !rules.undo(session.store,changed));
+    session.save(kind,{{"company","Here"}},*session.contact("Remote"));
+    edit("New");
+    CHECK(session.sync() && session.contact("Remote")->fields["company"] == "Here");
+    contacts.direction = Direction::send;
+    rules.save(session.store);
+    const auto before = device.storedRecords(type).value(remote);
+    CHECK(session.sync() && device.storedRecords(type).size() == 2 && device.storedRecords(type).value(remote) == before);
+    contacts.direction = Direction::both;
+    rules.save(session.store);
+    answer.clear();
+    CHECK(session.sync() && session.contact("Remote")->fields["company"] == "Here");
+    answer = "handheld";
+    CHECK(session.sync() && session.contact("Remote")->fields["company"] == "New");
+    device.removeRecord(type,remote);
+    CHECK(session.sync() && session.contact("Remote"));
+    contacts.deletes = true;
+    rules.save(session.store);
+    answer = "apply";
+    CHECK(session.sync() && !session.contact("Remote"));
+    CHECK(!session.logged("New"));
+    const auto remaining = session.contact("Local");
+    CHECK(remaining);
+    session.save(kind,{{"company","Later"}},*remaining);
+    device.removeRecord(type,device.storedRecords(type).firstKey());
+    answer.clear();
+    CHECK(session.sync() && session.contact("Local") && device.storedRecords(type).empty());
+    answer = "computer";
+    CHECK(session.sync() && session.contact("Local") && device.storedRecords(type).size() == 1);
+    CHECK(names(session.contacts()) == names(device));
+    const auto writes = device.recordWrites.load();
+    CHECK(session.sync() && device.recordWrites == writes && device.storedRecords(type).size() == 1);
+    return true;
+}
+
+bool palmRules() {
+    using namespace frondSync;
+    TestProfile test("Rule Palm");
+    SyncProfile profile;
+    std::string error;
+    CHECK(profile.Open(test.folder.toStdString(),error));
+    SyncRules rules;
+    rules.scope = "frondly-rules:palm";
+    auto target = test.target(dan);
+    target.rulesId = "palm";
+    for (int pass = 0; pass < 6; ++pass) {
+        rules.items[3] = {pass == 0 ? Direction::off : Direction::receive,true,false};
+        rules.save(profile);
+        Session session;
+        int prompts = 0;
+        QObject::connect(&session.connection,&DeviceConnection::rulePreview,[&](quint64 id,const QString& text,int) {
+            if (text.contains("2 of 2") && text.contains("100%")) ++prompts;
+            session.connection.answerRescue(id,pass == 4 ? "apply" : "");
+        });
+        CHECK(session.listen(target));
+        NetworkPalm palm(0x1234,"Dan");
+        palm.memo = true;
+        palm.databases = {"MemoDB"};
+        palm.recordCount = pass <= 2 ? 2 : 0;
+        if (pass == 2) {
+            palm.stallAtRecord = 1;
+            CHECK(until([&]{return session.stopped;}) && failed());
+            CHECK(profile.PimRecords(PimKind::memos).size() == 2);
+            continue;
+        }
+        CHECK(until([&]{return session.stopped;}) && succeeded());
+        CHECK(!palm.count(dlpWriteRecord) && !palm.count(dlpDeleteRecord));
+        CHECK(profile.PimRecords(PimKind::memos).size() == (pass == 1 || pass == 3 ? 2 : 0));
+        CHECK(prompts == (pass == 3 || pass == 4 ? 1 : 0));
+    }
+    return true;
+}
+
+bool sharedDetails(bool palmFirst) {
+    using namespace frondSync;
+    OutlookSession session(palmFirst ? "Palm before Pocket" : "Pocket before Palm");
+    session.device.setRegistry({{"Time\\TimeZoneInformation", PocketPcSimulator::words({3}) + handheldZone}});
+    session.sendMemos = true;
+    auto person = session.save(PimKind::contacts, {{"lastName", "東京"}, {"custom9", "Only here"},
+                                                  {"phone7", "555"}, {"phoneLabel7", "7"}});
+    session.save(PimKind::memos, {{"text", "Résumé"}});
+    session.save(PimKind::memos, {{"text", "東京"}});
+    session.save(PimKind::memos, {{"text", std::string(5000, 'a')}});
+    PimRecord secret;
+    secret.secret = true;
+    session.save(PimKind::tasks, {{"summary", "Local task"}}, secret);
+    session.save(PimKind::memos, {{"text", "Local memo"}}, secret);
+    const auto palmSync = [&]() -> bool {
+        Session link;
+        CHECK(link.listen(session.profile.target(dan)));
+        NetworkPalm palm(0x1234, "Dan");
+        palm.memo = true;
+        palm.databases = {"MemoDB"};
+        CHECK(until([&] { return link.stopped; }));
+        if (!succeeded()) qWarning() << status().message.c_str();
+        CHECK(succeeded() && palm.count(dlpWriteRecord) == 1);
+        CHECK(palm.writtenMemo == QByteArray::fromHex("52e973756de900"));
+        return true;
+    };
+    if (palmFirst) CHECK(palmSync());
+    CHECK(session.sync());
+    CHECK(session.device.storedRecords(PocketPcSimulator::tasks).empty());
+    CHECK(session.device.storedRecords(PocketPcSimulator::notes).size() == 2);
+    if (!palmFirst) CHECK(palmSync());
+    session.includePrivate = true;
+    CHECK(session.sync());
+    CHECK(session.device.storedRecords(PocketPcSimulator::tasks).size() == 1);
+    session.includePrivate = false;
+    session.device.removeRecord(PocketPcSimulator::tasks, session.device.storedRecords(PocketPcSimulator::tasks).firstKey());
+    CHECK(session.sync());
+    const auto tasks = session.store.PimRecords(PimKind::tasks);
+    CHECK(tasks.size() == 1 && tasks.front().secret);
+    CHECK(session.store.PimRecords(PimKind::memos).size() == 4);
+    std::string error;
+    CHECK(session.store.SetPimAction(dan.key.toStdString(), PimKind::memos, PimAction::handheldOverwrites, error));
+    Session overwrite;
+    CHECK(overwrite.listen(session.profile.target(dan)));
+    NetworkPalm empty(0x1234, "Dan");
+    empty.memo = true;
+    empty.databases = {"MemoDB"};
+    CHECK(until([&] { return overwrite.stopped; }) && succeeded());
+    const auto remaining = session.store.PimRecords(PimKind::memos);
+    CHECK(remaining.size() == 3);
+    CHECK(std::none_of(remaining.begin(), remaining.end(), [](const auto& row) { return row.fields.at("text") == "Résumé"; }));
+    const auto stored = session.store.FindPimRecord(person.id);
+    CHECK(stored && syncSample::containsFields(*stored, person));
+    return true;
+}
+
+bool overnightDetails() {
+    using namespace frondSync;
+    PimRecord event;
+    event.kind = PimKind::calendar;
+    event.fields = {{"date","2027-02-01"},{"startTime","23:00"},{"endDate","2027-02-02"},{"endTime","02:00"},{"busyStatus","1"}};
+    RraRecord raw;
+    raw.values.push_back(appointmentZone());
+    EditRraAppointment(raw, event);
+    PimRecord shown;
+    ApplyRraAppointment(raw, shown, nullptr);
+    shown.fields["summary"] = "Edited";
+    EditRraAppointment(raw, shown);
+    PimRecord again;
+    ApplyRraAppointment(raw, again, nullptr);
+    CHECK(again.fields["endTime"] == "02:00" && syncSample::containsFields(again, event));
+    PimRecord task;
+    task.kind = PimKind::tasks;
+    task.fields = {{"summary","Task"}, {"dueDate","2027-02-02"}, {"dueTime","13:14"},
+                   {"complete","1"}, {"completionDate","2027-02-01"}, {"alarmTime","09:00"}, {"alarmDays","1"}};
+    RraRecord wire;
+    EditRraTask(wire, task);
+    wire.values.push_back({0x7001, 65, {9,8,7}});
+    PimRecord decoded;
+    ApplyRraTask(wire, decoded, nullptr);
+    decoded.fields["summary"] = "Edited";
+    EditRraTask(wire, decoded);
+    PimRecord result;
+    ApplyRraTask(wire, result, nullptr);
+    task.fields["summary"] = "Edited";
+    CHECK(syncSample::containsFields(result, task));
+    CHECK(std::any_of(wire.values.begin(), wire.values.end(), [](const RraValue& v) {
+        return v.id == 0x7001 && v.data == Bytes({9,8,7});
+    }));
+    return true;
+}
+
+bool pocketPcSample(bool se = false) {
+    using Sim = PocketPcSimulator;
+    OutlookSession session(se ? "Sample SE" : "Sample Pocket PC");
+    if (se) session.device.ceMinor = 21;
+    session.includePrivate = true;
+    auto& device = session.device;
+    device.setRegistry({{"Time\\TimeZoneInformation", Sim::words({3}) + handheldZone}});
+    session.sendMemos = true;
+    CHECK(syncSample::seed(session.store, session.profile.folder));
+    CHECK(session.sync());
+    CHECK(session.says("5 to the device, 0 from it, 0 deleted"));
+    CHECK(syncSample::intact(session.store, session.profile.folder));
+    CHECK(memos(device) == QStringList{": Résumé"});
+    auto expected = syncSample::records();
+    for (auto type : {Sim::contacts, Sim::appointments, Sim::tasks}) {
+        for (const auto& bytes : device.storedRecords(type)) {
+            frondSync::RraRecord record;
+            frondSync::PimRecord row;
+            std::string error;
+            CHECK(frondSync::DecodeRraRecord({bytes.begin(), bytes.end()}, record, error));
+            if (type == Sim::contacts) frondSync::ApplyRraContact(record, row);
+            else if (type == Sim::tasks) frondSync::ApplyRraTask(record, row, nullptr);
+            else {
+                record.values.push_back(appointmentZone());
+                frondSync::ApplyRraAppointment(record, row, nullptr);
+            }
+            const auto match = std::find_if(expected.begin(), expected.end(), [&](const auto& wanted) {
+                return row.secret == wanted.secret && row.category == wanted.category && syncSample::containsFields(row, wanted);
+            });
+            CHECK(match != expected.end());
+            expected.erase(match);
+        }
+    }
+    CHECK(expected.size() == 1 && expected.front().kind == frondSync::PimKind::memos);
+    const auto snapshot = [&] {
+        return QList{device.storedRecords(Sim::contacts), device.storedRecords(Sim::appointments),
+                     device.storedRecords(Sim::tasks), device.storedRecords(Sim::notes)};
+    };
+    const auto first = snapshot();
+    const auto start = device.operations().size();
+    CHECK(device.recordWrites == 5 && session.sync());
+    CHECK(session.says("0 to the device, 0 from it, 0 deleted") && snapshot() == first && !device.recordDeletes);
+    CHECK(syncSample::intact(session.store, session.profile.folder));
+    const auto log = device.operations();
+    CHECK(log.size() > start && std::none_of(log.begin() + start, log.end(), [](auto op) {
+        return op.channel == Sim::Operation::recordWrite;
+    }));
+    return true;
 }
 
 // Notes from the handheld sync both ways. The profile's own memos go when they're chosen, and what stays isn't a failure.
@@ -2179,6 +2859,13 @@ bool sharedCradle(int master, const QString& port) {
     session.connection.answerHandheld(false);
     CHECK(hotSync(second, [&] { return status().syncs == syncs + 2; }));
     CHECK(failed() && second.untouched() && profile.stored() == before && !session.stopped);
+    session.connection.requestStop();
+    CHECK(until([&] { return session.stopped; }, stopMs));
+    session.stopped = false;
+    CHECK(session.connection.start(DeviceConnection::Mode::palmSerial, profile.target(dan), port, {}, {}).isEmpty());
+    PalmSimulator again(0x1234, "Dan", true);
+    const auto previous = status().syncs;
+    CHECK(hotSync(again, [&] { return status().syncs > previous; }) && succeeded());
     return true;
 }
 
@@ -2188,6 +2875,7 @@ uint32_t portRate(int master) {
     switch (cfgetospeed(&settings)) {
         case B9600: return 9600;
         case B19200: return 19200;
+        case B38400: return 38400;
         case B57600: return 57600;
         case B115200: return 115200;
         default: return 0;
@@ -2233,7 +2921,7 @@ bool cradleRate(int master, const QString& port) {
         return true;
     };
     CHECK(listen());
-    CHECK(works(115200, 115200) && works(57600, 57600) && works(9600, 9600));
+    CHECK(works(115200, 115200) && works(57600, 57600) && works(38400, 38400) && works(19200, 19200) && works(9600, 9600));
 
     // The handheld goes quiet after the change. The next one stays at 9600, then it changes again.
     PalmSimulator lost(0x1234, "Dan", true);
@@ -2335,9 +3023,9 @@ struct UsbSession : Session {
             return found;
         });
     }
-    bool listen(const TestProfile& profile) {
+    bool listen(const TestProfile& profile, const QString& socket = {}) {
         stopped = false;
-        return connection.start(DeviceConnection::Mode::palmUsb, profile.target(), {}, {}, {}).isEmpty();
+        return connection.start(DeviceConnection::Mode::palmUsb, profile.target(), socket, {}, {}).isEmpty();
     }
     // Runs a HotSync on one of the cable's ports until done. Each NetSync header has to come by itself.
     bool hotSync(PalmSimulator& palm, UsbCable& cable, size_t port, const std::function<bool()>& done, bool start = true) {
@@ -2391,6 +3079,38 @@ bool usbCable() {
     CHECK(session.works(false, 0) && session.works(false, 1) && session.works(true, 1) && session.works(true, 0, 1));
     session.connection.stop();
     CHECK(session.stopped && status().state == frondSync::SyncStatus::State::off);
+    return true;
+}
+
+bool zireGreeting() {
+    TestProfile profile("Zire USB");
+    UsbSession session;
+    UsbCable cable(1);
+    const auto master = cable.ports.front().master;
+    termios settings{};
+    CHECK(!tcgetattr(master, &settings));
+    settings.c_lflag |= ICANON | ECHO | IEXTEN;
+    settings.c_cc[VLNEXT] = 0x16;
+    CHECK(!tcsetattr(master, TCSANOW, &settings));
+    const auto header = QByteArray::fromHex("01ff00000016");
+    const auto body = QByteArray::fromHex("90010000000000000020000000080000010000000000");
+    int scans = 0;
+    bool ready = false;
+    session.connection.setUsbPorts([&] {
+        // The header arrives during the identity check. In cooked mode Ctrl-V consumes its length.
+        if (++scans == 2)
+            ready = !tcgetattr(master, &settings) && !(settings.c_lflag & (ICANON | ECHO | IEXTEN)) &&
+                    write(master, header.data(), header.size()) == header.size();
+        return cable.list();
+    });
+    CHECK(session.listen(profile));
+    CHECK(until([&] { return scans >= 2; }) && ready);
+    PalmSimulator palm(0x1234, "Dan", false);
+    const auto syncs = status().syncs;
+    CHECK(write(master, body.data(), body.size()) == body.size());
+    CHECK(session.hotSync(palm, cable, 0, [&] { return status().syncs == syncs + 1; }, false));
+    CHECK(succeeded() && palm.ended);
+    session.connection.stop();
     return true;
 }
 
@@ -2509,6 +3229,15 @@ bool twoUsbPalms() {
     PalmSimulator palm(0x1234, "Dan", false);
     const auto syncs = status().syncs;
     CHECK(session.hotSync(palm, second, 0, [&] { return status().syncs == syncs + 1; }) && succeeded());
+    session.connection.stop();
+    UsbCable chosen;
+    first.device = "3-1#10";
+    chosen.device = "3-2#11";
+    session.cables = {&first, &chosen};
+    CHECK(session.listen(profile, "3-2"));
+    PalmSimulator again(0x1234, "Dan", false);
+    const auto previous = status().syncs;
+    CHECK(session.hotSync(again, chosen, 0, [&] { return status().syncs > previous; }) && succeeded());
     return true;
 }
 
@@ -2569,13 +3298,504 @@ bool usbPortList() {
           add("1-2", "0830", 9, "visor", 0, "ttyUSB2") && add("1-3", "0830", 10, "ftdi_sio", 0, "ttyUSB3") &&
           add("1-4", "054c", 11, "clie_3.5", 0, "ttyUSB4"));
     CHECK(QFile::link(root.filePath("nothing"), root.filePath("ports/ttyUSB5")));
+    CHECK(add("1-5", "082d", 12, "visor", 0, "ttyUSB6") && add("1-6", "054c", 13, "clie_5", 1, "ttyUSB7"));
     const auto ports = palmUsbPorts(root.filePath("ports"));
-    CHECK(ports.size() == 3 && ports[0].path == "/dev/ttyUSB2" && ports[1].path == "/dev/ttyUSB1" && ports[2].path == "/dev/ttyUSB4");
+    CHECK(ports.size() == 5 && ports[3].path == "/dev/ttyUSB6" && ports[4].path == "/dev/ttyUSB7");
+    CHECK(ports[0].path == "/dev/ttyUSB2" && ports[1].path == "/dev/ttyUSB1" && ports[2].path == "/dev/ttyUSB4");
     CHECK(ports[0].device == ports[1].device && ports[0].device.endsWith("1-2#9") && ports[1].device != ports[2].device);
     return true;
 }
 #endif
 
+bool recoveryLinks() {
+    using namespace frondSync;
+    QTemporaryDir parent;
+    {
+        Session session;
+        SyncTarget target{};
+        target.readOnly = true;
+        CHECK(session.listen(target));
+        NetworkPalm palm(0x1234, "Dan");
+        palm.memo = true;
+        palm.databases = {"MemoDB"};
+        palm.recordCount = 2;
+        QObject::connect(&session.connection, &DeviceConnection::rescuePreview, [&](quint64 id, const QString&) {
+            session.connection.answerRescue(id, parent.path());
+        });
+        CHECK(until([&] { return session.stopped; }) && succeeded());
+    }
+    QDir dir(parent.path());
+    CHECK(dir.cd(dir.entryList({"Frondly-*"}, QDir::Dirs).value(0)));
+    const auto copy = recovery::open(dir.path());
+    CHECK(copy.items.value("MemoDB #1").label.contains("Keep"));
+    const auto root = QString::fromStdString(TestProfile::root());
+    qint64 id{};
+    CHECK(portable::recover(root, "Memo recovery", copy, {"MemoDB #1", "MemoDB #2"}, id).isEmpty());
+    CHECK(portable::resume(root, id).isEmpty());
+    SyncLibrary library;
+    SyncProfile profile;
+    std::string error;
+    CHECK(library.Open(TestProfile::root(), error) && profile.Open(library.ProfilePath(*library.FindProfile(id)), error));
+    for (int pass : {0, 1, 2, 3}) {
+        CHECK(profile.SetPimAction(dan.key.toStdString(), PimKind::memos,
+                                   pass ? PimAction::synchronize : PimAction::handheldOverwrites, error));
+        Session session;
+        CHECK(session.listen({"Memo recovery", id, profile.PcId(), dan}));
+        NetworkPalm palm(0x1234, "Dan");
+        palm.memo = true;
+        palm.databases = {"MemoDB"};
+        palm.recordCount = pass ? 2 : 0;
+        if (pass == 1) palm.stallAtRecord = 1;
+        CHECK(until([&] { return session.stopped; }));
+        if (pass >= 2 && !succeeded()) qWarning() << status().message.c_str();
+        CHECK(pass >= 2 ? succeeded() : failed());
+        CHECK(!palm.count(dlpWriteRecord) && !palm.count(dlpDeleteRecord));
+        CHECK(profile.PimRecords(PimKind::memos).size() == 2);
+    }
+    return true;
+}
+
+bool palmRestore() {
+    using namespace frondSync;
+    TestProfile profile("Recovery");
+    SyncProfile desktop;
+    std::string error;
+    PimRecord memo;
+    memo.fields["text"] = "Keep";
+    CHECK(desktop.Open(profile.folder.toStdString(), error) && desktop.SavePimRecord(memo, error));
+    QTemporaryDir parent;
+    QString source, app;
+    int saved = 0;
+    for (int pass : {0, 1, 2, 3, 4, 9, 5, 6, 7, 8}) {
+        Session session;
+        auto target = profile.target();
+        target.readOnly = true;
+        if (!pass || pass == 7) target.backup.restore.compare = [&](const QString& folder) {
+            (pass == 7 ? app : source) = folder;
+        };
+        else {
+            if (pass == 8) source = app;
+            target.readOnly = false;
+            target.restorePalm = true;
+            CHECK(VerifyBackup(source));
+            const auto item = recovery::open(source).items.value("Example");
+            CHECK(item.palm);
+            target.backup.restore = {source.toStdString(), "Example", item.hash.toStdString()};
+        }
+        CHECK(session.listen(target));
+        const bool reset = pass >= 4 && pass <= 6;
+        NetworkPalm palm(reset ? 0 : 0x4321, reset ? "" : "Sam");
+        palm.restoring = true;
+        if (!pass || saved) {
+            palm.databases = {"Example"};
+            palm.recordCount = pass ? saved : 2;
+        }
+        if (pass == 7) {
+            palm.application = true;
+            palm.recordCount = 1;
+        }
+        if (pass == 1 || pass == 8) palm.product = 2;
+        if (pass == 2) palm.freeRam = 16;
+        if (pass == 3) palm.databases = {"Other"};
+        bool asked = false;
+        QObject::connect(&session.connection, &DeviceConnection::rescuePreview, [&](quint64 id, const QString&) {
+            session.connection.answerRescue(id, parent.path());
+        });
+        QObject::connect(&session.connection, &DeviceConnection::restorePreview, [&](quint64 id, const QString& text) {
+            asked = text.contains("Example") && text.contains("Target backup");
+            if (pass == 4) palm.cutOnCall = int(palm.calls.size()) + 3;
+            session.connection.answerRescue(id, pass == 3 ? "" : "restore");
+        });
+        CHECK(until([&] { return session.stopped; }));
+        CHECK(desktop.FindPimRecord(memo.id) && !desktop.FindPimRecord(memo.id)->deleted);
+        CHECK(!palm.count(dlpDeleteDB) && !palm.count(dlpWriteUserInfo));
+        if (!pass || pass == 7) { CHECK(succeeded()); }
+        else if (pass < 4 || pass == 8 || pass == 9) {
+            CHECK(failed() && asked == (pass == 3) && !palm.count(dlpCreateDB) && !palm.count(dlpWriteRecord));
+        } else {
+            saved = palm.recordCount;
+            if (pass == 4) { CHECK(failed() && asked && saved == 1); }
+            else {
+                if (!succeeded()) qWarning() << status().message.c_str();
+                CHECK(succeeded() && saved == 2 && !palm.count(dlpCreateDB));
+                CHECK(palm.count(dlpWriteRecord) == (pass == 5 ? 1 : 0));
+            }
+        }
+    }
+    CHECK(QDir(parent.path()).entryList({"*.restore.json"}, QDir::Files).size() == 2);
+    return true;
+}
+
+bool palmRescue() {
+    using namespace frondSync;
+    TestProfile profile("Rescue");
+    SyncProfile store;
+    std::string error;
+    CHECK(store.Open(profile.folder.toStdString(), error));
+    PalmDb db;
+    db.name = "Pending";
+    db.type = FourCc("DATA");
+    db.creator = FourCc("TEST");
+    Bytes bytes;
+    InstallItem item;
+    CHECK(db.Write(bytes) && store.QueueInstall(dan.key.toStdString(), "Pending.pdb", bytes, item, error));
+    PimRecord memo;
+    memo.fields["text"] = "Pending deletion";
+    CHECK(store.SavePimRecord(memo, error) && store.DeletePimRecord(memo.id, memo.revision, error));
+    for (int pass : {-1, 0, 1, 2}) {
+        QTemporaryDir parent;
+        Session session;
+        auto target = profile.target();
+        target.readOnly = true;
+        CHECK(session.listen(target));
+        NetworkPalm palm(0x1234, "Dan");
+        palm.databases = {"First", "Second"};
+        palm.locked = {"Locked"};
+        palm.recordCount = 1;
+        QString preview;
+        QObject::connect(&session.connection, &DeviceConnection::rescuePreview, [&](quint64 id, const QString& text) {
+            preview = text;
+            if (pass == 1) palm.cutOnCall = int(palm.calls.size()) + 8;
+            session.connection.answerRescue(id, pass < 0 ? profile.folder : pass ? parent.path() : QString{});
+        });
+        CHECK(until([&] { return session.stopped; }));
+        CHECK(preview.contains("Locked (cannot open)") && preview.contains("First (1 records"));
+        CHECK(!session.questions && !session.replaced && store.PendingInstalls(dan.key.toStdString()).size() == 1);
+        CHECK(store.FindPimRecord(memo.id) && store.FindPimRecord(memo.id)->deleted);
+        for (auto call : palm.calls) {
+            switch (call) {
+                case dlpReadSysInfo: case dlpReadUserInfo: case dlpReadStorageInfo: case dlpReadDBList:
+                case dlpOpenConduit: case dlpOpenDB: case dlpReadOpenDBInfo: case dlpCloseDB:
+                case dlpReadAppBlock: case dlpReadSortBlock: case dlpReadRecord: case dlpEndOfSync:
+                case dlpGetSysDateTime: break;
+                default: CHECK(false);
+            }
+        }
+        CHECK(!palm.ended || palm.endStatus != dlpTermNormal);
+        QDir dir(parent.path());
+        const auto folders = dir.entryList({"Frondly-*"}, QDir::Dirs);
+        if (pass <= 0) {
+            if (pass < 0) CHECK(failed() && status().message.find("outside") != std::string::npos);
+            CHECK(folders.empty() && !palm.count(dlpReadRecord));
+            continue;
+        }
+        CHECK(folders.size() == 1 && dir.cd(folders.first()));
+        QFile report(dir.filePath("Inventory.txt"));
+        CHECK(report.open(QIODevice::ReadOnly));
+        CHECK(report.readAll().startsWith(pass == 1 ? "Interrupted" : "Partial"));
+        QFile first(dir.filePath("2-First.pdb"));
+        CHECK(first.open(QIODevice::ReadOnly));
+        const auto data = first.readAll();
+        CHECK(PalmDb::Read(Bytes(data.begin(), data.end()), db, error) && db.name == "First" && db.records.size() == 1);
+        CHECK(dir.exists("3-Second.pdb") == (pass == 2));
+        if (pass == 2) {
+            const auto partial = recovery::open(dir.path());
+            CHECK(!partial.omissions.empty() && partial.items.contains("Second"));
+        }
+    }
+    Session session;
+    CHECK(session.listen(profile.target(dan)));
+    NetworkPalm palm(0x1234, "Dan");
+    CHECK(until([&] { return session.stopped; }));
+    CHECK(succeeded() && palm.count(dlpCreateDB) == 1 && store.InstallQueue(true).empty());
+    return true;
+}
+
+bool importedProfilePause() {
+    TestProfile profile("Needs review");
+    QFile marker(profile.folder + "/Review");
+    CHECK(marker.open(QIODevice::WriteOnly));
+    marker.close();
+    Session session;
+    CHECK(!session.connection.start(DeviceConnection::Mode::palmNetwork, profile.target(), {}, local, local).isEmpty());
+    CHECK(!session.connection.isOpen());
+    auto target = profile.target();
+    target.readOnly = true;
+    CHECK(session.listen(target));
+    session.connection.stop();
+    CHECK(marker.remove());
+    CHECK(session.listen(profile.target()));
+    session.connection.stop();
+    return true;
+}
+
+bool requiredBackup() {
+    using namespace frondSync;
+    TestProfile profile("Before writes");
+    SyncProfile store;
+    std::string error;
+    CHECK(store.Open(profile.folder.toStdString(), error));
+    PalmDb db;
+    db.name = "Queued";
+    db.creator = FourCc("TEST");
+    db.type = FourCc("DATA");
+    InstallItem item;
+    Bytes data;
+    CHECK(db.Write(data) && store.QueueInstall(dan.key.toStdString(), "Queued.pdb", data, item, error));
+    QTemporaryDir parent;
+    std::atomic<int> completed{};
+    auto target = profile.target(dan);
+    target.backup = {"first-device", [&](const auto&) { return parent.path().toStdString(); }, [&](const auto&) { ++completed; }};
+    for (bool locked : {true, false}) {
+        Session session;
+        CHECK(session.listen(target));
+        NetworkPalm palm(0x1234, "Dan");
+        palm.databases = {"Data"};
+        palm.recordCount = 1;
+        if (locked) palm.locked = {"Locked"};
+        CHECK(until([&] { return session.stopped; }));
+        if (locked) {
+            CHECK(failed() && !completed && !palm.count(dlpCreateDB) && !palm.count(dlpWriteUserInfo));
+            CHECK(store.PendingInstalls(dan.key.toStdString()).size() == 1);
+        } else {
+            if (!succeeded()) qWarning() << status().message.c_str();
+            CHECK(succeeded() && completed == 1 && palm.count(dlpCreateDB) == 1);
+        }
+    }
+    QDir dir(parent.path());
+    int verified = 0;
+    for (const auto& name : dir.entryList({"Frondly-*"}, QDir::Dirs)) {
+        if (name.endsWith(".partial")) {
+            CHECK(!VerifyBackup(dir.filePath(name)));
+            continue;
+        }
+        ++verified;
+        CHECK(VerifyBackup(dir.filePath(name)));
+        QFile saved(dir.filePath(name + "/2-Data.pdb"));
+        CHECK(saved.open(QIODevice::Append) && saved.write("!") == 1);
+        saved.close();
+        CHECK(!VerifyBackup(dir.filePath(name)));
+    }
+    CHECK(verified == 1);
+    return true;
+}
+
+bool mobileBackup() {
+    using namespace frondSync;
+    TestProfile profile("Mobile backup");
+    SyncProfile store;
+    std::string error;
+    CHECK(store.Open(profile.folder.toStdString(), error));
+    PimRecord contact;
+    contact.kind = PimKind::contacts;
+    contact.fields["name"] = "Before";
+    CHECK(store.SavePimRecord(contact, error));
+    QTemporaryDir parent;
+    Session session;
+    auto target = profile.target(mobileHandheld);
+    target.backup = {"mobile-device", [&](const auto&) { return parent.path().toStdString(); },
+        [](const auto&) { throw std::runtime_error("Simulated schedule write failure"); }};
+    CHECK(session.connection.start(DeviceConnection::Mode::activeSync, target, {}, local, local).isEmpty());
+    MobileSimulator mobile(19990);
+    mobile.files["\\pim.vol"] = "raw Outlook";
+    CHECK(until([&] { return session.stopped; }));
+    CHECK(failed() && status().message.find("schedule write failure") != std::string::npos);
+    for (auto op : mobile.operations) CHECK(op == 0x43 || op == 0x4b || op == 0x1a || op == 0x16 || op == 0x17 || op == 0x19);
+    QDir dir(parent.path());
+    CHECK(dir.cd(dir.entryList({"Frondly-*"}, QDir::Dirs).value(0)) && VerifyBackup(dir.path()));
+    CHECK(dir.entryList({"*-Desktop-*.json"}, QDir::Files).size() == 4);
+    QFile outlook(dir.filePath(dir.entryList({"*-pim.vol"}, QDir::Files).value(0)));
+    CHECK(outlook.open(QIODevice::ReadOnly) && outlook.readAll() == "raw Outlook");
+    QFile contacts(dir.filePath(dir.entryList({"*-Desktop-contacts.json"}, QDir::Files).value(0)));
+    CHECK(contacts.open(QIODevice::ReadOnly) && contacts.readAll().contains("Before"));
+    const auto copy = recovery::open(dir.path());
+    const auto key = "Desktop-contacts.json #" + QString::number(contact.id);
+    CHECK(copy.items.value(key).label.contains("Before"));
+    const auto item = copy.items.value(key);
+    auto other = item;
+    other.hash = "changed";
+    CHECK(recovery::change(&item, &other) == "Replace" && recovery::change(&item, nullptr) == "Add");
+    CHECK(recovery::change(nullptr, &item).contains("delete"));
+    QTemporaryDir root;
+    qint64 id{};
+    CHECK(portable::recover(root.path(), "Recovered", copy, {key, key}, id).isEmpty());
+    CHECK(portable::paused(root.path(), id));
+    SyncLibrary library;
+    SyncProfile recovered;
+    CHECK(library.Open(root.path().toStdString(), error));
+    CHECK(recovered.Open(library.ProfilePath(*library.FindProfile(id)), error));
+    CHECK(recovered.PimRecords(PimKind::contacts).size() == 1);
+    CHECK(recovered.PimRecords(PimKind::contacts).front().fields == contact.fields);
+    return true;
+}
+
+bool mobileNotes() {
+    Session session;
+    QTemporaryDir parent;
+    SyncTarget target{};
+    target.readOnly = true;
+    CHECK(session.connection.start(DeviceConnection::Mode::activeSync,target,{},local,local).isEmpty());
+    MobileSimulator mobile(19990);
+    mobile.listDocuments = true;
+    const auto note = frondSync::WritePwiNote("Folder note");
+    CHECK(note);
+    const QByteArray data(reinterpret_cast<const char*>(note->data()),note->size());
+    const QString path = "\\My Documents\\Business\\Example.pwi";
+    mobile.files[path] = data;
+    mobile.files["\\My Documents\\Frond Sync\\Example.pwi"] = data;
+    const auto original = mobile.files;
+    QObject::connect(&session.connection, &DeviceConnection::rescuePreview, [&](quint64 id, const QString&) {
+        session.connection.answerRescue(id,parent.path());
+    });
+    CHECK(until([&] { return session.stopped; }));
+    CHECK(succeeded() && mobile.files==original);
+    QDir dir(parent.path());
+    CHECK(dir.cd(dir.entryList({"Frondly-*"},QDir::Dirs).value(0)));
+    const auto copy = recovery::open(dir.path());
+    for (const auto& key : original.keys()) {
+        const auto item = copy.items.value(key);
+        CHECK(item.document && !item.record && recovery::contents(dir.path(),item)==data);
+    }
+    return true;
+}
+
+bool storageSession(bool palm) {
+    Session session;
+    QTemporaryDir temp;
+    QFile f(temp.filePath("sample"));
+    const QByteArray content(19001,'X');
+    CHECK(f.open(QIODevice::WriteOnly) && f.write(content)==content.size());
+    f.close();
+    SyncTarget target{};
+    target.backup.browser=std::make_shared<storage::Browser>();
+    std::atomic<bool> passed=false;
+    target.backup.browser->run=[&](storage::Stores stores,const storage::Alive&,QString){
+        auto& s=stores.first();
+        const auto rows=storage::listing(s,{});
+        storage::require(rows.size()==1,"Expected one entry");
+        if (palm) {
+            QBuffer buffer;
+            buffer.open(QIODevice::WriteOnly);
+            storage::fetch(s,"/First",&buffer);
+            passed=s.databases && rows.first().description.contains("TEST") && buffer.data().startsWith("First");
+        } else {
+            storage::send(s,"/My Documents/Été.txt",temp.filePath("sample"));
+            s.rename("/My Documents/Été.txt","/My Documents/After.txt");
+            QBuffer buffer;
+            buffer.open(QIODevice::WriteOnly);
+            storage::fetch(s,"/My Documents/After.txt",&buffer);
+            passed=buffer.data()==content;
+            s.remove("/My Documents/After.txt");
+        }
+    };
+    if (palm) {
+        CHECK(session.listen(target));
+        NetworkPalm device(0x1234,"Dan");
+        device.databases={"First"};
+        device.recordCount=1;
+        CHECK(until([&]{return session.stopped;}));
+        CHECK(std::find(device.calls.begin(),device.calls.end(),frondSync::dlpWriteUserInfo)==device.calls.end());
+    } else {
+        CHECK(session.connection.start(DeviceConnection::Mode::activeSync,target,{},local,local).isEmpty());
+        MobileSimulator device(19990);
+        device.listDocuments=true;
+        device.files["\\My Documents\\Photo"]="Picture";
+        CHECK(until([&]{return session.stopped;}));
+        CHECK(device.files.size()==1 && !device.operations.contains(0x59));
+    }
+    CHECK(passed && succeeded());
+    return true;
+}
+
+bool mobileRescue() {
+    Session session;
+    SyncTarget target{};
+    target.readOnly = true;
+    CHECK(session.connection.start(DeviceConnection::Mode::activeSync, target, {}, local, local).isEmpty());
+    MobileSimulator mobile(19990);
+    QString preview;
+    QObject::connect(&session.connection, &DeviceConnection::rescuePreview, [&](quint64 id, const QString& text) {
+        preview = text;
+        session.connection.answerRescue(id, {});
+    });
+    CHECK(until([&] { return session.stopped; }));
+    CHECK(preview.contains("(empty)") && mobile.lists == 3);
+    for (auto op : mobile.operations) CHECK(op == 0x43 || op == 0x4b || op == 0x1a);
+    return true;
+}
+
+#ifdef FRONDLY_POCKET_PC
+bool pocketRescue(bool recover = false, int major = 4, QByteArray platform = "PocketPC") {
+    PocketPcSession session;
+    session.device.ceMajor = major;
+    session.device.ceMinor = major == 4 ? 20 : 0;
+    session.device.platformName = platform;
+    QTemporaryDir parent;
+    session.device.store("\\My Documents\\Example.txt", "Example");
+    session.device.store("\\My Documents\\Growing.txt", "");
+    const auto note = frondSync::WritePwiNote("Typed note");
+    CHECK(note);
+    const QByteArray raw(reinterpret_cast<const char*>(note->data()), note->size());
+    session.device.store("\\My Documents\\Note.pwi", raw);
+    session.device.store("\\Application Data\\Example.dat", "Settings");
+    session.connection.setPocketPcOpen(session.device.opener());
+    SyncTarget target{};
+    target.readOnly = true;
+    CHECK(session.connection.start(session.mode, target, {}, {}, {}).isEmpty());
+    QObject::connect(&session.connection, &DeviceConnection::rescuePreview, [&](quint64 id, const QString&) {
+        if (!recover) session.device.store("\\My Documents\\Growing.txt", "More");
+        session.connection.answerRescue(id, parent.path());
+    });
+    CHECK(until([&] { return session.stopped; }));
+    CHECK(succeeded() && !session.device.changes && !session.partnerships && !session.device.unknown);
+    QDir dir(parent.path());
+    CHECK(dir.cd(dir.entryList({"Frondly-*"}, QDir::Dirs).value(0)));
+    if (recover) {
+        const auto copy = recovery::open(dir.path());
+        CHECK(copy.os.startsWith(QString("Windows CE %1.").arg(major)) && copy.os.endsWith("Made Up 1000"));
+        QTemporaryDir root;
+        qint64 id{};
+        CHECK(portable::recover(root.path(), "Files", copy, {"\\My Documents\\Note.pwi"}, id).isEmpty());
+        frondSync::SyncLibrary library;
+        std::string error;
+        CHECK(library.Open(root.path().toStdString(), error));
+        QFile file(QString::fromStdString(library.ProfilePath(*library.FindProfile(id))) + "/Files/Note.pwi");
+        CHECK(file.open(QIODevice::ReadOnly) && file.readAll() == raw);
+        return true;
+    }
+    CHECK(!dir.exists("2-Growing.txt") && status().message.find("skipped 1") != std::string::npos);
+    QFile original(dir.filePath("3-Note.pwi"));
+    CHECK(original.open(QIODevice::ReadOnly) && original.readAll() == raw);
+    QFile text(dir.filePath(dir.entryList({"*-Note.pwi.txt"}, QDir::Files).value(0)));
+    CHECK(text.open(QIODevice::ReadOnly) && text.readAll() == "Typed note");
+    QFile settings(dir.filePath("4-Example.dat"));
+    CHECK(settings.open(QIODevice::ReadOnly) && settings.readAll() == "Settings");
+    QFile file(dir.filePath("1-Example.txt"));
+    CHECK(file.open(QIODevice::ReadOnly) && file.readAll() == "Example");
+    return true;
+}
+
+bool otherCradles() {
+    for (bool mobile : {false, true}) {
+        PocketPcSimulator device;
+        SimulatedComputer pc(device);
+        PocketPcStop stop;
+        pc.held = device.open(stop);
+        auto system = pc.system();
+        const QString socket = "3-1:1.2 (1234:5678)";
+        system.ports = [&] { return QList<PocketPcPort>{{socket, !mobile, {}, 2, pc.path(), true}}; };
+        const auto files = openPocketPc(socket, mobile, stop, system);
+        CHECK(files.port >= 0 && files.usb == -1 && !pc.restarts);
+        ::close(files.port);
+    }
+    return true;
+}
+
+bool earlyWindows(int major, QByteArray platform) {
+    TestProfile profile("Early CE " + platform.toStdString() + std::to_string(major));
+    PocketPcSession session;
+    session.device.ceMajor = major;
+    session.device.ceMinor = major == 4 ? 20 : 0;
+    session.device.platformName = platform;
+    CHECK(session.open(profile));
+    CHECK(until([&] { return session.stopped; }) && failed());
+    CHECK(status().message.find("Connect read-only") != std::string::npos);
+    CHECK(!session.device.changes && !session.partnerships && !session.device.reads);
+    return pocketRescue(true, major, platform);
+}
+#endif
+
+#include "PollenTest.h"
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2585,6 +3805,18 @@ int main(int argc, char** argv) {
     frondSync::SyncOptions options;
     options.root = data.path().toStdString();
     frondSync::SyncManager::Get().Configure(options);
+    if (app.arguments().contains("--ir")) {
+        if (!pollenFrames() || !infraredEndpoint()) return 1;
+#if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
+        if (!runPalmSerial(pollenUsb)) return 1;
+#endif
+        return pollenTls() ? 0 : 1;
+    }
+    if (app.arguments().contains("--storage")) {
+        if (!storageSession(true) || !storageSession(false)) return 1;
+        qInfo("Palm and Windows Mobile storage passed");
+        return 0;
+    }
     if (!palmNetwork()) {
         qCritical("Palm network handshake failed.");
         return 1;
@@ -2594,6 +3826,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 #if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
+    if (app.arguments().contains("--zire")) return zireGreeting() && usbCable() ? 0 : 1;
     if (!runPalmSerial(palmSerial)) {
         qCritical("Palm serial handshake failed.");
         return 1;
@@ -2604,6 +3837,95 @@ int main(int argc, char** argv) {
         qInfo("%s: %s", name, passed ? "passed" : "FAILED");
         failures += !passed;
     };
+#ifdef FRONDLY_POCKET_PC
+    if (app.arguments().contains("--coverage") || app.arguments().size() == 1) {
+        if (app.arguments().contains("--coverage")) {
+#if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
+            run("Serial cradle speeds", runPalmSerial(cradleRate));
+            run("Palm, Handspring and CLIÉ USB", usbPortList());
+#endif
+            run("Classic and Garnet records", palmSampleFormats());
+            run("Windows USB selection", pocketPcChoice());
+        }
+        run("Manual serial interfaces", otherCradles());
+        run("Pocket PC 2003 SE", pocketPcSample(true));
+        run("Phone unlock", mobileUnlock(true));
+        run("Early Pocket PC", earlyWindows(3, "PocketPC"));
+        run("Handheld PC", earlyWindows(3, "H/PC"));
+        run("Other CE 4.20", earlyWindows(4, "H/PC"));
+        if (app.arguments().contains("--coverage")) return failures ? 1 : 0;
+    }
+    if (app.arguments().contains("--rules") || app.arguments().size() == 1) {
+        run("AirSync directional changes and replay", airRules());
+        run("File directions", fileRules());
+        run("Pocket PC direction matrix", directionRules());
+        run("Palm bulk deletions", palmRules());
+        if (app.arguments().contains("--rules")) return failures ? 1 : 0;
+    }
+    if (app.arguments().contains("--details") || app.arguments().size() == 1) {
+        run("Air contacts", airDetails(frondSync::PimKind::contacts));
+        run("Air calendar", airDetails(frondSync::PimKind::calendar));
+        run("Air tasks", airDetails(frondSync::PimKind::tasks));
+        run("Overnight details", overnightDetails());
+        run("Palm before Pocket PC", sharedDetails(true));
+        run("Pocket PC before Palm", sharedDetails(false));
+        if (app.arguments().contains("--details")) return failures ? 1 : 0;
+    }
+    if (app.arguments().contains("--notes") || app.arguments().size()==1) {
+        run("Windows Mobile note folders",mobileNotes());
+        run("Pocket PC mixed original", pocketPcOriginal());
+        if (app.arguments().contains("--notes")) {
+            run("Pocket PC memo opt-in", pocketPcMemos());
+            return failures ? 1 : 0;
+        }
+    }
+#endif
+    if (app.arguments().contains("--restore") || app.arguments().size() == 1) {
+        run("Palm restore", palmRestore());
+        run("Recovery links", recoveryLinks());
+        if (app.arguments().contains("--restore")) {
+            run("Mobile records", mobileBackup());
+#ifdef FRONDLY_POCKET_PC
+            run("Pocket files", pocketRescue(true));
+#endif
+            return failures ? 1 : 0;
+        }
+    }
+    if (app.arguments().contains("--rescue") || (!app.arguments().contains("--sample") && !app.arguments().contains("--connections"))) {
+        run("Imported profile pause", importedProfilePause());
+        run("Required backup", requiredBackup());
+        run("Mobile backup", mobileBackup());
+        run("Palm rescue", palmRescue());
+        run("Mobile rescue", mobileRescue());
+#ifdef FRONDLY_POCKET_PC
+        run("Pocket PC rescue", pocketRescue());
+#endif
+        if (app.arguments().contains("--rescue")) return failures ? 1 : 0;
+    }
+    if (!app.arguments().contains("--sample")) run("TX recovery", txRecovery());
+    if (app.arguments().contains("--connections")) {
+        run("different handheld", cancelled(0x5678, "Sam"));
+        run("port problems", portProblems());
+        run("password", mobilePassword());
+        run("unlock", mobileUnlock());
+#ifdef FRONDLY_POCKET_PC
+        run("Pocket PC port choice", pocketPcChoice());
+        run("Pocket PC files", pocketPcFiles());
+#endif
+#if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
+        run("shared cradle", runPalmSerial(sharedCradle));
+        run("USB port list", usbPortList());
+        run("two USB Palms", twoUsbPalms());
+#endif
+        return failures ? 1 : 0;
+    }
+    run("Palm sample formats", palmSampleFormats());
+    run("Palm sample", sampleSessions(true));
+    run("Mobile sample", sampleSessions(false));
+#ifdef FRONDLY_POCKET_PC
+    run("Pocket PC sample", pocketPcSample());
+#endif
+    if (app.arguments().contains("--sample")) return failures ? 1 : 0;
     run("first sync and same handheld", firstSync());
     run("different handheld, cancel", cancelled(0x5678, "Sam"));
     run("reset Palm, cancel", cancelled(0, ""));
@@ -2655,6 +3977,7 @@ int main(int argc, char** argv) {
     run("shared cradle", runPalmSerial(sharedCradle));
     run("cradle rate", runPalmSerial(cradleRate));
     run("USB port list", usbPortList());
+    run("Zire USB greeting", zireGreeting());
     run("USB cable", usbCable());
     run("USB cable unplugged", usbUnplugged());
     if (geteuid()) run("USB port permission", usbPermission());

@@ -1,4 +1,5 @@
 #include "DeviceConnection.h"
+#include "PortableProfile.h"
 #include "HandheldCheck.h"
 #include "PalmNetwork.h"
 #include "PortAccess.h"
@@ -58,20 +59,30 @@ DeviceConnection::~DeviceConnection() {
 }
 
 QString DeviceConnection::start(Mode next, const SyncTarget& target, const QString& serialPort,
-                                const QHostAddress& host, const QHostAddress& peer) {
+                                const QHostAddress& host, const QHostAddress& peer, PollenAddress bridge) {
     if (isOpen()) return tr("A connection is already open.");
-    if (target.profile.isEmpty()) return tr("Select a sync profile.");
+    if (target.restorePalm != !target.backup.restore.folder.empty() ||
+        (target.restorePalm && (target.readOnly || usesActiveSync(next))))
+        return tr("Choose a Palm and start a separate restore.");
+    if (target.backup.browser && (target.readOnly || target.restorePalm))
+        return tr("Open storage in a separate connection.");
+    const bool isolated = target.readOnly || target.restorePalm || target.backup.browser;
+    if (!isolated && target.profile.isEmpty()) return tr("Select a sync profile.");
     mode = next;
+    if (isolated) keepOpen = false;
     device = peer;
     auto& manager = SyncManager::Get();
     auto options = manager.Options();
+    if (!isolated && target.profileId && portable::paused(QString::fromStdString(manager.Root()), target.profileId))
+        return tr("Review the imported profile in Personal data, Profile tools before syncing.");
     options.profile = target.profile.toStdString();
-    options.askPartnership = usesActiveSync(mode);
-    options.sendMemos = mode == Mode::pocketPc ? std::optional(target.sendMemos) : std::nullopt;
+    options.askPartnership = !isolated && usesActiveSync(mode);
+    options.sendMemos = legacy(mode) ? std::optional(target.sendMemos) : std::nullopt;
     manager.Configure(options);
     {
         std::lock_guard lock(handheldMutex);
         expected = target.expected;
+        checkFirst = target.coordinated || (infrared(mode) && !isolated);
         current = {};
         problem.clear();
         behind = false;
@@ -79,7 +90,7 @@ QString DeviceConnection::start(Mode next, const SyncTarget& target, const QStri
         forgetPassword();
     }
     cancelledPassword = false;
-    SetHandheldCheck({target.profileId, target.profilePcId,
+    HandheldCheck check{target.profileId, target.profilePcId,
         [this](const ConnectedHandheld& handheld, const std::function<bool()>& keepAlive) { return admit(handheld, keepAlive); },
         [this](const ConnectedHandheld& handheld) { assigned(handheld); },
         [this](const std::string& text, bool backupOnly) {
@@ -87,9 +98,45 @@ QString DeviceConnection::start(Mode next, const SyncTarget& target, const QStri
             behind |= !backupOnly;
             if (!problem.isEmpty()) problem += ' ';
             problem += QString::fromStdString(text);
-        }});
+        }};
+    if (isolated) check.rescue = [this](const auto& inventory, const auto& alive) {
+        return chooseRescue(inventory, alive);
+    };
+    if (!isolated && target.includePrivate && !target.expected.key.isEmpty()) {
+        check.includePrivate = [this, key = target.expected.key] {
+            std::lock_guard lock(handheldMutex);
+            return !accepted && !replaced && current.key == key;
+        };
+    }
+    check.backup = target.backup;
+    check.backup.infrared = infrared(mode);
+    if (!isolated && !target.rulesId.empty()) {
+        check.rules = std::make_shared<frondSync::SyncRules>();
+        check.rules->coordinated = target.coordinated;
+        check.rules->previewAll = target.previewAll;
+        check.rules->scope = "frondly-rules:" + target.rulesId;
+        check.rules->ask = [this, rules = check.rules.get()](const auto& text, int choices) {
+            return chooseRescue(text, [rules] { return !rules->keepAlive || rules->keepAlive(); }, false, choices);
+        };
+    }
+    if (target.restorePalm)
+        check.backup.restore.confirm = [this](const auto& text, const auto& alive) {
+            return chooseRescue(text, alive, true);
+        };
+    SetHandheldCheck(std::move(check));
 
-    if (mode == Mode::palmSerial) {
+    if (infrared(mode)) {
+#ifndef FRONDLY_POCKET_PC
+        if (mode != Mode::palmIr) return tr("Infrared ActiveSync needs a build with libslirp.");
+#endif
+        auto port = std::make_unique<PollenLink>();
+        if (auto error = port->open(mode == Mode::palmIr,serialPort,std::move(bridge)); !error.isEmpty())
+            return error;
+        pollenPort = std::move(port);
+        infraredSyncs = manager.Status().syncs;
+        infraredClosing.invalidate();
+        keepOpen = false;
+    } else if (mode == Mode::palmSerial) {
 #ifdef FRONDLY_SERIAL
         auto serial = std::make_unique<QSerialPort>(serialPort);
         serial->setReadBufferSize(SyncPipe::queueBytes);
@@ -114,7 +161,12 @@ QString DeviceConnection::start(Mode next, const SyncTarget& target, const QStri
 #endif
     } else if (mode == Mode::palmUsb) {
 #ifdef FRONDLY_PALM_USB
-        usb = std::make_unique<PalmUsb>(usbPorts ? usbPorts : [] { return palmUsbPorts(); });
+        usb = std::make_unique<PalmUsb>([ports = usbPorts, serialPort] {
+            auto found = ports ? ports() : palmUsbPorts();
+            if (!serialPort.isEmpty())
+                found.removeIf([&](const PalmUsbPort& port) { return port.socket() != serialPort; });
+            return found;
+        });
         shownUsbProblem.clear();
         // Held until stop, so a result stays in the status after its port is gone.
         SyncManager::Get().EndpointOpened(Transport::usb);
@@ -136,7 +188,7 @@ QString DeviceConnection::start(Mode next, const SyncTarget& target, const QStri
                      : tr("Older Pocket PCs need Linux and a Frondly built with libslirp.");
 #endif
     } else {
-        if (host.protocol() != QAbstractSocket::IPv4Protocol || host == QHostAddress::AnyIPv4 ||
+        if (host.protocol() != QAbstractSocket::IPv4Protocol || host == QHostAddress::AnyIPv4 || host.isMulticast() || host == QHostAddress::Broadcast ||
             peer.protocol() != QAbstractSocket::IPv4Protocol || peer == QHostAddress::AnyIPv4 ||
             peer.isMulticast() || peer == QHostAddress::Broadcast)
             return tr("Enter the computer and handheld IPv4 addresses.");
@@ -171,10 +223,40 @@ QString DeviceConnection::start(Mode next, const SyncTarget& target, const QStri
             startSession();
         }
     }
-    if (mode != Mode::palmUsb) timer.setInterval(pollMs);
+    if (mode != Mode::palmUsb) timer.setInterval(infrared(mode) ? 4 : pollMs);
     timer.start();
     emit statusChanged(tr("Waiting for the handheld…"));
     return {};
+}
+
+std::string DeviceConnection::chooseRescue(const std::string& inventory, const std::function<bool()>& alive, bool restore, int choices) {
+    std::unique_lock lock(handheldMutex);
+    if (stopping) return {};
+    rescueParent.reset();
+    const auto id = ++rescueId;
+    QMetaObject::invokeMethod(this, [this, id, restore, choices, text = QString::fromStdString(inventory)] {
+        {
+            std::lock_guard lock(handheldMutex);
+            if (stopping || id != rescueId) return;
+        }
+        if (choices) emit rulePreview(id, text, choices);
+        else if (restore) emit restorePreview(id, text);
+        else emit rescuePreview(id, text);
+    }, Qt::QueuedConnection);
+    while (!handheldAnswered.wait_for(lock, std::chrono::seconds(3), [&] { return stopping || rescueParent.has_value(); })) {
+        lock.unlock();
+        const bool connected = alive();
+        lock.lock();
+        if (!connected) return {};
+    }
+    return stopping ? std::string{} : rescueParent->toStdString();
+}
+
+void DeviceConnection::answerRescue(quint64 id, const QString& parent) {
+    std::lock_guard lock(handheldMutex);
+    if (id != rescueId || stopping || rescueParent) return;
+    rescueParent = parent;
+    handheldAnswered.notify_all();
 }
 
 void DeviceConnection::stop() {
@@ -333,6 +415,7 @@ void DeviceConnection::closeLink() {
     {
         std::lock_guard lock(handheldMutex);
         stopping = true;
+        ++rescueId;
         forgetPassword();
     }
     handheldAnswered.notify_all();
@@ -343,6 +426,9 @@ void DeviceConnection::closeLink() {
         while (server->hasPendingConnections()) delete server->nextPendingConnection();
     }
     wakeup.close();
+    if (infraredCe) infraredCe->Lost();
+    infraredCe.reset();
+    pollenPort.reset();
     for (const auto& channel : channels) {
         channel.pipe->Close();
         delete channel.io;
@@ -386,7 +472,7 @@ bool DeviceConnection::admit(const ConnectedHandheld& found, const std::function
     const auto handheld = toHandheld(found);
     // Two handhelds with one ID can still be different models. The name can be changed on the handheld.
     const bool sameModel = expected.model.isEmpty() || handheld.model.isEmpty() || handheld.model == expected.model;
-    if (expected.key.isEmpty() ? !usesPocketPcCable(mode) : handheld.key == expected.key && sameModel) return true;
+    if (expected.key.isEmpty() ? !checkFirst && !usesPocketPcCable(mode) : handheld.key == expected.key && sameModel) return true;
     connected = handheld;
     answer.reset();
     ++question;
@@ -550,6 +636,11 @@ bool DeviceConnection::accept(QTcpServer& server, bool airSync) {
             if (activeChannels == 2 || (activeChannels && !active->rapiExpected)) return false;
             channels.push_back({socket.release(), &active->Pipe(activeChannels++), {}});
         } else if (!palm.Running()) {
+            // Bound unacknowledged writes even if the TX stops answering TCP during a backup.
+#ifdef Q_OS_LINUX
+            const int timeout = 25000;
+            setsockopt(int(socket->socketDescriptor()), IPPROTO_TCP, TCP_USER_TIMEOUT, &timeout, sizeof(timeout));
+#endif
             palm.Start(Transport::network);
             channels.push_back({socket.release(), palm.Pipe(), {}});
         }
@@ -645,9 +736,82 @@ void DeviceConnection::handheldLeft() {
     emit statusChanged(tr("The handheld disconnected."));
 }
 
+bool DeviceConnection::pollInfrared() {
+    auto& port = *pollenPort;
+    if (!port.poll()) {
+        auto reason = port.problem();
+        stop();
+        emit statusChanged(reason);
+        return false;
+    }
+    if (!port.linked()) {
+        emit statusChanged(port.status());
+        return false;
+    }
+    if (port.ended() && port.drained() && !palm.Running() && !active) {
+        handheldLeft();
+        return false;
+    }
+    std::array<uint8_t,4096> buffer;
+    if (mode == Mode::palmIr) {
+        if (!palm.Running()) palm.Start(Transport::infrared);
+        auto& pipe = *palm.Pipe();
+        const auto bytes = port.take(qsizetype(pipe.RoomFromDevice()));
+        if (!bytes.isEmpty()) pipe.DeviceToHost(reinterpret_cast<const uint8_t*>(bytes.constData()), size_t(bytes.size()));
+        if (port.ended() && port.drained()) pipe.FinishInput();
+        if (auto room = port.room()) {
+            auto n = pipe.HostToDevice(buffer.data(),size_t(room));
+            if (n && !port.send(buffer.data(),n)) return false;
+        }
+    }
+#ifdef FRONDLY_POCKET_PC
+    else {
+        if (!active) {
+            const bool newer = mode == Mode::windowsMobileIr;
+            active = handheldKind(newer).session();
+            startSession();
+            infraredCe = infraredLink(newer,active);
+        }
+        const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const auto bytes = port.take(4096);
+        if (!bytes.isEmpty()) infraredCe->FromDevice(reinterpret_cast<const uint8_t*>(bytes.constData()),size_t(bytes.size()),now);
+        infraredCe->Service(now);
+        if (auto room = port.room()) {
+            const auto n = infraredCe->ToDevice(buffer.data(),size_t(room),now);
+            if (n) {
+                const bool sent = port.send(buffer.data(),n);
+                Wipe(buffer.data(),n);
+                if (!sent) return false;
+            }
+        }
+    }
+#endif
+    const auto status = SyncManager::Get().Status();
+    const bool finished = status.syncs > infraredSyncs &&
+        (status.state == SyncStatus::State::done || status.state == SyncStatus::State::failed);
+    if (port.ended() || finished) {
+        if (!infraredClosing.isValid()) infraredClosing.start();
+        const bool ceDone = !infraredCe || infraredCe->GetState() == ::HandheldLink::State::closed;
+        if (finished && port.drained() && (port.ended() || ceDone)) {
+            reportHandheld();
+            emit statusChanged(QString::fromStdString(status.Describe()));
+            if (timer.isActive()) stop();
+            return false;
+        }
+        if (infraredClosing.hasExpired(port.ended() ? 1000 : 6000)) {
+            handheldLeft();
+            return false;
+        }
+    }
+    return true;
+}
+
 void DeviceConnection::poll() {
+    if (pollenPort && !pollInfrared()) return;
     if (mode == Mode::palmUsb) return pollUsb();
-    while (wakeup.state() == QAbstractSocket::BoundState && wakeup.hasPendingDatagrams()) {
+    // Leave time for cancellation and the transfer even on a busy discovery port.
+    for (int left = 32; left && wakeup.state() == QAbstractSocket::BoundState && wakeup.hasPendingDatagrams(); --left) {
         const auto datagram = wakeup.receiveDatagram(1024);
         auto payload = datagram.data();
         if (mode == Mode::palmNetwork && datagram.senderAddress() == device && payload.size() >= 4 &&
@@ -717,6 +881,6 @@ void DeviceConnection::poll() {
     const bool drained = std::all_of(channels.begin(), channels.end(), [](const Channel& channel) {
         return !channel.pipe->PendingToDevice() && !channel.io->bytesToWrite();
     });
-    if (drained && ((active && !active->Running() && !hangsUp()) || (palm.Running() && palm.Finished())))
+    if (!pollenPort && drained && ((active && !active->Running() && !hangsUp()) || (palm.Running() && palm.Finished())))
         stop();
 }

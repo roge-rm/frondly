@@ -749,8 +749,18 @@ void syncRecord(Ledger& ledger, DesktopLink& desktop, MobileLink& mobile, quint3
         noteNotice(result, oid, tr("It was removed from the mobile during the sync."), false);
         return;
     }
+    const auto keepOriginal = [&] {
+        if (packet.isEmpty()) return;
+        if (packet.size() > 32*1024*1024-result.originalBytes || result.originals.size()>=512) {
+            result.notices.append(tr("Mobile note %1 is too large for the remaining export space.").arg(oid));
+            return;
+        }
+        result.originals.insert(oid, packet);
+        result.originalBytes += packet.size();
+    };
     const auto device = decodeMobile(packet);
     if (!device) {
+        keepOriginal();
         noteNotice(result, oid, tr("Unsupported note format."), false);
         return;
     }
@@ -823,6 +833,7 @@ void syncRecord(Ledger& ledger, DesktopLink& desktop, MobileLink& mobile, quint3
     }
     auto page = readPage(desktop, pageId, index.pages.value(pageId).timestamp);
     if (!page) {
+        keepOriginal();
         noteNotice(result, oid, tr("The desktop page contains unsupported content."), false);
         return;
     }

@@ -13,6 +13,7 @@ namespace frondly::pim::google {
 struct OAuthClient {
     QString id;
     QString secret;
+    bool microsoft{};
 };
 
 struct Session {

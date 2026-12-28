@@ -180,6 +180,8 @@ RemoteRecord eventRecord(const QJsonObject& event)
         if (!summary.isEmpty()) item.record.fields["summary"] = summary.toStdString();
         error = !event.value("attendees").toArray().isEmpty() || event.value("attendeesOmitted").toBool()
             ? tr("The event has guests. Edit it in Google Calendar.")
+            : !event.value("attachments").toArray().isEmpty()
+            ? tr("The event has attachments. Edit it in Google Calendar.")
             : tr("The event has details the handheld can't store.");
     }
     if (!item.supported) item.problem = error;
@@ -213,7 +215,7 @@ Error eventChanges(const QJsonObject& current, const WriteRequest& request, cons
     }
     if (create || before.secret != record.secret) patch["visibility"] = record.secret ? "private" : "default";
 
-    const bool timing = create || !sameFields(before, record, {"date", "startTime", "endTime"});
+    const bool timing = create || !sameFields(before, record, {"date", "startTime", "endTime", "endDate"});
     if (timing) {
         const auto zone = icalcomponent_get_first_property(event, ICAL_RRULE_PROPERTY) ? QString{} : calendarZone;
         const auto start = dateObject(icalcomponent_get_first_property(event, ICAL_DTSTART_PROPERTY), true, zone);

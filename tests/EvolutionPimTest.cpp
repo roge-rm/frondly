@@ -317,6 +317,18 @@ void run() {
     check(read(*provider, contacts, contact.id).revision == contact.revision,
           "the rejected contact delete changed the record");
 
+    auto missing = contacts;
+    missing.id = "missing-address-book";
+    Snapshot snapshot;
+    check(provider->snapshot(missing, snapshot).status == Status::unsupported && !snapshot.complete,
+          "unavailable address book treated as an empty one");
+    provider.reset();
+    provider = makeEvolutionProvider();
+    QString again;
+    check(provider->collections(again, sources));
+    check(again == account && read(*provider, contacts, contact.id).revision == contact.revision,
+          "reopened Evolution provider lost its account or contact");
+
     testGuardedContact(*provider);
     create(*provider, collections.value(PimKind::tasks), "summary", "Try handheld tasks");
     create(*provider, collections.value(PimKind::memos), "text", "Temporary memo\nSecond line");
