@@ -181,7 +181,7 @@
 +#ifndef FRONDLY_STANDALONE
  Protocol protocol(frondFirmware::Device device) {
      if (device == frondFirmware::Device::automatic) return Protocol::none;
-     if (int(device) == deviceTypeRx1950 || int(device) == deviceTypeIpaq210 ||
+     if (int(device) == deviceTypeRx1950 || frondFirmware::isRx5915(device) || int(device) == deviceTypeIpaq210 ||
 @@ -367,13 +392,21 @@
      return id;
  }
