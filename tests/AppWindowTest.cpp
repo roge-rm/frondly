@@ -231,7 +231,7 @@ void usbCable() {
     Setup setup(Mode::palmUsb);
     setup.open();
     auto& window = *setup.window;
-    CHECK(shows(window, "USB cable  ·  Home") && !shows(window, "USB cable ("));
+    CHECK(shows(window, "USB cable  ·  Profile Home") && !shows(window, "USB cable ("));
     button(window, "Listen for HotSync")->click();
     CHECK(shows(window, "Press HotSync on the handheld"));
     button(window, "Disconnect")->click();
