@@ -1065,10 +1065,11 @@
          message = FailureText(error);
 --- a/HotSync.cpp
 +++ b/HotSync.cpp
-@@ -1,7 +1,11 @@
+@@ -1,7 +1,12 @@
  #include "HotSync.h"
 +#include "HandheldCheck.h"
 +#include "Storage.h"
++#include "PalmWrite.h"
 
  #include <algorithm>
 +#include <chrono>
@@ -1077,10 +1078,12 @@
  #include <random>
 
  #include "PalmConduit.h"
-@@ -35,6 +39,15 @@
+@@ -33,6 +38,15 @@
+     std::random_device device;
+     std::mt19937 generator(device());
      return std::uniform_int_distribution<uint32_t>(1, 0xfffffffe)(generator);
- }
-
++}
++
 +std::mutex handheldCheckMutex;
 +HandheldCheck handheldCheck;
 +
@@ -1088,12 +1091,10 @@
 +
 +std::string Count(int count, const std::string& what) {
 +    return std::to_string(count) + " " + what + (count == 1 ? "" : "s");
-+}
-+
+ }
+
  class Failure {
-    public:
-     explicit Failure(std::string why) : why(std::move(why)) {}
-@@ -62,6 +75,10 @@
+@@ -62,6 +76,10 @@
      UserInfo user;
      HotSyncResult result;
      std::vector<uint32_t> conduits;
@@ -1104,7 +1105,7 @@
 
      Session(PacketLink& link, const SyncOptions& options, SyncManager& manager, Transport transport)
          : link(link),
-@@ -80,18 +97,25 @@
+@@ -80,18 +98,25 @@
      void Log(const std::string& text) {
          if (profile.IsOpen()) profile.Log(result.deviceKey, text);
      }
@@ -1132,7 +1133,7 @@
              chosen = library.FindProfile(options.profile);
              if (!chosen) {
                  ProfileInfo made;
-@@ -115,7 +139,35 @@
+@@ -115,7 +140,35 @@
              throw Failure("The sync profile was changed");
          info = *current;
          if (!profile.Open(library.ProfilePath(info), error)) throw Failure(error);
@@ -1168,7 +1169,7 @@
          if (newUser) {
              // A new or hard-reset handheld: name it and give it an ID, as Palm Desktop does
              // once the user picks a name.
-@@ -135,6 +187,7 @@
+@@ -135,6 +188,7 @@
              assignment.userId = user.userId;
              if (!library.RememberAssignmentUser(assignment, error)) throw Failure(error);
          }
@@ -1176,7 +1177,7 @@
          result.fast = user.lastSyncPc == profile.PcId() && !assignment.slowNext && !newUser;
          manager.Update([&](SyncStatus& s) { s.profile = info.name, s.user = user.name; });
          Log(std::string(newUser ? "New user " : "HotSync with ") + user.name + " over " + TransportName(transport) +
-@@ -151,7 +204,10 @@
+@@ -151,7 +205,10 @@
          for (const auto& item : items) {
              Progress(index++, item.dbName);
              std::string why;
@@ -1188,7 +1189,22 @@
                  ++result.installed;
                  if (!profile.FinishInstall(item.id, true, "Installed"))
                      throw Failure("Could not update the install queue");
-@@ -267,6 +323,7 @@
+@@ -205,12 +262,8 @@
+     }
+
+     bool Installable(const PalmDb& db, std::string& why) const {
+-        if (db.appInfo.size() > 0xffff || db.sortInfo.size() > 0xffff)
+-            return why = "The database has a block over 64 KB.", false;
+-        for (const auto& r : db.records)
+-            if (r.data.size() > 0xffff - 10 || (sys.maxRecordSize && r.data.size() > sys.maxRecordSize))
+-                return why = "A record or resource is too large for this handheld.", false;
+-        return true;
++        why = palmWriteProblem(db, sys.maxRecordSize, dlp.LargeEntries());
++        return why.empty();
+     }
+
+     bool WriteDatabase(const PalmDb& db, std::string& why) {
+@@ -267,6 +320,7 @@
          if (!profile.SetDeviceValue(scope, "pim-sync-date", "", &error)) throw Failure(error);
          const auto ram = ListRam();
          for (const auto& database : SelectPalmPimDatabases(ram)) {
@@ -1196,7 +1212,7 @@
              Stage(PimKindName(database.kind));
              if (profile.GetPimAction(result.deviceKey, database.kind) == PimAction::desktopOverwrites) {
                  const auto existing = std::find_if(ram.begin(), ram.end(), [&](const DbInfo& entry) { return entry.name == database.name; });
-@@ -304,14 +361,33 @@
+@@ -304,14 +358,33 @@
              return SaveRecovery(*existing, original, source, why);
          };
          if (!RunPalmConduits(dlp, library.ProfilePath(info), result.deviceKey, user, stop, wasFast, recovery,
@@ -1232,7 +1248,7 @@
          int index = 0;
          for (const auto& entry : list) {
              Progress(index++, entry.name);
-@@ -336,6 +412,10 @@
+@@ -336,6 +409,10 @@
                  ++result.backupFailed;
                  Log("Not backed up " + entry.name + ": " + why);
                  if (!link.error.empty()) throw Failure("Backup of " + entry.name + ": " + why);
@@ -1243,7 +1259,7 @@
              }
          }
          Progress(index, "");
-@@ -387,7 +467,8 @@
+@@ -387,7 +464,8 @@
      bool BackupOne(const DbInfo& entry, std::string& why) {
          PalmDb db;
          uint8_t handle = 0;
@@ -1253,7 +1269,7 @@
          Bytes file;
          std::string error;
          const bool stored = db.Write(file, &error) && profile.StoreBackup(result.deviceKey, db, file, error);
-@@ -431,6 +512,24 @@
+@@ -431,6 +509,24 @@
 
  }  // namespace
 
@@ -1278,7 +1294,7 @@
  HotSyncResult RunHotSync(PacketLink& link, const SyncOptions& options, const std::string& root, Transport transport,
                           SyncManager& manager, const std::atomic<bool>* stop) {
      Session s(link, options, manager, transport);
-@@ -438,19 +537,61 @@
+@@ -438,19 +534,61 @@
          s.Stage("user");
          Must(s.dlp.ReadSysInfo(s.sys), s.dlp, "Reading the handheld's system info");
          Must(s.dlp.ReadUserInfo(s.user), s.dlp, "Reading the handheld's user");
@@ -1292,7 +1308,7 @@
 +                        if (!s.ReadDatabase(info, db, handle, why, true)) return false;
 +                        Must(s.dlp.CloseDB(handle), s.dlp, "Closing database");
 +                        return true;
-+                    }, [&](const PalmDb& db, std::string& why) { return s.WriteDatabase(db, why); });
++                    }, [&](const PalmDb& db, std::string& why) { return s.Installable(db, why) && s.WriteDatabase(db, why); });
 +                check.backup.browser->run(std::move(stores), [&] {
 +                    uint32_t now{};
 +                    return (!stop || !*stop) && s.dlp.GetSysDateTime(now) >= 0;
@@ -3194,3 +3210,117 @@
 +        count > Remaining(rapi->recv_buffer) / 18)
          return false;
      if (rapi->last_error) return rapi->last_error == ERROR_FILE_NOT_FOUND && !count;
+--- a/PalmDb.cpp
++++ b/PalmDb.cpp
+@@ -1,5 +1,6 @@
+ #include "PalmDb.h"
+
++#include <algorithm>
+ #include <cstring>
+
+ namespace frondSync {
+@@ -146,14 +147,23 @@
+             offsets[i] = Get32(e), r.attributes = e[4], r.uid = uint32_t(e[5]) << 16 | uint32_t(e[6]) << 8 | e[7];
+         }
+     }
++    // Repeated offsets only identify empty entries when the directory is in file order.
++    auto sorted = offsets;
++    if (!std::is_sorted(sorted.begin(), sorted.end())) {
++        std::sort(sorted.begin(), sorted.end());
++        if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) {
++            error = "Cannot tell which entries are empty in this unordered database.";
++            return false;
++        }
++    }
+     // Each block runs to the next offset in file order; the first data offset ends the
+     // info blocks.
+     auto next = [&](uint32_t from) {
+         uint32_t end = uint32_t(size);
+         if (appInfo > from && appInfo < end) end = appInfo;
+         if (sortInfo > from && sortInfo < end) end = sortInfo;
+-        for (auto o : offsets)
+-            if (o > from && o < end) end = o;
++        const auto it = std::upper_bound(sorted.begin(), sorted.end(), from);
++        if (it != sorted.end() && *it < end) end = *it;
+         return end;
+     };
+     auto block = [&](uint32_t from, Bytes& out) {
+@@ -167,12 +177,13 @@
+         error = "Not a PDB or PRC file: an info block is past the end.";
+         return false;
+     }
++    // In a list that's in order, an entry at the same offset as the one after it is empty.
+     for (size_t i = 0; i < count; ++i) {
+         if (offsets[i] > size) {
+             error = "Not a PDB or PRC file: a record is past the end.";
+             return false;
+         }
+-        // Equal offsets are empty records; the next larger offset ends this one.
++        if (i + 1 < count && offsets[i + 1] == offsets[i]) continue;
+         const uint32_t end = next(offsets[i]);
+         db.records[i].data.assign(data + offsets[i], data + end);
+     }
+--- a/Dlp.cpp
++++ b/Dlp.cpp
+@@ -1,6 +1,8 @@
+ #include "Dlp.h"
+
++#include <algorithm>
+ #include <cstring>
++#include "PalmWrite.h"
+
+ namespace frondSync {
+
+@@ -116,7 +118,9 @@
+ }
+
+ int DlpClient::Call(uint8_t function, const std::vector<DlpArg>& args, std::vector<DlpArg>& answer) {
+-    if (!link.Send(DlpRequest(function, args))) return -1;
++    const auto request = DlpRequest(function, args);
++    if (!LargeEntries() && request.size() > palmRequestLimit) return dlpErrSize;
++    if (!link.Send(request)) return -1;
+     Bytes reply;
+     if (!link.Receive(reply, timeoutMs)) return -1;
+     uint16_t error = 0;
+@@ -316,6 +320,7 @@
+     const uint8_t function = resource ? dlpReadResource : dlpReadRecord;
+     const uint8_t argument = resource || byId ? 0x20 : 0x21;
+     PalmRecord entry;
++    uint8_t flags = 0;
+     size_t total = 0;
+     bool wrapped = false;  // the size field wrapped: total is unknown until a short reply
+     for (size_t offset = 0;; offset = entry.data.size()) {
+@@ -349,7 +354,9 @@
+             }
+         } else {
+             total = reported;
+-            if (!resource && recordFlags && (header[8] & recDeleted) && count == 0) total = 0;
++            if (!resource) flags = header[8];
++            // A deleted record can say the size it had and send nothing.
++            if ((flags & recDeleted) && count == 0) total = 0;
+             if (count > reported) {
+                 wrapped = true;
+                 total = reported;  // the low 16 bits
+@@ -361,8 +368,8 @@
+                 entry.id = Get16(header + 4);
+             } else {
+                 entry.uid = Get32(header) & 0xffffff;
+-                entry.attributes = uint8_t((header[8] & 0xf0) | (header[9] & 0x0f));
+-                if (recordFlags) *recordFlags = header[8];
++                entry.attributes = uint8_t((flags & 0xf0) | (header[9] & 0x0f));
++                if (recordFlags) *recordFlags = flags;
+                 if (recordIndex) *recordIndex = Get16(header + 4);
+             }
+         }
+@@ -484,9 +491,8 @@
+ int DlpClient::WriteRecord(uint8_t handle, uint8_t flags, const PalmRecord& r, uint32_t& newUid) {
+     std::vector<DlpArg> answer;
+     Out o;
+-    // Attributes carry only the deleted, dirty, busy, secret and archived bits; the category
+-    // goes on its own.
+-    o.U8(handle).U8(uint8_t(flags | 0x80)).U32(r.uid).U8(uint8_t(r.attributes & 0xf8)).U8(uint8_t(r.attributes & 0x0f)).Raw(r.data);
++    // The low bits are the category, which goes on its own. The archived flag shares one of them.
++    o.U8(handle).U8(uint8_t(flags | 0x80)).U32(r.uid).U8(uint8_t(r.attributes & 0xf0)).U8(uint8_t(r.attributes & 0x0f)).Raw(r.data);
+     const int rc = Call(dlpWriteRecord, {{0x20, o.b}}, answer);
+     if (rc) return rc;
+     const DlpArg* a = Find(answer, 0x20);

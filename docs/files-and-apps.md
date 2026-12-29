@@ -51,6 +51,8 @@ Use the filter in **Apps** to see queued, sent or installed, or failed items. **
 2. Pick a Palm PRC or PDB, a Windows Mobile CAB, or an installer or archive with those inside.
 3. Sync the handheld.
 
+Before installing or restoring a Palm database, Frondly checks that the handheld can accept each record and resource. It stops if a live record or resource is empty, two records share a nonzero ID, two resources have the same type and ID, or a request is too large. Check the original file before retrying. Frondly leaves an existing database in place if the check fails.
+
 Each Windows Mobile sync sends one CAB, so sync again for the next one. Finish the install on the handheld when it asks. **Apps** shows a CAB as **Sent**, as the handheld doesn't report whether it was installed.
 
 On Linux, these packages let Frondly open more kinds of installers. The names are the same on Debian and Fedora.

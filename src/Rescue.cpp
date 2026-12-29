@@ -1,4 +1,5 @@
 #include "Rescue.h"
+#include "HandheldCheck.h"
 #include "PalmRestore.h"
 #include "sync/SyncManager.h"
 
@@ -151,7 +152,12 @@ struct Copy {
             report("partial");
             if (required) throw std::runtime_error("Backup incomplete. Sync paused. See " + folder.toStdString());
         }
-        return QString("Saved %1, skipped %2 in %3").arg(files.size()).arg(errors.size()).arg(folder).toStdString();
+        const auto summary = QString("Saved %1, skipped %2\n%3").arg(files.size()).arg(errors.size()).arg(folder).toStdString();
+        if (!errors.empty()) {
+            const auto check = CurrentHandheldCheck();
+            if (check.leftOut) check.leftOut(summary, true);
+        }
+        return summary;
     }
 };
 struct Entry {

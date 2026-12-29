@@ -45,6 +45,7 @@
 #include "SyncSample.h"
 #include "PalmSimulator.h"
 #include "sync/PalmDb.h"
+#include "PalmWrite.h"
 #include "sync/PwiNote.h"
 #ifdef FRONDLY_POCKET_PC
 #include "PocketPcSimulator.h"
@@ -307,6 +308,92 @@ bool infraredEndpoint() {
         } else CHECK(palm.ended && succeeded());
         endpoint.Stop();
     }
+    return true;
+}
+
+bool palmWriteSafety() {
+    using namespace frondSync;
+    struct Wire : PacketLink {
+        Bytes request;
+        bool Send(const Bytes& data) override { request = data; return true; }
+        bool Receive(Bytes& data, int) override { data = DlpResponse(request.front(), 0, {}); return true; }
+        std::string Name() const override { return "netsync"; }
+    } wire;
+    DlpClient dlp(wire);
+    PalmDb db;
+    db.name = "TestInstall";
+    db.creator = FourCc("TEST");
+    db.type = FourCc("DATA");
+    PalmRecord record;
+    record.uid = 1;
+    record.data = {1};
+    uint32_t uid{};
+    for (int category = 0; category < 16; ++category) {
+        record.attributes = recSecret | category;
+        CHECK(!dlp.WriteRecord(1, 0, record, uid));
+        std::vector<DlpArg> args;
+        uint8_t function{};
+        CHECK(DlpParseRequest(wire.request, function, args) && args.size() == 1);
+        CHECK(args[0].data[6] == recSecret && args[0].data[7] == category);
+    }
+    db.records = {record};
+    auto& r = db.records.front();
+    r.data.resize(65491);
+    CHECK(palmWriteProblem(db, 0, false).empty() && !dlp.WriteRecord(1, 0, r, uid));
+    CHECK(wire.request.size() == 65505);
+    r.data.push_back(1);
+    wire.request.clear();
+    CHECK(!palmWriteProblem(db, 0, false).empty() && dlp.WriteRecord(1, 0, r, uid) == dlpErrSize && wire.request.empty());
+    CHECK(palmWriteProblem(db, 0, true).empty() && !palmWriteProblem(db, 100, true).empty());
+    db.attributes = dbResource;
+    r.type = FourCc("code");
+    r.data.resize(65489);
+    CHECK(palmWriteProblem(db, 0, false).empty() && !dlp.WriteResource(1, r));
+    r.data.push_back(1);
+    CHECK(!palmWriteProblem(db, 0, false).empty());
+    r.data.clear();
+    CHECK(palmWriteProblem(db, 0, false).find("code 0") != std::string::npos);
+    db.attributes = 0;
+    db.records = {record, record};
+    db.records[0].data.clear();
+    db.records[1].uid = 2;
+    Bytes bytes;
+    std::string error;
+    PalmDb read;
+    CHECK(db.Write(bytes) && PalmDb::Read(bytes, read, error));
+    CHECK(read.records[0].data.empty() && read.records[1].data == record.data);
+    CHECK(!palmWriteProblem(read, 0, false).empty());
+
+    // Swap two directory entries while leaving the payloads in place.
+    PalmDb unordered = db;
+    unordered.records.insert(unordered.records.begin(), record);
+    unordered.records.front().uid = 3;
+    Bytes other;
+    CHECK(unordered.Write(other));
+    std::swap_ranges(other.begin()+78, other.begin()+86, other.begin()+94);
+    CHECK(!PalmDb::Read(other, read, error));
+    unordered.records[1].data = {2};
+    CHECK(unordered.Write(other));
+    std::swap_ranges(other.begin()+78, other.begin()+86, other.begin()+94);
+    CHECK(PalmDb::Read(other, read, error) && read.records.at(1).data == Bytes{2});
+
+    TestProfile profile("Unsafe installs");
+    SyncProfile store;
+    CHECK(store.Open(profile.folder.toStdString(), error));
+    InstallItem item;
+    CHECK(store.QueueInstall(dan.key.toStdString(), "Empty.pdb", bytes, item, error));
+    db.name = "Duplicate";
+    db.records = {record, record};
+    CHECK(db.Write(bytes) && store.QueueInstall(dan.key.toStdString(), "Duplicate.pdb", bytes, item, error));
+    Session session;
+    CHECK(session.listen(profile.target(dan)));
+    NetworkPalm palm(0x1234, "Dan");
+    palm.databases = {"TestInstall", "Duplicate"};
+    CHECK(until([&] { return session.stopped; }) && palm.ended);
+    CHECK(!palm.count(dlpDeleteDB) && !palm.count(dlpCreateDB) && !palm.count(dlpWriteRecord));
+    const auto queue = store.InstallQueue();
+    CHECK(queue.size() == 2 && queue[0].state == "failed" && queue[1].state == "failed");
+    CHECK(queue[0].message.find("empty record") != std::string::npos && queue[1].message.find("same ID") != std::string::npos);
     return true;
 }
 
@@ -3787,6 +3874,7 @@ bool pocketRescue(bool recover = false, int major = 4, QByteArray platform = "Po
         CHECK(file.open(QIODevice::ReadOnly) && file.readAll() == raw);
         return true;
     }
+    CHECK(session.connection.leftOut() == QString::fromStdString(status().message));
     CHECK(!dir.exists("2-Growing.txt") && status().message.find("skipped 1") != std::string::npos);
     QFile original(dir.filePath("3-Note.pwi"));
     CHECK(original.open(QIODevice::ReadOnly) && original.readAll() == raw);
@@ -3851,7 +3939,7 @@ int main(int argc, char** argv) {
 #ifdef FRONDLY_POCKET_PC
         if (!exchangeCapacity() || !pocketPcFiles()) return 1;
 #endif
-        if (!storageSession(true) || !storageSession(false)) return 1;
+        if (!palmWriteSafety() || !storageSession(true) || !storageSession(false)) return 1;
         qInfo("Palm and Windows Mobile storage passed");
         return 0;
     }

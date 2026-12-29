@@ -61,9 +61,9 @@ constexpr QMargins cardMargins(20, 20, 20, 20);
 constexpr int slowConnectionMs = 10000;
 
 // A sync that left something out still counts as done in the engine.
-QString syncResult(const frondSync::SyncStatus& status, const QString& leftOut) {
+QString syncResult(const frondSync::SyncStatus& status, const QString& leftOut, bool readOnly) {
     const auto message = QString::fromStdString(status.message);
-    return leftOut.isEmpty() || status.state != frondSync::SyncStatus::State::done ? message
+    return readOnly || leftOut.isEmpty() || status.state != frondSync::SyncStatus::State::done ? message
         : QObject::tr("Partly synced.\n%1").arg(leftOut);
 }
 
@@ -724,7 +724,7 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
         if (!synced || status.syncs != shownSyncCount) {
             const bool done = synced && status.state == frondSync::SyncStatus::State::done;
             if (done) shownSyncCount = status.syncs;
-            const auto text = connection.passwordCancelled() ? tr("Cancelled") : synced ? syncResult(status, connection.leftOut())
+            const auto text = connection.passwordCancelled() ? tr("Cancelled") : synced ? syncResult(status, connection.leftOut(), rescuing)
                 : disconnecting ? tr("Disconnected") : tr("The handheld disconnected.");
             const bool cancelled = disconnecting || connection.passwordCancelled();
             showResult(text, done ? connection.leftOut() : cancelled ? QString{} : text, done && !connection.passwordCancelled());
@@ -860,8 +860,9 @@ void AppWindow::showResult(const QString& text, const QString& problem, bool suc
     unseenProblem = problem;
     deviceStatus->setText(text);
     deviceStatus->setVisible(!text.isEmpty());
-    const bool partial = text.contains(tr("Partly synced."));
-    outcome->setText(partial ? tr("Partly synced") : !problem.isEmpty() ? tr("Needs attention") :
+    const bool backupPartial = rescuing && success && !problem.isEmpty();
+    const bool partial = backupPartial || text.contains(tr("Partly synced."));
+    outcome->setText(backupPartial ? tr("Partial backup") : partial ? tr("Partly synced") : !problem.isEmpty() ? tr("Needs attention") :
                      success ? tr("Completed") : QString());
     outcome->setProperty("state", partial ? "partial" : !problem.isEmpty() ? "error" : "ok");
     outcome->style()->unpolish(outcome);
@@ -1314,7 +1315,7 @@ void AppWindow::updateStatus(const QString& text) {
         if (shownSyncCount != status.syncs) {
             shownSyncCount = status.syncs;
             const bool cancelled = connection.passwordCancelled();
-            const auto text = cancelled ? tr("Cancelled") : syncResult(status, connection.leftOut());
+            const auto text = cancelled ? tr("Cancelled") : syncResult(status, connection.leftOut(), rescuing);
             showResult(text, cancelled ? QString{} : status.state == State::failed ? text : connection.leftOut(), !cancelled && status.state == State::done);
             // A cradle or cable stays open after a sync, so an open Backups or Sync log needs the new entries.
             if (navigation->currentRow() == devicesPage) showDeviceTab(deviceTabs->currentIndex());
@@ -1326,7 +1327,7 @@ void AppWindow::updateStatus(const QString& text) {
     } else if (const auto problem = connection.usbProblem(); !problem.isEmpty()) {
         message = problem;
     } else if (ended) {
-        message = connection.passwordCancelled() ? tr("Cancelled") : syncResult(status, connection.leftOut());
+        message = connection.passwordCancelled() ? tr("Cancelled") : syncResult(status, connection.leftOut(), rescuing);
     } else if (handheldQuestion->isVisible() || passwordQuestion->isVisible()) {
         message = tr("Waiting for your answer");
     } else if (status.state == State::syncing && status.stage == "unlock") {
@@ -1353,7 +1354,9 @@ void AppWindow::updateStatus(const QString& text) {
         message = tr("Press HotSync on the handheld");
     }
     const bool measurable = !ended && status.state == State::syncing && status.total > 0;
-    transferProgress->setVisible(measurable);
+    const bool copying = !ended && status.state == State::syncing && status.stage == "backup" && rescuing;
+    transferProgress->setVisible(measurable || copying);
+    if (copying && !measurable) transferProgress->setRange(0,0);
     if (measurable) {
         transferProgress->setRange(0,1000);
         transferProgress->setValue(int(1000.0 * status.done / status.total));

@@ -1,10 +1,10 @@
 #include "PalmRestore.h"
+#include "PalmWrite.h"
 #include "Recovery.h"
 
 #include <QDir>
 #include <QJsonDocument>
 #include <QSaveFile>
-#include <QSet>
 #include <algorithm>
 
 namespace frondSync {
@@ -46,15 +46,12 @@ std::string RestorePalm(const RestorePlan& plan, const QString& target, DlpClien
     require(source.omissions.empty() && saved.omissions.empty() && item.palm && item.hash.toStdString() == plan.hash && source.os == saved.os &&
             !saved.model.isEmpty() && source.model == saved.model, "Check the database, Palm model and OS version.");
     const auto db = load(source, item);
-    require(db.creator && !db.name.empty() && db.appInfo.size() <= 65525 && db.sortInfo.size() <= 65525,
-            "This database cannot be installed.");
-    QSet<quint64> ids;
-    for (const auto& r : db.records) {
-        const quint64 id = db.Resource() ? (quint64(r.type) << 16) | r.id : r.uid;
-        require(id && !ids.contains(id) && !(r.attributes & (recDeleted | recBusy)) && r.data.size() <= 65525 &&
-                (!sys.maxRecordSize || r.data.size() <= sys.maxRecordSize), "Incompatible record or resource.");
-        ids.insert(id);
-    }
+    require(db.creator && !db.name.empty(), "This database cannot be installed.");
+    const auto problem = palmWriteProblem(db, sys.maxRecordSize, dlp.LargeEntries());
+    if (!problem.empty()) throw std::runtime_error(problem);
+    for (const auto& r : db.records)
+        require((db.Resource() ? r.type || r.id : r.uid != 0) && !(r.attributes & (recDeleted | recBusy)),
+                "Incompatible record or resource.");
     if (db.Resource()) {
         for (const auto& other : source.items) {
             if (other.label == key || other.creator != db.creator) continue;
