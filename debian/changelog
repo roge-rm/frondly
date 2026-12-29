@@ -1,3 +1,11 @@
+frondly (0.9.0-1) trixie; urgency=medium
+
+  * Browse handheld files, back up folders and recover selected files.
+  * Update device setup, organiser views and sync results.
+  * Check Palm databases before installation and restore.
+
+ -- Dan <14335001+roge-rm@users.noreply.github.com>  Mon, 28 Dec 2026 22:16:31 -0600
+
 frondly (0.8.0-1) trixie; urgency=medium
 
   * Add read-only backups, recovery, sync rules and infrared through Pollen.

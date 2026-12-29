@@ -1,5 +1,5 @@
 Name:           frondly
-Version:        0.8.0
+Version:        0.9.0
 Release:        1%{?dist}
 Summary:        Sync Palm and Windows Mobile handhelds
 
@@ -86,6 +86,9 @@ appstreamcli validate --no-net %{buildroot}%{_datadir}/metainfo/com.rm.frondly.m
 %license %{_licensedir}/%{name}/
 
 %changelog
+* Mon Dec 28 2026 Dan <roge-rm@users.noreply.github.com> - 0.9.0-1
+- Add handheld file browsing, folder backups and new organiser views.
+
 * Mon Dec 28 2026 Dan <roge-rm@users.noreply.github.com> - 0.8.0-1
 - Add read-only backups, recovery, sync rules and infrared through Pollen.
 
