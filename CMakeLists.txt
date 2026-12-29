@@ -347,6 +347,7 @@ if(FRONDLY_TEST_PIM)
         add_test(NAME app-rules COMMAND test-app-window --rules)
         add_test(NAME app-interface COMMAND test-app-window --interface)
         add_test(NAME app-organiser COMMAND test-app-window --organiser)
+        set_tests_properties(app-interface app-organiser PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen TIMEOUT 300)
         # Most of its time goes to flushing hundreds of small databases to the disk, minutes on a busy one.
         set_tests_properties(app-window app-recovery app-rules PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen TIMEOUT 600 RESOURCE_LOCK hotsync-port)
     endif()
