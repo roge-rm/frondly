@@ -1,7 +1,11 @@
 #include <QJsonDocument>
 #include "RulesWindow.h"
 #include "SyncRules.h"
-#include "PreviewColumns.h"
+#include "pim/FieldComparison.h"
+#include <QTabWidget>
+#include <QLabel>
+#include <QGridLayout>
+#include <QDateTime>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
@@ -33,10 +37,19 @@ void configureRules(QWidget* parent, SyncLibrary& library, const QString& root, 
         QDialog dialog(parent);
         dialog.setWindowTitle("Sync rules for " + device.name);
         QVBoxLayout layout(&dialog);
-        QGridLayout fields;
-        layout.addLayout(&fields);
+        QTabWidget tabs;
+        layout.addWidget(&tabs);
+        auto* settings = new QWidget;
+        auto* history = new QWidget;
+        auto* recovery = new QWidget;
+        tabs.addTab(settings,"Sync rules");
+        tabs.addTab(history,"History");
+        tabs.addTab(recovery,"Recovery");
+        QGridLayout fields(settings);
+        fields.setRowStretch(6,1);
+        fields.setVerticalSpacing(12);
         fields.addWidget(new QLabel("Direction"),0,1);
-        fields.addWidget(new QLabel("Copy deletions"),0,2);
+        fields.addWidget(new QLabel("Sync deletions"),0,2);
         fields.addWidget(new QLabel("Preview"),0,3);
         const QStringList names{"Contacts","Calendar","Tasks","Memos","Frond Sync"};
         QComboBox directions[5];
@@ -44,6 +57,9 @@ void configureRules(QWidget* parent, SyncLibrary& library, const QString& root, 
         const auto size = mobile ? 5 : 4;
         for (int i = 0; i < size; ++i) {
             auto& box = directions[i];
+            box.setAccessibleName(names[i]+" direction");
+            deletes[i].setAccessibleName(names[i]+" sync deletions");
+            previews[i].setAccessibleName(names[i]+" preview changes");
             box.setObjectName("direction" + QString::number(i));
             box.addItems({"Both ways","Handheld to computer","Computer to handheld","Off"});
             box.setCurrentIndex(int(rules.items[i].direction));
@@ -64,36 +80,70 @@ void configureRules(QWidget* parent, SyncLibrary& library, const QString& root, 
             QObject::connect(&box,&QComboBox::currentIndexChanged,&dialog,update);
             update();
         }
-        layout.addWidget(new QLabel("Sync history"));
-        QListWidget list;
-        layout.addWidget(&list);
+        QVBoxLayout timeline(history), recoveryLayout(recovery);
+        QHBoxLayout filters;
+        QComboBox date, kind, action;
+        date.setAccessibleName("Sync date");
+        kind.setAccessibleName("Record type");
+        action.setAccessibleName("Change");
+        date.addItem("All dates");
+        kind.addItem("All records");
+        kind.addItems(names.mid(0,4));
+        action.addItems({"All changes","Added","Deleted","Updated","Changed since"});
+        for (auto* box : {&date,&kind,&action}) filters.addWidget(box);
+        timeline.addLayout(&filters);
+        QListWidget list, recoverable;
+        list.setAccessibleName("Sync history");
+        recoverable.setAccessibleName("Changes that can be undone");
+        timeline.addWidget(&list);
+        recoveryLayout.addWidget(&recoverable);
         QPushButton undo("Undo selected change on computer");
-        layout.addWidget(&undo);
+        recoveryLayout.addWidget(&undo,0,Qt::AlignLeft);
         undo.setEnabled(false);
         const auto refresh = [&] {
             list.clear();
+            recoverable.clear();
             for (QJsonValue entry : rules.history(profile)) {
-                list.addItem(entry["date"].toString() + QString("    To handheld %1    Deferred %2    Private %3    Installs %4%5")
-                    .arg(entry["sent"].toInt()).arg(entry["skipped"].toInt()).arg(entry["private"].toInt())
-                    .arg(entry["installs"].toInt()).arg(entry["files"].toBool() ? "    File exchange" : ""));
+                const auto when = QDateTime::fromString(entry["date"].toString(),Qt::ISODate).toLocalTime();
+                const auto day = when.date().toString(Qt::ISODate);
+                const auto stamp = QLocale().toString(when,QLocale::ShortFormat);
+                if (!day.isEmpty() && date.findText(day)<0) date.addItem(day);
+                const bool match = !date.currentIndex() || date.currentText()==day;
+                if (match && !kind.currentIndex() && !action.currentIndex()) {
+                    const auto summary = QString("%1    To handheld %2    Deferred %3    Private %4    Installs %5%6")
+                        .arg(stamp).arg(entry["sent"].toInt()).arg(entry["skipped"].toInt())
+                        .arg(entry["private"].toInt()).arg(entry["installs"].toInt())
+                        .arg(entry["files"].toBool() ? "    File exchange" : "");
+                    auto* header = new QListWidgetItem(summary,&list);
+                    auto font = header->font();
+                    font.setBold(true);
+                    header->setFont(font);
+                }
                 for (QJsonValue change : entry["records"].toArray()) {
                     const auto id = change["id"].toInteger();
                     auto now = profile.FindPimRecord(id);
                     const bool same = now && !now->secret && now->revision == change["revision"].toInteger();
-                    auto* row = new QListWidgetItem(QString("    %1 #%2    %3").arg(names.value(change["kind"].toInt())).arg(id)
-                        .arg(!same ? "Changed since" : !change.toObject().contains("before") ? "Added" :
-                             now->deleted ? "Deleted" : "Updated"),&list);
-                    if (same) row->setData(Qt::UserRole,change.toObject());
+                    const QString state = !same ? "Changed since" : !change.toObject().contains("before") ?
+                                          "Added" : now->deleted ? "Deleted" : "Updated";
+                    const auto type = names.value(change["kind"].toInt());
+                    const auto line = QString("%1    %2 #%3    %4").arg(stamp,type).arg(id).arg(state);
+                    if (match && (!kind.currentIndex() || type==kind.currentText()) &&
+                        (!action.currentIndex() || state==action.currentText())) list.addItem(line);
+                    if (same) (new QListWidgetItem(line,&recoverable))->setData(Qt::UserRole,change.toObject());
                 }
             }
+            if (!list.count()) list.addItem(date.currentIndex() || kind.currentIndex() || action.currentIndex()
+                                            ? "No matching changes" : "No changes recorded yet");
+            if (!recoverable.count()) recoverable.addItem("No changes available to undo");
         };
-        QObject::connect(&list,&QListWidget::currentItemChanged,&dialog,[&](QListWidgetItem* row) {
+        QObject::connect(&recoverable,&QListWidget::currentItemChanged,&dialog,[&](QListWidgetItem* row) {
             undo.setEnabled(row && row->data(Qt::UserRole).isValid());
         });
         refresh();
+        for (auto* box : {&date,&kind,&action}) QObject::connect(box,&QComboBox::currentIndexChanged,&dialog,refresh);
         QObject::connect(&undo,&QPushButton::clicked,&dialog,[&] {
-            if (!list.currentItem()) return;
-            const auto change = list.currentItem()->data(Qt::UserRole).toJsonObject();
+            if (!recoverable.currentItem()) return;
+            const auto change = recoverable.currentItem()->data(Qt::UserRole).toJsonObject();
             if (QMessageBox::question(&dialog,"Undo","Undo this change on the computer? It can sync next time.",
                 QMessageBox::Yes | QMessageBox::Cancel,QMessageBox::Cancel) != QMessageBox::Yes) return;
             if (!rules.undo(profile,change)) QMessageBox::warning(&dialog,"Undo","Could not undo this change. Check the current record.");
@@ -122,10 +172,7 @@ void showRulePreview(QWidget* parent, DeviceConnection& connection, quint64 id, 
     heading->setTextFormat(Qt::PlainText);
     layout.addWidget(heading);
     if (parts.size() == 3) {
-        auto* columns = new QHBoxLayout;
-        layout.addLayout(columns);
-        previewColumn(columns,"Computer")->setPlainText(parts[1].toString());
-        previewColumn(columns,"Handheld")->setPlainText(parts[2].toString());
+        layout.addWidget(fieldComparison(&dialog,"Computer","Handheld",parts[1].toString(),parts[2].toString()));
         dialog.resize(720,420);
     }
     QDialogButtonBox buttons;

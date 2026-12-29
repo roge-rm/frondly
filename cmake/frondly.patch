@@ -3,16 +3,16 @@
 @@ -4,7 +4,9 @@
  #include <QHash>
  #include <QString>
- 
+
 +#ifndef FRONDLY_STANDALONE
  #include "FirmwareInput.h"
 +#endif
  #include "sync/SyncStore.h"
  #include "sync/InstallerFiles.h"
- 
+
 @@ -15,6 +17,7 @@
  class QTabWidget;
- 
+
  namespace frondDesktopSync {
 +#ifndef FRONDLY_STANDALONE
  enum class Protocol { none, hotSync, activeSync, psion, magicCap, newton, pcLink };
@@ -22,12 +22,12 @@
  bool available(Protocol protocol);
  QString readMachineId(const QString& session);
  QString machineId(const QString& session, QString& error);  // the caller owns the session lock
--bool openLibrary(frondSync::SyncLibrary& library, QString& error);
- bool editMachine(QWidget* parent, const QString& machineId, Protocol protocol, bool networkHotSync, bool hasContacts, bool machineTransport = false);
++bool editMachine(QWidget* parent, const QString& machineId, Protocol protocol, bool networkHotSync, bool hasContacts, bool machineTransport = false);
 +#endif
-+bool openLibrary(frondSync::SyncLibrary& library, QString& error);
+ bool openLibrary(frondSync::SyncLibrary& library, QString& error);
+-bool editMachine(QWidget* parent, const QString& machineId, Protocol protocol, bool networkHotSync, bool hasContacts, bool machineTransport = false);
  }
- 
+
  class SyncWindow : public QDialog {
 @@ -39,6 +43,10 @@
   public:
@@ -40,18 +40,29 @@
      // The device the window is for: palm, winmo, psion or newton. Empty shows the whole profile.
      void setDeviceKind(const std::string& kind);
      void setPhoneMachine(const QString& id);
-@@ -47,6 +55,8 @@
+@@ -47,11 +55,14 @@
   signals:
      void startSyncRequested();
      void phoneFilesRequested(const QString& folder);
 +    void profileChanged();
 +    void sectionRequested(int section);
- 
+
   private:
      void changeProfile();
+     void nameProfile(bool rename);
+     void deleteProfile();
++    class Organiser* organiser;
+     void showRecords();
+     void editRecord(bool existing);
+     void deleteRecords();
 --- a/SyncWindow.cpp
 +++ b/SyncWindow.cpp
-@@ -26,6 +26,7 @@
+@@ -1,3 +1,4 @@
++#include "Organiser.h"
+ #include "SyncWindow.h"
+
+ #include <set>
+@@ -26,6 +27,7 @@
  #include <QScrollArea>
  #include <QSignalBlocker>
  #include <QTableWidget>
@@ -59,7 +70,7 @@
  #include <QTabWidget>
  #include <QUrl>
  #include <QUuid>
-@@ -35,7 +36,11 @@
+@@ -35,7 +37,11 @@
  #include "InstallerRunner.h"
  #include "sync/InstallerFiles.h"
  #include "sync/PalmConduitStorage.h"
@@ -71,7 +82,7 @@
 
  using namespace frondSync;
 
-@@ -52,9 +57,11 @@
+@@ -52,28 +58,17 @@
  const std::array<const char*, 4> kindNames{
      QT_TRANSLATE_NOOP("SyncWindow", "Contacts"), QT_TRANSLATE_NOOP("SyncWindow", "Calendar"),
      QT_TRANSLATE_NOOP("SyncWindow", "Tasks"), QT_TRANSLATE_NOOP("SyncWindow", "Memos")};
@@ -83,7 +94,26 @@
 
  QString kindName(PimKind kind) { return QCoreApplication::translate("SyncWindow", kindNames[size_t(kind)]); }
 
-@@ -174,9 +181,9 @@
+ QString field(const PimRecord& record, const char* key) {
+     const auto item = record.fields.find(key);
+     return item == record.fields.end() ? QString() : text(item->second);
+-}
+-
+-QString recordName(const PimRecord& record) {
+-    switch (record.kind) {
+-        case PimKind::contacts: {
+-            const auto name = (field(record, "firstName") + ' ' + field(record, "lastName")).trimmed();
+-            return name.isEmpty() ? field(record, "company") : name;
+-        }
+-        case PimKind::calendar:
+-        case PimKind::tasks: return field(record, "summary");
+-        case PimKind::memos: return field(record, "text").section('\n', 0, 0).left(160);
+-    }
+-    return {};
+ }
+
+ QTableWidget* table(QWidget* parent, const QStringList& headers) {
+@@ -174,9 +169,9 @@
          }
          case PimKind::calendar:
              return {{"summary", tr("Summary")}, {"date", tr("Date (YYYY-MM-DD)")}, {"startTime", tr("Start (HH:MM)")},
@@ -95,7 +125,7 @@
                      {"completionDate", tr("Completed on (YYYY-MM-DD)")}, {"note", tr("Note"), true}};
          case PimKind::memos: return {{"text", tr("Text"), true}};
      }
-@@ -236,6 +243,17 @@
+@@ -236,6 +231,17 @@
                  fields.push_back({f.key, [input] { return input->text(); }});
              }
          }
@@ -113,7 +143,7 @@
          scroll->setWidget(content);
          layout->addWidget(scroll, 1);
          auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, this);
-@@ -250,12 +268,13 @@
+@@ -250,12 +256,13 @@
   private:
      void save() {
          auto fresh = record;
@@ -129,7 +159,7 @@
              const auto key = f.key.toStdString();
              if (!value.isEmpty()) fresh.fields[key] = value.toStdString();
              else if (!field(record, f.key).isEmpty()) fresh.fields.erase(key);
-@@ -266,23 +285,28 @@
+@@ -266,23 +273,28 @@
          }
          if (fresh.kind == PimKind::calendar) {
              const auto start = field(fresh, "startTime"), end = field(fresh, "endTime");
@@ -140,12 +170,13 @@
                  showError(this, tr("Enter both times in order, or leave both empty for an all-day event."));
                  return;
              }
+-        }
+-        // Check the same date, time and value rules used on the wire. Unicode text is allowed in the profile.
 +            if (last == day) fresh.fields.erase("endDate");
 +        } else if (fresh.kind == PimKind::tasks && !field(fresh, "dueTime").isEmpty() && field(fresh, "dueDate").isEmpty()) {
 +            showError(this, tr("Enter a due date for this time."));
 +            return;
-         }
--        // Check the same date, time and value rules used on the wire. Unicode text is allowed in the profile.
++        }
          for (const auto& [key, value] : fresh.fields) {
              auto view = text(value);
 -            if (view.isEmpty()) continue;
@@ -165,7 +196,7 @@
                  showError(this, tr("Enter a time as HH:MM."));
                  return;
              } else if (name == "priority") {
-@@ -295,7 +319,7 @@
+@@ -295,7 +307,7 @@
          accept();
      }
 
@@ -174,7 +205,7 @@
      std::vector<FieldInput> fields;
      QLineEdit* category;
      QCheckBox *secret, *archived, *complete{nullptr};
-@@ -304,6 +328,7 @@
+@@ -304,6 +316,7 @@
 
  namespace frondDesktopSync {
 
@@ -182,7 +213,7 @@
  Protocol protocol(frondFirmware::Device device) {
      if (device == frondFirmware::Device::automatic) return Protocol::none;
      if (int(device) == deviceTypeRx1950 || frondFirmware::isRx5915(device) || int(device) == deviceTypeIpaq210 ||
-@@ -367,13 +392,21 @@
+@@ -367,13 +380,21 @@
      return id;
  }
 
@@ -205,7 +236,7 @@
  bool editMachine(QWidget* parent, const QString& id, Protocol protocol, bool networkHotSync, bool hasContacts, bool machineTransport) {
      if (id.isEmpty()) return false;
      SyncLibrary library;
-@@ -567,15 +600,27 @@
+@@ -567,15 +588,27 @@
      });
      return dialog.exec() == QDialog::Accepted;
  }
@@ -233,7 +264,90 @@
      auto* label = new QLabel(tr("&Profile"), this);
      profileRow->addWidget(label);
      profiles = new QComboBox(this);
-@@ -687,9 +732,14 @@
+@@ -606,15 +639,17 @@
+     kinds->addWidget(showArchived);
+     records = table(data, {tr("Name"), tr("Category"), tr("Date"), tr("State")});
+     records->setObjectName("syncRecords");
+-    dataLayout->addWidget(records, 1);
++
+     auto* recordButtons = new QHBoxLayout;
+     dataLayout->addLayout(recordButtons);
+-    addButton(data, recordButtons, tr("New…"), "recordNew", [this] { editRecord(false); });
++    auto* createRecord = addButton(data, recordButtons, tr("New…"), "recordNew", [this] { editRecord(false); });
+     edit = addButton(data, recordButtons, tr("Edit…"), "recordEdit", [this] { editRecord(true); });
+     deleteRecord = addButton(data, recordButtons, tr("Delete…"), "recordDelete", [this] { deleteRecords(); });
+     recordButtons->addStretch();
+     addButton(data, recordButtons, tr("Import…"), "recordImport", [this] { importRecords(); });
+     exportFile = addButton(data, recordButtons, tr("Export…"), "recordExport", [this] { exportRecords(); });
++    organiser = new Organiser(records, profile, createRecord, exportFile, [this] { showRecords(); });
++    dataLayout->insertLayout(1, organiser->layout, 1);
+     tabs->addTab(data, tr("Data"));
+
+     auto* backup = new QWidget(tabs);
+@@ -639,7 +674,18 @@
+
+     auto* installs = new QWidget(tabs);
+     auto* installLayout = new QVBoxLayout(installs);
+-    queue = table(installs, {tr("File"), tr("Device"), tr("State"), tr("Details")});
++    auto* filter = new QComboBox(installs);
++    filter->setObjectName("installFilter");
++    filter->setAccessibleName(tr("Installation status"));
++    filter->addItems({tr("All applications"), tr("Queued"), tr("Sent or installed"), tr("Failed")});
++    installLayout->addWidget(filter, 0, Qt::AlignLeft);
++    connect(filter, &QComboBox::currentIndexChanged, this, [this] { showQueue(); });
++    auto* emptyQueue = new QLabel(installs);
++    emptyQueue->setObjectName("queueEmpty");
++    installLayout->addWidget(emptyQueue);
++    queue = table(installs, {tr("File"), tr("Device"), tr("State"), tr("Size"), tr("Details")});
++    queue->setAccessibleName(tr("Applications and installers"));
++    queue->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Interactive);
+     queue->setObjectName("syncInstallQueue");
+     installLayout->addWidget(queue, 1);
+     auto* installButtons = new QHBoxLayout;
+@@ -661,6 +707,42 @@
+         missing->setWordWrap(true);
+         installLayout->insertWidget(1, missing);
+     }
++    auto* retry = addButton(installs, installButtons, tr("Retry…"), "installRetry", [this] {
++        const auto rows = selectedRows(queue);
++        if (rows.size()!=1 || !profile.IsOpen()) return;
++        const auto id = rows.front()->data(Qt::UserRole).toLongLong();
++        const auto originalProfile = profileId;
++        const auto destination = queue->item(rows.front()->row(),1)->text();
++        if (QMessageBox::question(this, tr("Retry installation"),
++                tr("Queue %1 again for %2? Check the handheld first.").arg(rows.front()->text(),destination),
++                QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel)!=QMessageBox::Yes) return;
++        if (!profile.IsOpen() || profileId!=originalProfile) return;
++        ProfileSyncLock lock;
++        std::string error;
++        if (!lock.Acquire(library.Root(),profileId,error)) return showError(this,text(error));
++        const auto items = profile.InstallQueue();
++        for (const auto& item : items) {
++            if (item.id!=id || item.state!="failed") continue;
++            for (const auto& pending : items)
++                if (pending.state=="queued" && pending.target==item.target && pending.dbName==item.dbName)
++                    return showError(this,tr("A copy is already queued."));
++            Bytes data;
++            InstallItem next;
++            if (!profile.LoadInstall(item.id,data)) return showError(this,tr("Cannot read the saved installer."));
++            const auto key = item.deviceKey.empty() ? profile.DeviceValue({}, "install-device-" + std::to_string(id)) : item.deviceKey;
++            if (key.empty()) return showError(this,tr("Choose the handheld and add the installer again."));
++            if (!profile.QueueInstall(key,item.fileName,data,next,error,item.target))
++                return showError(this,text(error));
++            break;
++        }
++        findChild<QComboBox*>("installFilter")->setCurrentIndex(0);
++        showQueue();
++    });
++    retry->setEnabled(false);
++    connect(queue,&QTableWidget::itemSelectionChanged,this,[this,retry]{
++        const auto rows = selectedRows(queue);
++        retry->setEnabled(rows.size()==1 && rows.front()->data(Qt::UserRole+1).toBool());
++    });
+     removeFiles = addButton(installs, installButtons, tr("Remove"), "installRemove", [this] { removeQueued(); });
+     tabs->addTab(installs, tr("Install queue"));
+
+@@ -687,9 +769,14 @@
          }
      });
 
@@ -248,10 +362,11 @@
      connect(profiles, &QComboBox::currentIndexChanged, this, &SyncWindow::changeProfile);
      connect(recordKind, &QComboBox::currentIndexChanged, this, &SyncWindow::showRecords);
      connect(showPrivate, &QCheckBox::toggled, this, &SyncWindow::showRecords);
-@@ -732,6 +782,25 @@
+@@ -731,6 +818,25 @@
+ }
 
  PimKind SyncWindow::kind() const { return PimKind(recordKind->currentIndex()); }
-
++
 +QString SyncWindow::selectedProfile() const {
 +    return profiles->currentText();
 +}
@@ -270,11 +385,10 @@
 +        recordKind->setCurrentIndex(recordType);
 +    tabs->setCurrentIndex(section);
 +}
-+
+
  void SyncWindow::refresh() {
      QString problem;
-     if (library.Root().empty() && !frondDesktopSync::openLibrary(library, problem)) {
-@@ -784,6 +853,7 @@
+@@ -784,6 +890,7 @@
      showRecoveryCopies();
      showQueue();
      showLog();
@@ -282,7 +396,43 @@
  }
 
  void SyncWindow::nameProfile(bool editing) {
-@@ -1014,7 +1084,11 @@
+@@ -822,28 +929,21 @@
+     edit->setEnabled(false);
+     deleteRecord->setEnabled(false);
+     exportFile->setEnabled(false);
+-    if (!profile.IsOpen()) return;
+     std::string error;
+     std::vector<PimRecord> items;
+-    if (!profile.ReadPimRecords(kind(), false, items, error)) return showError(this, text(error));
+-    for (const auto& record : items) {
+-        if ((record.secret && !showPrivate->isChecked()) || (record.archived && !showArchived->isChecked())) continue;
+-        auto name = recordName(record);
+-        if (name.isEmpty()) name = tr("Untitled");
+-        QString state;
+-        if (record.archived) state = tr("Archived");
+-        else if (record.secret) state = tr("Private");
+-        else if (record.kind == PimKind::tasks && field(record, "complete") == "1") state = tr("Completed");
+-        addRow(records, {name, text(record.category), field(record, record.kind == PimKind::tasks ? "dueDate" : "date"), state},
+-               QVariant::fromValue<qlonglong>(record.id), QVariant::fromValue<qlonglong>(record.revision));
+-    }
+-    exportFile->setEnabled(records->rowCount() != 0);
++    if (profile.IsOpen() && !profile.ReadPimRecords(kind(), false, items, error)) items.clear();
++    items.erase(std::remove_if(items.begin(), items.end(), [this](const auto& record) {
++        return (record.secret && !showPrivate->isChecked()) || (record.archived && !showArchived->isChecked());
++    }), items.end());
++    organiser->load(profileId, kind(), std::move(items));
++    if (!error.empty()) showError(this, text(error));
+ }
+
+ void SyncWindow::editRecord(bool existing) {
+     if (!profile.IsOpen()) return;
+     PimRecord record;
+     record.kind = kind();
++    if (!existing && record.kind == PimKind::calendar) record.fields["date"] = organiser->selectedDate();
+     if (existing) {
+         const auto rows = selectedRows(records);
+         if (rows.size() != 1) return;
+@@ -1014,20 +1114,41 @@
      const auto count = profile.QueueRestore(source, keys[target->currentIndex()], error);
      if (count <= 0) return showError(this, error.empty() ? tr("No backups to restore.") : text(error));
      showQueue();
@@ -294,12 +444,21 @@
  }
 
  void SyncWindow::showQueue() {
-@@ -1024,8 +1098,15 @@
+     queue->setRowCount(0);
+     removeFiles->setEnabled(false);
++    auto* empty = findChild<QLabel*>("queueEmpty");
++    empty->setVisible(false);
+     if (!profile.IsOpen()) return;
++    const auto filter = findChild<QComboBox*>("installFilter")->currentIndex();
      const auto assignments = library.Assignments();
      for (const auto& item : profile.InstallQueue()) {
++        if ((filter==1 && item.state!="queued") || (filter==2 && item.state!="done") ||
++            (filter==3 && item.state!="failed")) continue;
          if (!frondSync::InstallItemFitsKind(item, deviceKind)) continue;
 -        const auto state = item.state == "queued" ? tr("Queued") : item.state == "done" ? tr("Installed") : tr("Failed");
 -        addRow(queue, {text(item.fileName), deviceName(machineNames, assignments, item.deviceKey), state, text(item.message)},
+-               QVariant::fromValue<qlonglong>(item.id));
+-    }
 +        const bool queued = item.state == "queued";
 +        // Windows Mobile doesn't say whether a CAB was installed.
 +        const auto done = item.target == "cab" ? tr("Sent") : tr("Installed");
@@ -308,10 +467,17 @@
 +        const auto key = queued || !item.deviceKey.empty() ? item.deviceKey
 +                                                           : profile.DeviceValue({}, "install-device-" + std::to_string(item.id));
 +        const auto device = queued || !key.empty() ? deviceName(machineNames, assignments, key) : tr("Not recorded");
-+        addRow(queue, {text(item.fileName), device, state, text(item.message)},
-                QVariant::fromValue<qlonglong>(item.id));
-     }
++        auto details = text(item.message);
++        if (item.target=="cab" && item.state=="done") details = tr("Sent. Check installation on the handheld.");
++        if (item.target=="ram" && !item.dbName.empty()) details = text(item.dbName) + "  " + details;
++        addRow(queue, {text(item.fileName), device, state, QLocale().formattedDataSize(item.size), details},
++               QVariant::fromValue<qlonglong>(item.id), item.state=="failed" && !key.empty());
++    }
++    empty->setText(filter ? tr("No matching applications") : tr("No applications queued yet"));
++    empty->setVisible(!queue->rowCount());
  }
+
+ void SyncWindow::queueFiles() {
 --- a/InstallerRunner.cpp
 +++ b/InstallerRunner.cpp
 @@ -51,16 +51,25 @@
@@ -877,14 +1043,20 @@
              sent = 1;
          }
 -        message = sent ? "CAB sent. Check the device if it asks anything." : "Windows Mobile connected. No CABs queued.";
-+        message = !sent ? "Windows Mobile connected. No CABs queued."
+-        if (paired) message += partnershipMissing ? " Desktop partnership set up again." : " Desktop partnership verified.";
+-        else if (partnershipMissing) message += " Desktop partnership missing.";
+-        if (guest) message += " Connected as a guest.";
+-        if (!pairingNote.empty()) message += " " + pairingNote;
+-        if (!files.empty()) message += " " + files;
+-        if (!outlook.empty()) message += " " + outlook;
++        message = !sent ? "Windows Mobile connected.\nNo CABs queued."
 +                : legacy ? "CAB sent. Check the handheld if it asks anything." : "CAB sent. Finish installation on the device.";
-         if (paired) message += partnershipMissing ? " Desktop partnership set up again." : " Desktop partnership verified.";
-         else if (partnershipMissing) message += " Desktop partnership missing.";
-         if (guest) message += " Connected as a guest.";
-         if (!pairingNote.empty()) message += " " + pairingNote;
-         if (!files.empty()) message += " " + files;
-         if (!outlook.empty()) message += " " + outlook;
++        if (paired) message += partnershipMissing ? "\nDesktop partnership set up again." : "\nDesktop partnership verified.";
++        else if (partnershipMissing) message += "\nDesktop partnership missing.";
++        if (guest) message += "\nConnected as a guest.";
++        if (!pairingNote.empty()) message += "\n" + pairingNote;
++        if (!files.empty()) message += "\n" + files;
++        if (!outlook.empty()) message += "\n" + outlook;
 +        if (check.rules) check.rules->finish(profile, sent, files);
          profile.Log(key, "ActiveSync: " + message);
 +        }
@@ -1170,8 +1342,8 @@
 +        std::string counts;
 +        if (s.result.installed) counts = Count(s.result.installed, "file") + " installed";
 +        if (s.result.backedUp) counts += (counts.empty() ? "" : ", ") + Count(s.result.backedUp, "database") + " backed up";
-+        s.result.message = "Synced." + (counts.empty() ? "" : " " + counts + ".") +
-+                           (s.conduitProblem.empty() ? "" : " " + s.conduitProblem);
++        s.result.message = "Synced." + (counts.empty() ? "" : "\n" + counts + ".") +
++                           (s.conduitProblem.empty() ? "" : "\n" + s.conduitProblem);
 +        s.Log(s.result.message);
      } catch (const Failure& failure) {
          s.result.ok = false;
@@ -2615,15 +2787,92 @@
  #include "ActiveSyncFiles.h"
 
  #include <algorithm>
-@@ -529,6 +530,7 @@
+@@ -38,6 +39,9 @@
+ constexpr char markKey[] = "activesync-files-id";
+ constexpr char beforeKey[] = "activesync-files-before";
+ constexpr char partPrefix[] = ".frond-part-";
++// Everything in one folder but Frond's own marks, parts and recovery folder.
++constexpr size_t maxEntries = 1024;
++constexpr char ownPrefix[] = ".frond-";
+ constexpr uint64_t maxFileSize = 16 * 1024 * 1024;
+ constexpr uint64_t maxTransferSize = 128 * 1024 * 1024;
 
- NotePass ExportNotes(SyncProfile& profile, const fs::path& folder, bool syncNotes, const ActiveSyncNotes* apart) {
+@@ -130,6 +134,7 @@
+     Files files;
+     std::set<std::string> blocked;
+     unsigned skipped{};
++    size_t entries{};  // counted against maxEntries
+     std::set<std::string> marks, parts;  // handheld only
+ };
+
+@@ -138,6 +143,7 @@
+     // Ignore temporary files from incomplete copies.
+     if (length && name[0] == '.') {
+         const std::string hidden(name, name + length);
++        listing.entries += hidden.rfind(ownPrefix, 0) != 0;
+         constexpr size_t start = sizeof(partPrefix) - 1;
+         const bool digits = hidden.size() > start && hidden.find_first_not_of("0123456789", start) == std::string::npos;
+         if (hidden.rfind(markPrefix, 0) == 0) listing.marks.insert(hidden);
+@@ -145,6 +151,7 @@
+             listing.parts.insert(hidden);
+         return true;
+     }
++    ++listing.entries;
+     if (std::any_of(name, name + length, [](uint16_t c) { return c < ' ' || c > '~'; })) {
+         ++listing.skipped;
+         return true;
+@@ -161,10 +168,10 @@
+
+ Listing ReadHostDirectory(const fs::path& folder) {
+     Listing listing;
+-    size_t entries = 0;
+     for (const auto& entry : fs::directory_iterator(folder)) {
+-        if (++entries > 1024) throw std::runtime_error("Too many files in the profile Files folder.");
+         const auto name = entry.path().filename().u8string();
++        if (name.rfind(ownPrefix, 0) != 0 && ++listing.entries > maxEntries)
++            throw std::runtime_error("Too many files in the profile Files folder.");
+         if (!name.empty() && name.front() == '.') continue;
+         const auto key = FileKey(name);
+         if (!fs::is_regular_file(entry.symlink_status())) {
+@@ -527,8 +534,36 @@
+
+ using NotePass = ActiveSyncNotes::Pass;
+
+-NotePass ExportNotes(SyncProfile& profile, const fs::path& folder, bool syncNotes, const ActiveSyncNotes* apart) {
++// Refuses an exchange that would put more than maxEntries in either folder, before anything changes. Returns how many
++// more files fit in both. A file that's on one side only and was agreed on before is taken for a deletion.
++size_t CheckRoom(const Listing& host, const Listing& guest, SyncProfile& profile, const std::string& device,
++                 const char* baselineKey) {
++    if (guest.entries > maxEntries) throw std::runtime_error("Too many files in the Windows Mobile Frond Sync folder.");
++    const auto baseline = ReadBaseline(profile.DeviceValue(device, baselineKey));
++    const auto before = ReadBaseline(profile.DeviceValue(device, beforeKey));
++    const auto mark = profile.DeviceValue(device, markKey);
++    const bool known = !mark.empty() && guest.marks.count(mark);
++    size_t onHost = host.entries, onGuest = guest.entries;
++    for (const auto& [key, file] : guest.files) {
++        if (host.files.count(key) || host.blocked.count(key)) continue;
++        if (baseline.count(key) && (known || mark.empty())) --onGuest;
++        else ++onHost;
++    }
++    for (const auto& [key, file] : host.files) {
++        if (guest.files.count(key) || guest.blocked.count(key)) continue;
++        if (baseline.count(key) && known && !before.count(key)) --onHost;
++        else ++onGuest;
++    }
++    if (std::max(onHost, onGuest) > maxEntries)
++        throw std::runtime_error("The profile Files folder and the Windows Mobile Frond Sync folder have too many files together.");
++    // Deletions haven't happened yet, so they give no room.
++    return maxEntries - std::max({onHost, onGuest, host.entries, guest.entries});
++}
++
++// room is how many new files still fit.
++NotePass ExportNotes(SyncProfile& profile, const fs::path& folder, bool syncNotes, const ActiveSyncNotes* apart, size_t room, unsigned& memosWithoutRoom) {
      NotePass result;
 +    if (!syncNotes && activeRules()) return result;
      std::string error;
      if (!profile.BeginPimChange(error)) throw std::runtime_error(error);
      try {
-@@ -542,6 +544,11 @@
+@@ -542,6 +577,11 @@
                  continue;
              }
              const auto text = MemoText(memo);
@@ -2635,7 +2884,37 @@
              if (linked.empty()) {
                  if (!text || memo.category != notesCategory || (apart && !apart->newFiles)) continue;
                  const auto data = WritePwiNote(*text);
-@@ -603,6 +610,7 @@
+@@ -555,7 +595,12 @@
+                 if (const auto file = folderFiles.files.find(key); file != folderFiles.files.end()) {
+                     if (ReadPwiNote(ReadHostFile(folder, file->second)) != text) continue;
+                 } else {
++                    if (!room) {
++                        ++memosWithoutRoom;
++                        continue;
++                    }
+                     WriteHostFile(folder, name, *data);
++                    --room;
+                 }
+                 SaveNoteLink(profile, memo, key, *text);
+                 continue;
+@@ -568,8 +613,14 @@
+             if (file == folderFiles.files.end()) {
+                 // A stop after parking the old copy must not turn a memo edit into a file deletion.
+                 if (text) {
+-                    if (const auto data = WritePwiNote(*text)) WriteHostFile(folder, linked, *data);
+-                    else {
++                    const auto data = WritePwiNote(*text);
++                    if (data && room) {
++                        WriteHostFile(folder, linked, *data);
++                        --room;
++                    } else if (data) {
++                        ++memosWithoutRoom;
++                        result.blocked.insert(linked);
++                    } else {
+                         ++result.unwrittenMemos;
+                         result.blocked.insert(linked);
+                     }
+@@ -603,6 +654,7 @@
 
  void ImportNotes(SyncProfile& profile, const fs::path& folder, const std::set<std::string>& unsettled,
                   bool complete, NotePass& notes, const ActiveSyncNotes* apart) {
@@ -2643,7 +2922,7 @@
      const auto files = ReadHostDirectory(folder);
      const auto available = [&](const std::string& key) {
          return !unsettled.count(key) && !files.blocked.count(key);
-@@ -612,6 +620,17 @@
+@@ -612,6 +664,17 @@
      try {
          std::vector<PimRecord> memos;
          if (!profile.ReadPimRecords(PimKind::memos, true, memos, error)) throw std::runtime_error(error);
@@ -2661,7 +2940,7 @@
          std::set<std::string> linkedFiles;
          for (auto& memo : memos) {
              const auto key = NoteField(memo, noteFileField);
-@@ -620,8 +639,18 @@
+@@ -620,8 +683,18 @@
                  linkedFiles.insert(key);
                  continue;
              }
@@ -2680,7 +2959,7 @@
                  memo.deleted |= MemoText(memo) == NoteField(memo, noteTextField);
                  DetachPwiMemo(memo);
                  if (!profile.SavePimRecord(memo, error)) throw std::runtime_error(error);
-@@ -635,6 +664,10 @@
+@@ -635,6 +708,10 @@
              const auto base = NoteField(memo, noteTextField);
              const auto file = files.files.find(key);
              if (file == files.files.end() && complete && (memo.deleted || text == base)) {
@@ -2691,7 +2970,7 @@
                  memo.deleted = true;
                  DetachPwiMemo(memo);
                  if (!profile.SavePimRecord(memo, error)) throw std::runtime_error(error);
-@@ -653,6 +686,9 @@
+@@ -653,6 +730,9 @@
                  continue;
              }
              if (memo.deleted || !updated) continue;
@@ -2701,7 +2980,7 @@
              memo.fields["text"] = *updated;
              SaveNoteLink(profile, memo, key, *updated);
          }
-@@ -667,6 +703,7 @@
+@@ -667,6 +747,7 @@
                  PimRecord memo;
                  memo.category = notesCategory;
                  memo.fields["text"] = *text;
@@ -2709,7 +2988,19 @@
                  SaveNoteLink(profile, memo, key, *text);
              } else {
                  notes.fileOnly.insert(key);
-@@ -734,6 +771,8 @@
+@@ -702,8 +783,9 @@
+     const auto key = FileKey(name);
+     if (key.empty()) throw std::runtime_error("Choose a file with a Windows Mobile-compatible name.");
+     const auto target = fs::u8path(folder);
+-    if (ReadHostDirectory(target).files.count(key))
+-        throw std::runtime_error("The profile already has a file with this name.");
++    const auto listing = ReadHostDirectory(target);
++    if (listing.files.count(key)) throw std::runtime_error("The profile already has a file with this name.");
++    if (listing.entries >= maxEntries) throw std::runtime_error("The profile Files folder is full.");
+     const auto input = fs::u8path(source);
+     if (!fs::is_regular_file(fs::symlink_status(input))) throw std::runtime_error("Couldn't open the selected file.");
+     const auto size = fs::file_size(input);
+@@ -734,14 +816,14 @@
 
  std::string ExchangeActiveSyncFiles(FrondRapi* client, SyncProfile& profile, const std::string& device,
                                      const std::string& profileFolder, bool syncNotes, ActiveSyncNotes* apart) {
@@ -2718,7 +3009,25 @@
      const auto enabled = ActiveSyncFilesFolder(profileFolder);
      if (enabled.empty()) return {};
      const auto folder = fs::u8path(enabled);
-@@ -756,6 +795,14 @@
+-    auto notes = ExportNotes(profile, folder, syncNotes, apart);
+     const Guest target{client, ChooseGuestFolder(client, profile, device)};
+     if (!FrondRapiMakeDirectory(client, Wide(target.folder).data()))
+         throw std::runtime_error("Couldn't create the Windows Mobile Frond Sync folder.");
+-    const auto host = ReadHostDirectory(folder);
+     Listing guest;
+     if (!FrondRapiList(client, target.Path("*").data(), GuestEntry, &guest))
+         throw std::runtime_error("Couldn't list the Windows Mobile Frond Sync folder.");
+@@ -750,12 +832,24 @@
+     // knows plainBaselineKey and would take its files as deleted.
+     const auto baselineKey = target.folder == std::string(plainDocuments) + guestFolderName ? plainBaselineKey
+                                                                                              : "activesync-files-v2";
++    const size_t room = CheckRoom(ReadHostDirectory(folder), guest, profile, device, baselineKey);
++    unsigned memosWithoutRoom = 0;
++    auto notes = ExportNotes(profile, folder, syncNotes, apart, room, memosWithoutRoom);
++    const auto host = ReadHostDirectory(folder);
+     constexpr char cursorKey[] = "activesync-files-cursor";
+     if (std::string error; !profile.SetDeviceValue(device, folderKey, target.folder, &error)) throw std::runtime_error(error);
+     // Copies that a stopped sync left half written.
      for (const auto& part : guest.parts) FrondRapiRemove(client, target.Path(part).data());
      FolderState state(target, guest, profile, device, baselineKey);
      auto keys = state.Keys();
@@ -2733,12 +3042,13 @@
      for (const auto& [key, file] : host.files) keys.insert(key);
      for (const auto& [key, file] : guest.files) keys.insert(key);
 
-@@ -764,10 +811,10 @@
+@@ -764,10 +858,11 @@
      std::vector<std::string> order(first, keys.end());
      order.insert(order.end(), keys.begin(), first);
      std::string deferred;
 -    unsigned sent = 0, received = 0, conflicts = 0, removed = 0, waiting = 0;
-+    unsigned sent = 0, received = 0, conflicts = 0, removed = 0, waiting = 0, skipped = 0;
++    unsigned sent = 0, received = 0, conflicts = 0, removed = 0, waiting = 0, full = 0, skipped = 0;
++    size_t onHost = host.entries, onGuest = guest.entries;
      std::set<std::string> unsettled = guest.blocked;
      for (const auto& key : order) {
 -        if (!deferred.empty() || host.blocked.count(key) || guest.blocked.count(key) || notes.blocked.count(key) ||
@@ -2746,7 +3056,7 @@
              notes.conflicts.count(key)) {
              unsettled.insert(key);
              continue;
-@@ -810,6 +857,34 @@
+@@ -810,6 +905,42 @@
              unsettled.insert(key);
              continue;
          }
@@ -2770,18 +3080,44 @@
 +                continue;
 +            }
 +            Listing now;
++            const auto currentHost = ReadHostDirectory(folder);
 +            if (!FrondRapiList(client,target.Path("*").data(),GuestEntry,&now) ||
++                currentHost.entries != onHost || now.entries != onGuest ||
 +                (!hasRemote && (now.files.count(key) || now.blocked.count(key))) ||
-+                (!hasLocal && ReadHostDirectory(folder).files.count(key)))
++                (!hasLocal && (currentHost.files.count(key) || currentHost.blocked.count(key))))
 +                throw std::runtime_error("File list changed during preview. Sync again.");
 +            if ((hasLocal && ReadHostFile(folder,local->second) != localData) ||
 +                (hasRemote && ReadGuestFile(target,remote->second) != remoteData))
 +                throw std::runtime_error("File changed during preview. Sync again.");
 +        }
++        // New files can come before the deletions, and a deletion doesn't happen when the other side was edited.
++        if ((send && !hasRemote && onGuest >= maxEntries) || (!send && !hasLocal && onHost >= maxEntries)) {
++            ++full;
++            unsettled.insert(key);
++            continue;
++        }
          if (send && !state.Begin()) {
              ++waiting;
              unsettled.insert(key);
-@@ -847,7 +922,7 @@
+@@ -826,13 +955,13 @@
+         if (send) {
+             if (hasRemote) ChangeGuestFile(target, remote->second, remoteData, hasLocal ? &localData : nullptr);
+             else WriteGuestFile(target, local->second.name, localData);
+-            if (hasLocal) ++sent;
+-            else ++removed;
++            if (hasLocal) ++sent, onGuest += !hasRemote;
++            else ++removed, --onGuest;
+         } else {
+             if (hasLocal) ChangeHostFile(folder, local->second, localData, hasRemote ? &remoteData : nullptr);
+             else WriteHostFile(folder, remote->second.name, remoteData);
+-            if (hasRemote) ++received;
+-            else ++removed;
++            if (hasRemote) ++received, onHost += !hasLocal;
++            else ++removed, --onHost;
+         }
+         state.Agree(key, send ? localHash : remoteHash);
+         // A sync that stops later keeps what was agreed so far.
+@@ -847,12 +976,14 @@
          notes = {};
      } else if (syncNotes) ImportNotes(profile, folder, unsettled, deferred.empty(), notes, nullptr);
      return "Files: " + std::to_string(sent) + " sent, " + std::to_string(received) + " received, " +
@@ -2790,6 +3126,14 @@
             std::to_string(removed) + " removed." +
             (removed || sent || received ? " Replaced and removed files are kept in .frond-recovery." : "") +
             (waiting == 0 ? "" : " The handheld refused a new file. Changes not sent: " + std::to_string(waiting) + ".") +
++           (full == 0 ? "" : " The folder is full. Files not copied: " + std::to_string(full) + ".") +
+            (deferred.empty() ? "" : " File exchange will continue on the next sync.") +
+-           NoteSummary(notes);
++           NoteSummary(notes) +
++           (memosWithoutRoom == 0 ? "" : " Memos left out, the folder is full: " + std::to_string(memosWithoutRoom) + ".");
+ }
+
+ std::string ImportActiveSyncNotes(SyncProfile& profile, const std::string& profileFolder, ActiveSyncNotes& notes) {
 --- a/SyncManager.cpp
 +++ b/SyncManager.cpp
 @@ -152,7 +152,7 @@

@@ -40,9 +40,17 @@ class AppWindow : public QWidget {
     void closeEvent(QCloseEvent* event) override;
 
  private:
-    enum Page { devicesPage, personalPage, sourcesPage };
+    enum Page { devicesPage, personalPage, sourcesPage, backupsPage, settingsPage };
     enum DeviceTab { overviewTab, filesTab, appsTab, backupsTab, logTab };
 
+    QWidget* makeBackupPage();
+    QWidget* makeSettingsPage();
+    std::function<void()> refreshBackups;
+    QLabel *linkState, *outcome;
+    class QProgressBar* transferProgress;
+    QWidget* noProfile;
+    QToolButton* deviceMenu;
+    QAction *edit, *remove, *schedule, *withPrivate, *openNote;
     void showPage(int page);
     void showDeviceTab(int tab);
     int deviceTabIndex(DeviceTab tab) const;
@@ -70,7 +78,7 @@ class AppWindow : public QWidget {
     QString compareSource, compareTarget;
     bool rescuing{};
     void updateStatus(const QString& text);
-    void showResult(const QString& text, const QString& problem = {});
+    void showResult(const QString& text, const QString& problem = {}, bool success = false);
     void closeUnusedLink();
     void endConnection();
     QHash<QString, QString> windowsMobileNames() const;
@@ -113,7 +121,7 @@ class AppWindow : public QWidget {
     frondly::pim::SourcesPage* sources;
     OneNotePage* oneNotePage{};
     QLabel *title, *notice, *deviceName, *deviceDetails, *deviceStatus, *lastSync, *filesInfo;
-    QPushButton *add, *edit, *remove, *connectDevice, *withPrivate, *rescue, *rulesButton, *schedule, *disconnect, *openFolder, *browseFiles;
+    QPushButton *add, *connectDevice, *rescue, *rulesButton, *disconnect, *openFolder, *browseFiles;
     QToolButton* profileTools;
     QAction *exportAction, *reviewAction;
     QMessageBox *partnership, *handheldQuestion, *closeQuestion, *unlockMessage;

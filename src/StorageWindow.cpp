@@ -1,4 +1,13 @@
 #include <QCheckBox>
+#include <QGroupBox>
+#include <QFileSystemModel>
+#include <QListView>
+#include <QSplitter>
+#include <QShortcut>
+#include <QRegularExpression>
+#include <QMenu>
+#include <QStyle>
+#include <QStyledItemDelegate>
 #include "Storage.h"
 #include <QApplication>
 #include <QComboBox>
@@ -143,6 +152,52 @@ struct Files : QTableWidget {
     }
 };
 
+// Keep the numeric value for sorting and format only the displayed size.
+class FileSize : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    QString displayText(const QVariant& value,const QLocale& locale) const override {
+        return value.isValid() ? locale.formattedDataSize(value.toLongLong()) : QString{};
+    }
+};
+
+bool approveFolders(QWidget* parent,const FolderPreview& plan) {
+    QDialog dialog(parent);
+    dialog.setWindowTitle("Preview folder changes");
+    dialog.resize(620,420);
+    QVBoxLayout layout(&dialog);
+    QLabel summary(QString("%1 entries · %2 of %3 linked files to remove").arg(plan.changes.size()).arg(plan.removed).arg(plan.linked));
+    if (plan.removed) summary.setObjectName("warning");
+    layout.addWidget(&summary);
+    QComboBox filter;
+    filter.setAccessibleName("Show changes");
+    filter.addItems({"All entries","Conflicts","Deletions"});
+    layout.addWidget(&filter);
+    QListWidget changes;
+    changes.addItems(plan.changes);
+    changes.setWordWrap(true);
+    layout.addWidget(&changes);
+    QObject::connect(&filter,&QComboBox::currentIndexChanged,&dialog,[&](int index) {
+        for (int i=0;i<changes.count();++i) {
+            auto* item=changes.item(i);
+            const auto text=item->text();
+            item->setHidden(index==1 ? !(text.startsWith("Conflict,") || text.startsWith("Edit and deletion,"))
+                                      : index==2 && !text.startsWith("Remove on "));
+        }
+    });
+    QLabel warning("Both versions of conflicting files will be kept.");
+    layout.addWidget(&warning);
+    warning.setVisible(!plan.changes.filter(QRegularExpression("^Conflict,")).isEmpty());
+    QDialogButtonBox buttons(QDialogButtonBox::Apply|QDialogButtonBox::Cancel);
+    auto* apply=buttons.button(QDialogButtonBox::Apply);
+    apply->setText(plan.removed ? QString("Apply and remove %1").arg(plan.removed) : "Apply all changes");
+    buttons.button(QDialogButtonBox::Cancel)->setDefault(true);
+    QObject::connect(apply,&QPushButton::clicked,&dialog,&QDialog::accept);
+    QObject::connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+    layout.addWidget(&buttons);
+    return dialog.exec()==QDialog::Accepted;
+}
+
 void show(QWidget* parent,std::shared_ptr<Channel> channel,QString base,QString name) {
     QDialog dialog(parent);
     dialog.setWindowTitle("Storage · "+name);
@@ -150,23 +205,58 @@ void show(QWidget* parent,std::shared_ptr<Channel> channel,QString base,QString 
     QVBoxLayout layout(&dialog);
     QComboBox volumes;
     QLabel path;
-    path.setTextFormat(Qt::PlainText);
-    layout.addWidget(&volumes);
+    path.setTextFormat(Qt::RichText);
+    path.setTextInteractionFlags(Qt::LinksAccessibleByMouse|Qt::LinksAccessibleByKeyboard);
+    path.setWordWrap(true);
+    volumes.setAccessibleName("Handheld storage");
+    QHBoxLayout top;
+    layout.addLayout(&top);
+    top.addWidget(&volumes,1);
+    QLabel capacity;
+    top.addWidget(&capacity);
     layout.addWidget(&path);
+    QSplitter panes;
     Files table;
     table.setColumnCount(5);
-    table.setHorizontalHeaderLabels({"Name","Bytes","Modified","Access","Creator / type / backup"});
+    table.setAccessibleName("Files on handheld");
+    table.setItemDelegateForColumn(1,new FileSize(&table));
+    table.setHorizontalHeaderLabels({"Name","Size","Modified","Access","Creator / type / backup"});
     table.horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
     table.horizontalHeader()->setStretchLastSection(true);
     table.setSelectionBehavior(QAbstractItemView::SelectRows);
     table.setSelectionMode(QAbstractItemView::ExtendedSelection);
     table.setEditTriggers(QAbstractItemView::NoEditTriggers);
     table.setAcceptDrops(true);
-    layout.addWidget(&table,1);
+    panes.addWidget(&table);
+    QGroupBox computer("Computer");
+    QVBoxLayout computerLayout(&computer);
+    QLabel localPath;
+    localPath.setTextFormat(Qt::PlainText);
+    localPath.setWordWrap(true);
+    computerLayout.addWidget(&localPath);
+    QFileSystemModel localFiles;
+    localFiles.setReadOnly(true);
+    localFiles.setFilter(QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot | QDir::NoSymLinks);
+    QListView localView;
+    localView.setModel(&localFiles);
+    localView.setAccessibleName("Files on computer");
+    localView.setEditTriggers(QAbstractItemView::NoEditTriggers);
+    localView.setSelectionMode(QAbstractItemView::ExtendedSelection);
+    localView.setDragDropMode(QAbstractItemView::DragOnly);
+    localView.setDefaultDropAction(Qt::CopyAction);
+    computerLayout.addWidget(&localView);
+    panes.addWidget(&computer);
+    computer.hide();
+    layout.addWidget(&panes,1);
+    QLabel selection;
+    selection.setObjectName("storageSelection");
+    layout.addWidget(&selection);
+    QGroupBox pairPanel("Folder sync");
     QHBoxLayout navigation,actions,folders;
     layout.insertLayout(1,&navigation);
     layout.addLayout(&actions);
-    layout.addLayout(&folders);
+    pairPanel.setLayout(&folders);
+    layout.addWidget(&pairPanel);
     QPlainTextEdit log;
     log.setReadOnly(true);
     log.setMaximumHeight(140);
@@ -214,6 +304,9 @@ void show(QWidget* parent,std::shared_ptr<Channel> channel,QString base,QString 
         dir=next;
         refresh();
     };
+    QObject::connect(&path,&QLabel::linkActivated,&dialog,[&](const QString& depth){
+        visit(dir.section('/',0,depth.toInt()));
+    });
     auto* back=button(navigation,"Back",[&]{
         if (!past.isEmpty()) { future.append(dir); dir=past.takeLast(); refresh(); }
     });
@@ -221,7 +314,11 @@ void show(QWidget* parent,std::shared_ptr<Channel> channel,QString base,QString 
         if (!future.isEmpty()) { past.append(dir); dir=future.takeLast(); refresh(); }
     });
     auto* up=button(navigation,"Up",[&]{visit(dir.left(dir.lastIndexOf('/')));});
-    button(navigation,"Refresh",[&]{refresh();});
+    auto* reload=button(navigation,"Refresh",[&]{refresh();});
+    back->setShortcut(QKeySequence::Back);
+    forward->setShortcut(QKeySequence::Forward);
+    up->setShortcut(QKeySequence("Alt+Up"));
+    reload->setShortcut(QKeySequence::Refresh);
     EditMarker marker;
     int markedStore=-1;
     auto release=[&]{
@@ -250,10 +347,10 @@ void show(QWidget* parent,std::shared_ptr<Channel> channel,QString base,QString 
         auto paths=QFileDialog::getOpenFileNames(&dialog,db?"Install databases":"Send files",{},db?"Palm (*.prc *.pdb)":"All files (*)");
         if (!paths.isEmpty()) table.add(paths);
     });
-    auto* saveFiles=button(actions,"Save as…",[&]{
+    auto saveTo=[&](QString dest){
         const auto selection=table.selectionModel()->selectedRows();
         require(!selection.isEmpty(),"Choose files to save.");
-        const bool single=selection.size()==1;
+        const bool single=selection.size()==1 && dest.isEmpty();
         QList<Entry> items;
         QStringList paths;
         QSet<QString> used;
@@ -269,7 +366,7 @@ void show(QWidget* parent,std::shared_ptr<Channel> channel,QString base,QString 
             paths[0]=QFileDialog::getSaveFileName(&dialog,"Save a copy",paths.first());
             if (paths.first().isEmpty()) return;
         } else {
-            auto dest=QFileDialog::getExistingDirectory(&dialog,"Save copies in");
+            if (dest.isEmpty()) dest=QFileDialog::getExistingDirectory(&dialog,"Save copies in");
             if (dest.isEmpty()) return;
             for (auto& file:paths) {
                 file=QDir(dest).filePath(file);
@@ -282,10 +379,62 @@ void show(QWidget* parent,std::shared_ptr<Channel> channel,QString base,QString 
             run([&](Store& s){download(s,dir,items.at(i),paths.at(i),single,db?Progress{}:transfer.progress());},true);
             log.appendPlainText("Saved "+paths.at(i));
         }
+    };
+    auto* saveFiles=button(actions,"Save as…",[&]{saveTo({});});
+    auto openLocal=[&](QString folder) {
+        if (folder.isEmpty()) return;
+        localView.clearSelection();
+        localView.setRootIndex(localFiles.setRootPath(folder));
+        localPath.setText(folder);
+        computer.show();
+    };
+    button(navigation,"Computer folder…",[&]{
+        openLocal(QFileDialog::getExistingDirectory(&dialog,"Choose computer folder",localPath.text()));
     });
-    QObject::connect(&table,&QTableWidget::itemSelectionChanged,&dialog,[&]{
-        saveFiles->setText(table.selectionModel()->selectedRows().size()>1?"Save copies…":"Save as…");
+    QObject::connect(&localView,&QListView::doubleClicked,&dialog,[&](const QModelIndex& index) {
+        if (localFiles.isDir(index)) openLocal(localFiles.filePath(index));
     });
+    QPushButton fromDevice("Copy to computer →"), toDevice("← Send to handheld"), closeLocal("Hide computer folder");
+    computerLayout.addWidget(&fromDevice);
+    computerLayout.addWidget(&toDevice);
+    computerLayout.addWidget(&closeLocal);
+    QObject::connect(&closeLocal,&QPushButton::clicked,&computer,&QGroupBox::hide);
+    QObject::connect(&fromDevice,&QPushButton::clicked,&dialog,[&]{
+        try {
+            require(QFileInfo(localPath.text()).canonicalFilePath()==localPath.text(),"Choose the computer folder again.");
+            saveTo(localPath.text());
+        } catch (const std::exception& e) { log.appendPlainText(QString::fromUtf8(e.what())); }
+    });
+    QObject::connect(&toDevice,&QPushButton::clicked,&dialog,[&]{
+        QStringList paths;
+        for (const auto& index:localView.selectionModel()->selectedIndexes()) {
+            if (localFiles.isDir(index)) {
+                log.appendPlainText("Choose files only.");
+                return;
+            }
+            paths<<localFiles.filePath(index);
+        }
+        if (paths.isEmpty()) log.appendPlainText("Select files on the computer.");
+        else table.add(paths);
+    });
+    auto updateSelection=[&]{
+        const auto selectedRows=table.selectionModel()->selectedRows();
+        bool downloadable=!selectedRows.isEmpty(), known=true;
+        qint64 total=0;
+        for (const auto& index:selectedRows) {
+            const auto entry=entryAt(index.row());
+            if (entry.folder) downloadable=false;
+            else if (entry.size<0) known=false;
+            else total+=entry.size;
+        }
+        selection.setText(QString("%1 items · %2 selected").arg(table.rowCount()).arg(selectedRows.size())+
+                          (downloadable && known ? " · "+QLocale().formattedDataSize(total) : QString{}));
+        saveFiles->setText(selectedRows.size()>1?"Save copies…":"Save as…");
+        saveFiles->setEnabled(downloadable);
+        fromDevice.setEnabled(downloadable);
+
+    };
+    QObject::connect(&table,&QTableWidget::itemSelectionChanged,&dialog,updateSelection);
     bool enabling=false;
     auto* enable=button(actions,"Enable edits…",[&]{
         if (QMessageBox::question(&dialog,"Rename and delete",
@@ -345,6 +494,27 @@ void show(QWidget* parent,std::shared_ptr<Channel> channel,QString base,QString 
         refresh();
     });
 
+    // A shortcut in the computer pane must never act on the handheld selection.
+    const auto bind=[&](QPushButton* button,QKeySequence keys) {
+        auto* shortcut=new QShortcut(keys,&table);
+        shortcut->setContext(Qt::WidgetWithChildrenShortcut);
+        QObject::connect(shortcut,&QShortcut::activated,button,&QPushButton::click);
+        button->setProperty("tableShortcut",keys.toString(QKeySequence::NativeText));
+    };
+    bind(saveFiles,QKeySequence::Save);
+    bind(rename,QKeySequence("F2"));
+    bind(remove,QKeySequence::Delete);
+    bind(create,QKeySequence("Ctrl+Shift+N"));
+    table.setContextMenuPolicy(Qt::CustomContextMenu);
+    QObject::connect(&table,&QWidget::customContextMenuRequested,&dialog,[&](QPoint at){
+        QMenu menu(&table);
+        for (auto* b : {saveFiles,sendFiles,backup,create,enable,rename,remove}) {
+            auto* action=menu.addAction(b->text(),b,&QPushButton::click);
+            action->setEnabled(b->isEnabled());
+            action->setShortcut(QKeySequence(b->property("tableShortcut").toString(),QKeySequence::NativeText));
+        }
+        menu.exec(table.viewport()->mapToGlobal(at));
+    });
     const auto config=base+"/Folders.json";
     QJsonArray pairs;
     QFile file(config);
@@ -373,7 +543,7 @@ void show(QWidget* parent,std::shared_ptr<Channel> channel,QString base,QString 
         pairs=next;
         populate();
     };
-    auto* add=button(folders,"Pair this folder…",[&]{
+    auto* add=button(folders,"Set up folder sync…",[&]{
         auto pc=QFileDialog::getExistingDirectory(&dialog,"Computer folder");
         if (pc.isEmpty()) return;
         pc=QFileInfo(pc).canonicalFilePath();
@@ -418,7 +588,7 @@ void show(QWidget* parent,std::shared_ptr<Channel> channel,QString base,QString 
         const QStringList values{"both","get","put","off"};
         mode.addItems({"Both ways","To computer","To handheld","Off"});
         mode.setCurrentIndex(values.indexOf(pair["mode"].toString()));
-        QCheckBox deletes("Copy file deletions");
+        QCheckBox deletes("Sync file deletions");
         deletes.setChecked(pair["deletes"].toBool());
         fields.addRow("Direction",&mode);
         fields.addRow(&deletes);
@@ -438,7 +608,7 @@ void show(QWidget* parent,std::shared_ptr<Channel> channel,QString base,QString 
         save(next);
         choice.setCurrentIndex(index);
     });
-    auto* syncNow=button(folders,"Sync pair",[&]{
+    auto* syncNow=button(folders,"Sync folders",[&]{
         int index=choice.currentIndex();
         require(index>=0,"Choose a folder pair.");
         auto pair=pairs[index].toObject();
@@ -446,14 +616,7 @@ void show(QWidget* parent,std::shared_ptr<Channel> channel,QString base,QString 
         if (pair["mode"]=="off") return;
         FolderPreview plan;
         run([&](Store& s){report=sync(s,pair,base,&plan);});
-        if (!plan.changes.empty()) {
-            QMessageBox question(QMessageBox::Question,"Preview folder changes",
-                QString("Apply these changes? Remove %1 of %2 linked files (%3%).").arg(plan.removed).arg(plan.linked)
-                .arg(plan.linked ? 100LL*plan.removed/plan.linked : 0),QMessageBox::Yes|QMessageBox::Cancel,&dialog);
-            question.setDefaultButton(QMessageBox::Cancel);
-            question.setDetailedText(report);
-            if (question.exec()!=QMessageBox::Yes) return;
-        }
+        if (!plan.changes.empty() && !approveFolders(&dialog,plan)) return;
         run([&](Store& s){report=sync(s,pair,base,nullptr,&plan);});
         log.appendPlainText(report);
         refresh();
@@ -475,10 +638,19 @@ void show(QWidget* parent,std::shared_ptr<Channel> channel,QString base,QString 
         qint64 free=-1;
         for (auto* b:{backup,enable,sendFiles,create,rename,remove,add,syncNow}) b->setEnabled(false);
         table.setAcceptDrops(false);
+        toDevice.setEnabled(false);
         back->setEnabled(!past.isEmpty());
         forward->setEnabled(!future.isEmpty());
         up->setEnabled(!dir.isEmpty());
-        path.setText(dir+"/");
+        capacity.clear();
+        updateSelection();
+        QStringList crumbs;
+        const auto levels=dir.split('/',Qt::SkipEmptyParts);
+        for (int i=0;i<=levels.size();++i) {
+            const QString part=i ? levels.at(i-1).toHtmlEscaped() : QString("Root");
+            crumbs << (i==levels.size() ? part : QString("<a href='%1'>%2</a>").arg(i).arg(part));
+        }
+        path.setText(crumbs.join("  ›  "));
         markedStore=volumes.currentIndex();
         try {
             run([&](Store& s){
@@ -493,7 +665,8 @@ void show(QWidget* parent,std::shared_ptr<Channel> channel,QString base,QString 
                 }
             });
         } catch (const std::exception& e) { log.appendPlainText(QString::fromUtf8(e.what())); return; }
-        path.setText(dir+"/   "+(locked?"Read-only   ":"")+(free<0?"Free space unknown":QLocale().formattedDataSize(free)+" free"));
+        capacity.setText((locked?"Read-only   ":"")+(free<0?"Free space unknown":QLocale().formattedDataSize(free)+" free"));
+        pairPanel.setVisible(!db);
         backup->setEnabled(!db);
         enable->setEnabled(!editing && !db && !locked);
         rename->setEnabled(editing);
@@ -501,6 +674,8 @@ void show(QWidget* parent,std::shared_ptr<Channel> channel,QString base,QString 
         for (auto* b:{create,syncNow}) b->setEnabled(!db && !locked);
         add->setEnabled(!dir.isEmpty() && !locked && !db);
         sendFiles->setEnabled(!locked);
+        toDevice.setEnabled(!locked);
+        toDevice.setText(db?"← Install databases":"← Send to handheld");
         table.setAcceptDrops(!locked);
         sendFiles->setText(db?"Install…":"Send…");
         table.setRowCount(rows.size());
@@ -508,6 +683,7 @@ void show(QWidget* parent,std::shared_ptr<Channel> channel,QString base,QString 
         for (int i=0;i<rows.size();++i) {
             const auto& e=rows[i];
             auto* nameCell=new QTableWidgetItem(e.name+(e.folder?"/":""));
+            nameCell->setIcon(table.style()->standardIcon(e.folder?QStyle::SP_DirIcon:QStyle::SP_FileIcon));
             nameCell->setData(Qt::UserRole,i);
             table.setItem(i,0,nameCell);
             auto* bytes=new QTableWidgetItem;
@@ -518,6 +694,7 @@ void show(QWidget* parent,std::shared_ptr<Channel> channel,QString base,QString 
             table.setItem(i,4,new QTableWidgetItem(e.description));
         }
         table.setSortingEnabled(true);
+        updateSelection();
     };
     table.horizontalHeader()->setSortIndicator(0,Qt::AscendingOrder);
     table.add=[&](QStringList paths){
@@ -572,9 +749,9 @@ void show(QWidget* parent,std::shared_ptr<Channel> channel,QString base,QString 
     release();
 }
 }
-void restoreDialog(QWidget* parent,QString root) {
+void restoreDialog(QWidget* parent,QString root,QString selectedFolder) {
     try {
-        const auto manifest=QFileDialog::getOpenFileName(parent,"Open folder backup",root+"/Storage","Backup (manifest.json)");
+        const auto manifest=selectedFolder.isEmpty() ? QFileDialog::getOpenFileName(parent,"Open folder backup",root+"/Storage","Backup (manifest.json)") : selectedFolder+"/manifest.json";
         if (manifest.isEmpty()) return;
         const auto folder=QFileInfo(manifest).canonicalPath();
         require(QFileInfo(manifest).fileName()=="manifest.json" && !folder.isEmpty(),"Choose manifest.json.");

@@ -10,13 +10,13 @@ For Windows, Mac and Microsoft 365 test builds see [Desktop hosts](desktop-hosts
 
 Start with a test address book or calendar.
 
-1. Choose a profile in **Personal data**, then open **Desktop PIM** in **Sync sources**.
+1. Choose a profile in **Personal data**, then open **Organiser accounts** in **Accounts & sync**.
 2. Pick the kind of records under **Records**, and where they sync under **Choose a source**.
-3. Click **Load collections**, select a collection and click **Use source**.
+3. Click **Test and load collections**, select a collection and click **Save source**.
 4. Click **Preview desktop sync…** to see each record that will change and why others are skipped. For a conflict, compare both versions and pick what to keep under **Choice**.
 5. Click **Sync desktop changes** when you're ready.
 
-<img src="img/desktop-preview.png" alt="The desktop sync preview, with a contact changed in both places and five other changes" width="640">
+<img src="img/accounts.png" alt="Organiser accounts before adding a desktop source" width="640">
 
 To include a handheld, choose [Sync everything](connect.md#sync-everything) in **Devices**. It checks your desktop sources before and after the handheld sync.
 
@@ -24,7 +24,7 @@ To include a handheld, choose [Sync everything](connect.md#sync-everything) in *
 
 Choose the profile and kind of record, check **Current source** and click **Reconnect saved source…**. For DAV, enter your password again if asked. For Google, sign in to the same account. Frondly checks the saved collection and opens a preview if there are changes. This keeps the links to records you've already synced.
 
-If you lose the connection, wait for the service to come back and reconnect. If you were using **Sync everything**, you can also choose **Retry unfinished sync**. Use **Load collections** and **Use source** when you want to change collections.
+If you lose the connection, wait for the service to come back and reconnect. If you were using **Sync everything**, you can also choose **Retry unfinished sync**. Use **Test and load collections** and **Save source** when you want to change collections.
 
 ## Deletions
 
@@ -42,7 +42,7 @@ Palm limits apply when you sync that handheld. See [Record details](record-detai
 
 ## Evolution or GNOME
 
-Choose **Evolution and GNOME** for local collections stored in Evolution Data Server on this computer. Click **Load collections** for each kind of record. Check that you chose the same address book, calendar, task list or memo list you use in Evolution or GNOME.
+Choose **Evolution and GNOME** for local collections stored in Evolution Data Server on this computer. Click **Test and load collections** for each kind of record. Check that you chose the same address book, calendar, task list or memo list you use in Evolution or GNOME.
 
 If a collection disappears, check that it is still enabled in Evolution. Once you can open it there, reconnect the saved source in Frondly. For a remote calendar or address book, use DAV instead.
 
@@ -52,7 +52,7 @@ If a collection disappears, check that it is still enabled in Evolution. Once yo
 ## Thunderbird or Kontact
 
 1. In Thunderbird or Kontact, open the properties of the address book or calendar you want to sync. Copy its CardDAV or CalDAV URL. For an account with several collections, you can also use the DAV address from the server.
-2. In Frondly, choose **CardDAV and CalDAV**. Enter the URL and username separately. Click **Load collections** and enter the password when asked. Frondly keeps it until you close the app or reconnect.
+2. In Frondly, choose **CardDAV and CalDAV**. Enter the URL and username separately. Click **Test and load collections** and enter the password when asked. Frondly keeps it until you close the app or reconnect.
 3. Choose the same collection in both apps. If two names match, check the address beside each name. A read-only collection can send records to Frondly.
 4. Make a test contact or appointment in the desktop app. Wait for it to reach the server. Run **Sync everything**, check the handheld, then edit the record there. Sync again and refresh the desktop app. You should see one copy with your edit.
 
@@ -72,7 +72,7 @@ You need your own Google Cloud project for this. [Google's desktop OAuth setup](
 
 1. Enable the People API for contacts, or the Calendar API for events.
 2. Create a **Desktop app** OAuth client and download its JSON file. If the consent screen is in testing, add your account as a test user.
-3. In Frondly, choose **Google** and click **Load collections**.
+3. In Frondly, choose **Google** and click **Test and load collections**.
 4. Select the JSON file and sign in with your browser.
 
 Frondly doesn't save the sign-in, so do it again when it expires or you restart Frondly.

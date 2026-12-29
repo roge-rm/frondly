@@ -10,6 +10,11 @@
 #include <QLockFile>
 #include <QCryptographicHash>
 #include <QSettings>
+#include <QScrollArea>
+#include <QShortcut>
+#include <QProgressBar>
+#include <QStyle>
+#include <QComboBox>
 
 #include <QApplication>
 #include <QCheckBox>
@@ -59,7 +64,7 @@ constexpr int slowConnectionMs = 10000;
 QString syncResult(const frondSync::SyncStatus& status, const QString& leftOut) {
     const auto message = QString::fromStdString(status.message);
     return leftOut.isEmpty() || status.state != frondSync::SyncStatus::State::done ? message
-        : QObject::tr("Partly synced. %1").arg(leftOut);
+        : QObject::tr("Partly synced.\n%1").arg(leftOut);
 }
 
 class ProfileWindow : public SyncWindow {
@@ -67,7 +72,17 @@ class ProfileWindow : public SyncWindow {
     explicit ProfileWindow(QWidget* parent = nullptr) : SyncWindow(parent) {
         setWindowFlags(Qt::Widget);
         // The page or dialog around it has its own margins.
-        const auto* tabs = findChild<QTabWidget*>();
+        auto* tabs = findChild<QTabWidget*>();
+        // Hidden sections should not push the active controls below the window.
+        const auto fit = [tabs](int current) {
+            for (int i = 0; i < tabs->count(); ++i) {
+                const auto policy = i == current ? QSizePolicy::Preferred : QSizePolicy::Ignored;
+                tabs->widget(i)->setSizePolicy(policy, policy);
+            }
+            tabs->updateGeometry();
+        };
+        connect(tabs, &QTabWidget::currentChanged, this, fit);
+        fit(tabs->currentIndex());
         for (int i = 0; i < tabs->count(); ++i)
             if (auto* page = tabs->widget(i)->layout()) page->setContentsMargins(0, 0, 0, 0);
         findChild<QWidget*>("syncProfileBar")->layout()->setContentsMargins(0, 0, 0, 0);
@@ -176,7 +191,9 @@ void AppWindow::updateRunControls(const SavedDevice& device) {
         remove->setEnabled(false);
         deviceList->setEnabled(false);
         rulesButton->setEnabled(false);
-        for (auto* button : {connectDevice, withPrivate, rescue, schedule}) button->hide();
+        deviceMenu->setEnabled(false);
+        connectDevice->hide();
+        rescue->hide();
     }
 }
 
@@ -304,7 +321,7 @@ void AppWindow::finishRun(const QString& problem) {
     navigation->setEnabled(true);
     profiles->refresh();
     updateSources();
-    showResult((totals + QStringList{problem.isEmpty() ? tr("Sync finished.") : problem}).join('\n'), problem);
+    showResult((totals + QStringList{problem.isEmpty() ? tr("Sync finished.") : problem}).join('\n'), problem, problem.isEmpty());
     showDevice();
 }
 
@@ -320,7 +337,7 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     layout->setSpacing(0);
     auto* sidebar = new QFrame;
     sidebar->setObjectName("appSidebar");  // Qt's file dialog has a "sidebar" too
-    sidebar->setFixedWidth(164);
+    sidebar->setFixedWidth(190);
     auto* side = new QVBoxLayout(sidebar);
     side->setContentsMargins(12, 24, 12, 16);
 
@@ -328,8 +345,14 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     navigation->setObjectName("navigation");
     navigation->setFrameShape(QFrame::NoFrame);
     navigation->setAccessibleName(tr("Navigation"));
-    navigation->addItems({tr("Devices"), tr("Personal data"), tr("Sync sources")});
+    navigation->addItems({tr("Devices"), tr("Personal data"), tr("Accounts & sync"), tr("Backups & recovery"), tr("Settings")});
     for (int i = 0; i < navigation->count(); ++i) navigation->item(i)->setSizeHint(QSize(0, 37));
+    for (int i=0; i<navigation->count(); ++i) {
+        auto* key = new QShortcut(QKeySequence(QString("Ctrl+%1").arg(i+1)), this);
+        connect(key,&QShortcut::activated,this,[this,i] {
+            if (navigation->isEnabled()) navigation->setCurrentRow(i);
+        });
+    }
     side->addWidget(navigation, 1);
     layout->addWidget(sidebar);
 
@@ -382,16 +405,26 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     details->setSpacing(10);
     deviceName = label({}, "deviceTitle");
     deviceDetails = label({}, "muted");
-    details->addWidget(deviceName);
+    auto* heading = new QHBoxLayout;
+    heading->addWidget(deviceName,1);
+    deviceMenu = new QToolButton;
+    deviceMenu->setObjectName("menuButton");
+    deviceMenu->setText(tr("Device settings"));
+    deviceMenu->setPopupMode(QToolButton::InstantPopup);
+    auto* settings = new QMenu(deviceMenu);
+    deviceMenu->setMenu(settings);
+    heading->addWidget(deviceMenu);
+    details->addLayout(heading);
     details->addWidget(deviceDetails);
     auto* actions = new QHBoxLayout;
     connectDevice = new QPushButton;
     theme::setMainAction(connectDevice);
     disconnect = new QPushButton(tr("Disconnect"));
     actions->addWidget(connectDevice);
-    withPrivate = new QPushButton(tr("Include private…"));
-    actions->addWidget(withPrivate);
-    connect(withPrivate, &QPushButton::clicked, this, [this] {
+    syncAll = new QPushButton(tr("Sync everything"));
+    actions->addWidget(syncAll);
+    withPrivate = settings->addAction(tr("Sync private records…"));
+    connect(withPrivate, &QAction::triggered, this, [this] {
         const auto* device = selectedDevice();
         if (!device) return;
         const auto expected = expectedHandheld(library, root, *device);
@@ -406,19 +439,15 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     });
     rescue = new QPushButton(tr("Connect read-only…"));
     actions->addWidget(rescue);
-    schedule = new QPushButton(tr("Backups…"));
-    actions->addWidget(schedule);
-    connect(schedule, &QPushButton::clicked, this, [this] {
+    schedule = settings->addAction(tr("Automatic backups…"));
+    connect(schedule, &QAction::triggered, this, [this] {
         if (const auto* device = selectedDevice()) BackupPolicy::configure(this, root, device->id);
     });
     actions->addWidget(disconnect);
     actions->addStretch();
-    edit = new QPushButton(tr("Edit…"));
-    edit->setAccessibleName(tr("Edit device"));
-    remove = new QPushButton(tr("Remove…"));
-    remove->setAccessibleName(tr("Remove device"));
-    actions->addWidget(edit);
-    actions->addWidget(remove);
+    settings->addSeparator();
+    edit = settings->addAction(tr("Edit device…"));
+    remove = settings->addAction(tr("Remove device…"));
     details->addLayout(actions);
 
     deviceTabs = new QTabBar;
@@ -436,10 +465,21 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     // It can hold a command to copy.
     deviceStatus->setTextInteractionFlags(Qt::TextSelectableByMouse);
     lastSync = label({}, "muted");
+    linkState = label({}, "muted");
+    auto* stateRow = new QHBoxLayout;
+    stateRow->addWidget(linkState);
+    stateRow->addStretch();
+    stateRow->addWidget(lastSync);
+    overviewLayout->addLayout(stateRow);
+    outcome = label({}, "resultHeading");
+    overviewLayout->addWidget(outcome);
     overviewLayout->addWidget(deviceStatus);
-    overviewLayout->addWidget(lastSync);
+    transferProgress = new QProgressBar;
+    transferProgress->setAccessibleName(tr("Handheld sync progress"));
+    transferProgress->hide();
+    overviewLayout->addWidget(transferProgress);
     rulesButton = new QPushButton(tr("Sync rules and history…"));
-    overviewLayout->addWidget(rulesButton,0,Qt::AlignLeft);
+
     connect(rulesButton,&QPushButton::clicked,this,[this] {
         if (const auto* device = selectedDevice()) configureRules(this,library,root,*device);
         profiles->refresh();
@@ -448,15 +488,14 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
         showRulePreview(this,connection,id,text,choices);
     });
     journal = std::make_unique<QSettings>(root + "/SyncProgress.ini", QSettings::IniFormat);
-    syncAll = new QPushButton(tr("Sync everything"));
     retrySync = new QPushButton(tr("Retry unfinished sync"));
     auto* row = new QHBoxLayout;
-    row->addWidget(syncAll);
+    row->addWidget(rulesButton);
     row->addWidget(retrySync);
     row->addStretch();
     overviewLayout->addLayout(row);
-    previewAll = new QCheckBox(tr("Preview changes when syncing everything"));
-    automatic = new QCheckBox(tr("Sync everything when I connect or listen for HotSync"));
+    previewAll = new QCheckBox(tr("Preview changes before syncing everything"));
+    automatic = new QCheckBox(tr("Sync everything when I connect"));
     overviewLayout->addWidget(previewAll);
     overviewLayout->addWidget(automatic);
     connect(syncAll, &QPushButton::clicked, this, [this] { syncEverything(false); });
@@ -472,7 +511,7 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     fileLayout->setContentsMargins(0, 6, 0, 0);
     filesInfo = label({}, "muted");
     fileLayout->addWidget(filesInfo);
-    browseFiles = new QPushButton(tr("Connect to browse storage…"));
+    browseFiles = new QPushButton(tr("Browse handheld…"));
     fileLayout->addWidget(browseFiles, 0, Qt::AlignLeft);
     connect(browseFiles, &QPushButton::clicked, this, [this] { startConnection(true, {}, {}, true); });
     openFolder = new QPushButton(tr("Open sync folder…"));
@@ -483,10 +522,17 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     auto* tools = new ProfileWindow;
     deviceTools = tools;
     tools->hideProfileBar();
+    tools->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Ignored);
+    tools->setMinimumHeight(240);
     devicePanels->addWidget(deviceTools);
     deviceDetail->addWidget(current);
     homeLayout->addWidget(deviceDetail, 5);
-    pages->addWidget(home);
+    const auto addPage = [this](QWidget* page) {
+        auto* scroll = static_cast<QScrollArea*>(theme::scrollable(page));
+        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        pages->addWidget(scroll);
+    };
+    addPage(home);
 
     auto* personal = card();
     auto* personalLayout = new QVBoxLayout(personal);
@@ -509,7 +555,7 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     const auto apps = tr("Apps");
     const auto log = tr("Sync log");
     profileMenu->addAction(tr("Browse dated backups…"), this, [this] { browseBackup(); });
-    profileMenu->addAction(tr("Open Pocket PC note…"), this, [this] {
+    openNote = profileMenu->addAction(tr("Open Pocket PC note…"), this, [this] {
         const auto info = library.FindProfile(profiles->selectedProfileId());
         if (!info) return;
         const auto folder = QString::fromStdString(library.ProfilePath(*info))+"/Note originals";
@@ -524,6 +570,7 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
         }
         QMessageBox::warning(this,tr("Pocket PC note"),tr("Cannot read the note. The size limit is 16 MiB."));
     });
+    openNote->setObjectName("openPocketNote");
     profileMenu->addAction(tr("Recover a folder backup…"), this, [this] { storage::restoreDialog(this,root); });
     profileMenu->addAction(backups, this, [this, backups] { showProfileTool(1, backups); });
     profileMenu->addAction(apps, this, [this, apps] { showProfileTool(2, apps); });
@@ -540,7 +587,29 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     data->setMainAction("recordNew");
     profiles = data;
     personalLayout->addWidget(profiles, 1);
-    pages->addWidget(personal);
+    noProfile = new QWidget;
+    auto* none = new QVBoxLayout(noProfile);
+    none->addStretch();
+    none->addWidget(label(tr("No profiles yet"),"deviceTitle"));
+    auto* create = new QPushButton(tr("Create profile…"));
+    theme::setMainAction(create);
+    none->addWidget(create,0,Qt::AlignLeft);
+    auto* import = new QPushButton(tr("Import profile…"));
+    none->addWidget(import,0,Qt::AlignLeft);
+    none->addStretch();
+    personalLayout->addWidget(noProfile,1);
+    auto* newProfile = data->findChild<QPushButton*>("profileNew");
+    newProfile->setText(tr("New profile…"));
+    connect(create,&QPushButton::clicked,newProfile,&QPushButton::click);
+    connect(import,&QPushButton::clicked,this,&AppWindow::importProfile);
+    auto* manage = profileMenu->addMenu(tr("Manage profile"));
+    for (auto name : {"profileRename","profileDelete"}) {
+        auto* button = data->findChild<QPushButton*>(name);
+        button->hide();
+        auto* action = manage->addAction(button->text(),button,&QPushButton::click);
+        connect(manage,&QMenu::aboutToShow,this,[button,action]{ action->setEnabled(button->isEnabled()); });
+    }
+    addPage(personal);
     profiles->refresh();
     std::string error;
     if (!library.Open(root.toStdString(), error))
@@ -561,12 +630,13 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     auto* sourcePages = new QStackedWidget;
     sourceLayout->addWidget(sourcePages);
     sources = new frondly::pim::SourcesPage;
+    sources->chooseProfile = [this] { navigation->setCurrentRow(personalPage); };
     sources->recordsChanged = [this] { profiles->refresh(); };
     const auto addSource = [=](QWidget* page, const QString& name) {
         sourcePages->addWidget(theme::scrollable(page));
         sourceTabs->addTab(name);
     };
-    addSource(sources, tr("Desktop PIM"));
+    addSource(sources, tr("Organiser accounts"));
     if (oneNote::available()) {
         oneNotePage = new OneNotePage;
         addSource(oneNotePage, tr("OneNote"));
@@ -580,6 +650,8 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     }
     connect(sourceTabs, &QTabBar::currentChanged, sourcePages, &QStackedWidget::setCurrentIndex);
     pages->addWidget(sourceCard);
+    addPage(makeBackupPage());
+    addPage(makeSettingsPage());
 
     partnership = new QMessageBox(QMessageBox::Question, tr("ActiveSync partnership"),
         tr("Set up a partnership with this handheld?"), QMessageBox::Yes | QMessageBox::No, this);
@@ -625,6 +697,7 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     connect(&connection, &DeviceConnection::statusChanged, this, &AppWindow::updateStatus);
     connect(&connection, &DeviceConnection::linkIsKept, this, [this] {
         linkWasKept = true;
+        linkState->setText(tr("Connected"));
         rememberSync();
         profiles->refresh();
         showDevice();
@@ -654,7 +727,7 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
             const auto text = connection.passwordCancelled() ? tr("Cancelled") : synced ? syncResult(status, connection.leftOut())
                 : disconnecting ? tr("Disconnected") : tr("The handheld disconnected.");
             const bool cancelled = disconnecting || connection.passwordCancelled();
-            showResult(text, done ? connection.leftOut() : cancelled ? QString{} : text);
+            showResult(text, done ? connection.leftOut() : cancelled ? QString{} : text, done && !connection.passwordCancelled());
         }
         if (std::exchange(linkWasKept, false) && !disconnecting) {
             const auto lost = tr("The handheld disconnected.");
@@ -663,6 +736,7 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
         showDevice();
         // The sources can't be read while the profile is syncing.
         updateSources();
+        if (navigation->currentRow() == backupsPage) refreshBackups();
         // A Disconnect still waiting for OneNote ends with its link. Closing the window keeps it set.
         if (!stopping) disconnecting = false;
         if (run && !stopping) {
@@ -693,8 +767,8 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     });
     connect(add, &QPushButton::clicked, this, [this] { editDevice(false); });
     connect(first, &QPushButton::clicked, this, [this] { editDevice(false); });
-    connect(edit, &QPushButton::clicked, this, [this] { editDevice(true); });
-    connect(remove, &QPushButton::clicked, this, &AppWindow::removeDevice);
+    connect(edit, &QAction::triggered, this, [this] { editDevice(true); });
+    connect(remove, &QAction::triggered, this, &AppWindow::removeDevice);
     connect(connectDevice, &QPushButton::clicked, this, [this] {
         if (automatic->isChecked()) syncEverything(false);
         else if (!run) startConnection(false);
@@ -730,6 +804,10 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
             connect(&connection, &DeviceConnection::stopped, &folder, &QDialog::reject);
             if (folder.exec() == QDialog::Accepted) parent = folder.selectedFiles().value(0);
         }
+        if (!parent.isEmpty()) {
+            auto folders = journal->value("backupLocations").toStringList();
+            if (!folders.contains(parent)) journal->setValue("backupLocations", folders << parent);
+        }
         connection.answerRescue(id, parent);
     });
     connect(disconnect, &QPushButton::clicked, this, [this] {
@@ -763,7 +841,8 @@ void AppWindow::showPage(int page) {
     pages->setCurrentIndex(page);
     if (page == devicesPage) showDevice();
     else deviceTools->selectProfile(0);
-    if (page == sourcesPage) updateSources();
+    if (page == sourcesPage || page == personalPage) updateSources();
+    if (page == backupsPage) refreshBackups();
     updateNotice();
 }
 
@@ -773,13 +852,22 @@ int AppWindow::deviceTabIndex(DeviceTab tab) const {
     return -1;
 }
 
-void AppWindow::showResult(const QString& text, const QString& problem) {
+void AppWindow::showResult(const QString& text, const QString& problem, bool success) {
     const auto* device = selectedDevice();
     if (!device) return;
     result = text;
     resultDevice = device->id;
     unseenProblem = problem;
     deviceStatus->setText(text);
+    deviceStatus->setVisible(!text.isEmpty());
+    const bool partial = text.contains(tr("Partly synced."));
+    outcome->setText(partial ? tr("Partly synced") : !problem.isEmpty() ? tr("Needs attention") :
+                     success ? tr("Completed") : QString());
+    outcome->setProperty("state", partial ? "partial" : !problem.isEmpty() ? "error" : "ok");
+    outcome->style()->unpolish(outcome);
+    outcome->style()->polish(outcome);
+    outcome->setVisible(!outcome->text().isEmpty());
+    transferProgress->hide();
     updateNotice();
 }
 
@@ -853,6 +941,8 @@ void AppWindow::showProfileTool(int section, const QString& heading) {
     auto* layout = new QVBoxLayout(&dialog);
     auto* tools = new ProfileWindow(&dialog);
     tools->hideProfileBar();
+    tools->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Ignored);
+    tools->setMinimumHeight(240);
     tools->setMainAction("installQueue");
     tools->machineNames = windowsMobileNames();
     tools->refresh();
@@ -978,6 +1068,9 @@ void AppWindow::updateSources() {
     const auto profile = library.FindProfile(name.toStdString());
     const auto id = profile ? profile->id : 0;
     const bool paused = id && portable::paused(root, id);
+    noProfile->setVisible(!id);
+    profiles->setVisible(id != 0);
+    openNote->setEnabled(id != 0);
     exportAction->setEnabled(id != 0);
     reviewAction->setVisible(paused);
     if (paused) {
@@ -1004,7 +1097,7 @@ void AppWindow::refreshDeviceLabels() {
             : journal->value(runKey(device) + "pending").toBool() ? tr("Sync pending")
             : device.lastSync.isValid() ? tr("Last sync %1").arg(QLocale().toString(device.lastSync.toLocalTime().date(), QLocale::ShortFormat))
             : tr("Never synced");
-        deviceList->item(row)->setText(tr("%1\n%2\n%3").arg(device.name, !device.profileId ? tr("Read-only") : profile.isEmpty() ? tr("Profile needed") : profile, state));
+        deviceList->item(row)->setText(tr("%1\n%2\n%3").arg(device.name, !device.profileId ? tr("Read-only") : profile.isEmpty() ? tr("Profile needed") : tr("Profile %1").arg(profile), state));
     }
 }
 
@@ -1069,8 +1162,10 @@ void AppWindow::showDevice() {
         : !DeviceConnection::usesPocketPcCable(device->mode) ? device->peer
         : device->serialPort.isEmpty() ? QString{} : tr("port %1").arg(device->serialPort);
     const auto kind = deviceConnectionName(device->mode);
-    deviceDetails->setText(tr("%1  ·  %2").arg(device->mode == Mode::palmUsb || address.isEmpty() ? kind : tr("%1 (%2)").arg(kind, address),
-                            !device->profileId ? tr("Read-only") : profile.isEmpty() ? tr("Profile needed") : profile));
+    const auto family = DeviceConnection::legacy(device->mode) ? tr("Pocket PC 2003") :
+        DeviceConnection::usesActiveSync(device->mode) ? tr("Windows Mobile") : tr("Palm OS");
+    deviceDetails->setText(family + "  ·  " + tr("%1  ·  %2").arg(device->mode == Mode::palmUsb || address.isEmpty() ? kind : tr("%1 (%2)").arg(kind, address),
+                            !device->profileId ? tr("Read-only") : profile.isEmpty() ? tr("Profile needed") : tr("Profile %1").arg(profile)));
     lastSync->setText(device->lastSync.isValid()
         ? tr("Last sync %1").arg(QLocale().toString(device->lastSync.toLocalTime(), QLocale::ShortFormat))
         : tr("Never synced"));
@@ -1083,12 +1178,16 @@ void AppWindow::showDevice() {
     connectDevice->setEnabled(!profile.isEmpty());
     disconnect->setVisible(connected);
     disconnect->setEnabled(true);
+    deviceMenu->setEnabled(!connected);
+    linkState->setText(connected ? (connection.kept() ? tr("Connected") : tr("Connection open")) : tr("Disconnected"));
+    if (!connected) transferProgress->hide();
     edit->setEnabled(!connected);
     remove->setEnabled(!connected);
     updateRunControls(*device);
-    if (device->id != resultDevice) result.clear();
+    if (device->id != resultDevice) { result.clear(); outcome->hide(); }
     if (!connected)
-        deviceStatus->setText(!result.isEmpty() ? result : profile.isEmpty() && device->profileId ? tr("Choose a profile in Edit device.") : tr("Disconnected"));
+        deviceStatus->setText(!result.isEmpty() ? result : profile.isEmpty() && device->profileId ? tr("Choose a profile in Edit device.") : QString());
+    deviceStatus->setVisible(!deviceStatus->text().isEmpty());
     if (navigation->currentRow() == devicesPage) showDeviceTab(deviceTabs->currentIndex());
     else updateNotice();
 }
@@ -1104,6 +1203,7 @@ void AppWindow::editDevice(bool existing) {
     devices = std::move(*updated);
     profiles->refresh();
     refreshDevices(result->id);
+    if (!existing && result->testReadOnly) startConnection(true);
 }
 
 void AppWindow::removeDevice() {
@@ -1178,6 +1278,7 @@ void AppWindow::endConnection() {
     // A Pocket PC on a USB cable takes a few seconds to hang up. The rest follows in stopped.
     if (connection.hangsUp()) {
         disconnect->setEnabled(false);
+        deviceStatus->show();
         deviceStatus->setText(tr("Disconnecting…"));
         return connection.requestStop();
     }
@@ -1214,7 +1315,7 @@ void AppWindow::updateStatus(const QString& text) {
             shownSyncCount = status.syncs;
             const bool cancelled = connection.passwordCancelled();
             const auto text = cancelled ? tr("Cancelled") : syncResult(status, connection.leftOut());
-            showResult(text, cancelled ? QString{} : status.state == State::failed ? text : connection.leftOut());
+            showResult(text, cancelled ? QString{} : status.state == State::failed ? text : connection.leftOut(), !cancelled && status.state == State::done);
             // A cradle or cable stays open after a sync, so an open Backups or Sync log needs the new entries.
             if (navigation->currentRow() == devicesPage) showDeviceTab(deviceTabs->currentIndex());
         }
@@ -1251,6 +1352,13 @@ void AppWindow::updateStatus(const QString& text) {
     } else {
         message = tr("Press HotSync on the handheld");
     }
+    const bool measurable = !ended && status.state == State::syncing && status.total > 0;
+    transferProgress->setVisible(measurable);
+    if (measurable) {
+        transferProgress->setRange(0,1000);
+        transferProgress->setValue(int(1000.0 * status.done / status.total));
+    }
+    deviceStatus->setVisible(!message.isEmpty());
     if (deviceStatus->text() != message) deviceStatus->setText(message);
 }
 
@@ -1350,6 +1458,7 @@ void AppWindow::buildUnlockMessage() {
     unlockMessage->installEventFilter(this);
     connect(unlockMessage, &QDialog::finished, this, [this] {
         disconnect->setEnabled(false);
+        deviceStatus->show();
         deviceStatus->setText(tr("Disconnecting…"));
         connection.cancelUnlock();
     });

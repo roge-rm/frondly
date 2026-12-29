@@ -8,7 +8,7 @@ These are tabs on the handheld's page in **Devices**. They can't be used while t
 
 ## Browse storage
 
-1. On **Devices**, pick a handheld with a profile. Open **Files** and click **Connect to browse storage…**.
+1. On **Devices**, pick a handheld with a profile. Open **Files** and click **Browse handheld…**.
 2. Start HotSync on a Palm, or connect your Pocket PC or Windows Mobile handheld. Check the handheld name before opening its files.
 3. Choose the storage and double-click a folder to open it. On Windows Mobile and Pocket PC, look for the card in the top folder.
 4. Use **Back**, **Forward** and **Up** to change folders. Click a heading to sort the list.
@@ -26,22 +26,26 @@ For a Palm, choose **Internal databases** to save databases or install new ones.
 
 Palm cards need VFS over HotSync. Windows Mobile doesn't report free space or file times through the current connection. Frondly checks the copy before renaming it. Stopping an upload or losing the connection can leave a file called `frondly-….part`. Check it and the recovery copies before removing it.
 
+Choose **Computer folder…** to see the two folders together. Select files on one side and choose **Copy to computer**, **Send to handheld** or **Install databases**. Click a folder in the path to go back to it.
+
 ## Sync folders
 
-1. Open the handheld folder in **Files**, **Connect to browse storage…**. Use a separate folder from `Frond Sync`.
-2. Click **Pair this folder…** and choose a folder on your computer.
+1. Open the handheld folder in **Files**, **Browse handheld…**. Use a separate folder from `Frond Sync`.
+2. Click **Set up folder sync…** and choose a folder on your computer.
 3. Choose **All files**, **Photos**, **Recordings** or **Music** and a direction. To skip names, enter patterns separated by semicolons, for example `*.bak;Cache`.
-4. Select the pair and click **Sync pair**. Repeat for other folders. Pairs run when you click this button.
+4. Select the pair and click **Sync folders**. Repeat for other folders. Pairs run when you click this button.
 
 To keep a dated copy before applying changes, choose **Rules…** and tick **Back up the whole handheld folder before applying changes**. This includes subfolders and files excluded from sync. If the backup fails, the pair stops. Keep the card in place throughout.
 
-Subfolders are included. Click **Rules…** to change the direction or turn a pair off. **Copy file deletions** starts off. Turn it on to remove the other copy of a previously synced file if that copy hasn't changed. Check **Show Details** before accepting. Removed files have a recovery copy. Empty folders stay. If both copies changed, the window lists both recovery paths. Compare the files and put the version you want on both sides.
+Subfolders are included. Click **Rules…** to change the direction or turn a pair off. **Sync file deletions** starts off. Turn it on to remove the other copy of a previously synced file if that copy hasn't changed. Check **Show Details** before accepting. Removed files have a recovery copy. Empty folders stay. If both copies changed, the window lists both recovery paths. Compare the files and put the version you want on both sides.
 
 Keep `frondly-folder.id` in both folders. If a card is missing or the file doesn't match, the pair stops. A cloned card with the same marker looks like the original. **Forget pair…** leaves the files in place. To reuse the folders after forgetting a pair, remove the two marker files.
 
 Files can exceed 16 MiB. The upper limit is 4 GiB less one byte, and the handheld may have a lower limit. Windows Mobile accepts Unicode names. Palm card names need to fit in Latin-1. Avoid names that differ only by case.
 
 ## Install apps
+
+Use the filter in **Apps** to see queued, sent or installed, or failed items. **Sent** means the CAB reached the handheld. Check the installer there. For a failed transfer, check the handheld first, then select the row and click **Retry…**. If the destination wasn't recorded, add the installer again for the right device.
 
 1. Open **Apps** and click **Queue files…**.
 2. Pick a Palm PRC or PDB, a Windows Mobile CAB, or an installer or archive with those inside.
@@ -72,6 +76,8 @@ Some Palm installers also add a conduit, a small program that syncs their own da
 ## Copy files to Windows Mobile
 
 Open **Files** and click **Open sync folder…**. From then on, that folder syncs with the `Frond Sync` folder in the handheld's documents folder, usually `My Documents`. **Files** shows its full name after the first sync.
+
+Keep the combined set of files within 1,024 entries. If the exchange would overflow either folder, Frondly stops the exchange. For larger folders, use **Browse handheld…** to copy selected files.
 
 - File names can only use plain ASCII characters that Windows allows, and files can be up to 16 MB.
 - Subfolders are skipped.

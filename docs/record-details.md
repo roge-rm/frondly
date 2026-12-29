@@ -8,7 +8,7 @@ For an overnight event, enter the end date as well as both times. For a one-day 
 
 ## Private records
 
-An ordinary connection leaves private profile records off the handheld. To include them, connect once to identify the handheld, disconnect, then choose **Include private…** for that device. This applies until you disconnect, including further HotSyncs on the same connection. A replacement handheld needs its own connection. Two handhelds with identical identifiers can be hard to tell apart.
+An ordinary connection leaves private profile records off the handheld. To include them, connect once to identify the handheld, disconnect, then choose **Device settings**, **Sync private records…** for that device. This applies until you disconnect, including further HotSyncs on the same connection. A replacement handheld needs its own connection. Two handhelds with identical identifiers can be hard to tell apart.
 
 A handheld can display a private contact as an ordinary contact. Pocket PC and Windows Mobile private memos stay here. Desktop services skip private and archived records. Marking something private doesn't erase earlier copies. A backup or an exported profile can contain private data.
 

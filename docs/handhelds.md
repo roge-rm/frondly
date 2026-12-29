@@ -18,7 +18,7 @@ These results include earlier Linux builds and read-only checks on the current d
 
 ## Browsing a connected handheld
 
-In **Devices**, choose the handheld, open **Files** and click **Connect to browse storage…**. Start HotSync on a Palm. Its internal databases and any cards available through VFS appear separately. On Pocket PC and Windows Mobile, look for the card in the top folder.
+In **Devices**, choose the handheld, open **Files** and click **Browse handheld…**. Start HotSync on a Palm. Its internal databases and any cards available through VFS appear separately. On Pocket PC and Windows Mobile, look for the card in the top folder.
 
 The [storage browser](files-and-apps.md#browse-storage) read the top folder and all 1,314 entries in the Windows folder on a real rx5915 over USB. A small system file copied back and verified. This checked the file operations only. Navigation and multiple selection were tested with simulated storage. Card access still needs hardware checks.
 

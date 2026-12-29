@@ -1,4 +1,10 @@
-#include "../PreviewColumns.h"
+#include "FieldComparison.h"
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QSettings>
+#include <QLocale>
+#include <QButtonGroup>
+#include <QRadioButton>
 #include "PimSourcesPage.h"
 
 #include <QCheckBox>
@@ -67,7 +73,7 @@ QString providerName(const QString& id) {
     if (id == "dav") return tr("CardDAV and CalDAV");
     if (id == "graph") return tr("Microsoft 365");
     if (id == "google") return tr("Google");
-    return tr("Frondly local profile");
+    return id == "local" ? tr("Frondly local profile") : tr("Unknown source");
 }
 
 std::unique_ptr<Provider> makeProvider(const QString& id, const QJsonObject& settings, const QString& secret, PimKind kind) {
@@ -167,7 +173,29 @@ SourcesPage::SourcesPage(QWidget* parent) : QWidget(parent) {
     profileLabel = label({}, this);
     profileLabel->setObjectName("muted");
     layout->addWidget(profileLabel);
-    auto* form = new QFormLayout;
+    profileButton = new QPushButton(tr("Choose or create a profile…"), this);
+    connect(profileButton, &QPushButton::clicked, this, [this] { if (chooseProfile) chooseProfile(); });
+    layout->addWidget(profileButton, 0, Qt::AlignLeft);
+    settingsPane = new QWidget(this);
+    layout->addWidget(settingsPane);
+    layout->addStretch();
+    layout = new QVBoxLayout(settingsPane);
+    layout->setContentsMargins(0, 0, 0, 0);
+    accounts = new QTableWidget(4, 5);
+    accounts->setObjectName("pimAccounts");
+    accounts->setAccessibleName(tr("Accounts by record type"));
+    accounts->setHorizontalHeaderLabels({tr("Records"), tr("Account"), tr("Collection"), tr("Last sync"), tr("Status")});
+    accounts->verticalHeader()->hide();
+    accounts->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    for (int col : {0, 3, 4}) accounts->horizontalHeader()->setSectionResizeMode(col, QHeaderView::ResizeToContents);
+    accounts->setSelectionBehavior(QAbstractItemView::SelectRows);
+    accounts->setSelectionMode(QAbstractItemView::SingleSelection);
+    accounts->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    accounts->setWordWrap(false);
+    accounts->setFixedHeight(accounts->horizontalHeader()->sizeHint().height() +
+        4 * accounts->verticalHeader()->defaultSectionSize() + 2 * accounts->frameWidth() + 4);
+    layout->addWidget(accounts);
+    form = new QFormLayout;
     form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
     kindBox = new QComboBox(this);
     kindBox->setObjectName("pimKind");
@@ -175,7 +203,10 @@ SourcesPage::SourcesPage(QWidget* parent) : QWidget(parent) {
     kindBox->addItem(tr("Calendar"), static_cast<int>(PimKind::calendar));
     kindBox->addItem(tr("Tasks"), static_cast<int>(PimKind::tasks));
     kindBox->addItem(tr("Memos"), static_cast<int>(PimKind::memos));
-    form->addRow(tr("Records"), kindBox);
+    kindBox->hide();
+    connect(accounts, &QTableWidget::currentCellChanged, this, [this](int row) {
+        if (row >= 0) kindBox->setCurrentIndex(row);
+    });
     selectedLabel = label({}, this);
     // Long names wrap over the full width.
     auto selectedPolicy = selectedLabel->sizePolicy();
@@ -222,14 +253,15 @@ SourcesPage::SourcesPage(QWidget* parent) : QWidget(parent) {
     collectionBox->setObjectName("pimCollection");
     collectionBox->setAccessibleName(tr("Collection"));
     collections->addWidget(collectionBox, 1);
-    findButton = new QPushButton(tr("Load collections"), this);
+    findButton = new QPushButton(tr("Test and load collections"), this);
     collections->addWidget(findButton);
-    auto* collectionRow = new QWidget(this);
+    collectionRow = new QWidget(this);
     collections->setContentsMargins(0, 0, 0, 0);
     collectionRow->setLayout(collections);
     form->addRow(tr("Collection"), collectionRow);
+    findButton->setToolTip(tr("Test the connection and list available collections"));
     layout->addLayout(form);
-    selectButton = new QPushButton(tr("Use source"), this);
+    selectButton = new QPushButton(tr("Save source"), this);
     auto* selection = new QHBoxLayout;
     selection->addWidget(selectButton);
     reconnectButton = new QPushButton(tr("Reconnect saved source…"), this);
@@ -305,11 +337,73 @@ void SourcesPage::setProfile(const Profile& selected, const QString& name) {
     refresh();
 }
 
+static QString syncTimeKey(const Profile& profile, const Source& source) {
+    const QStringList parts{profile.root, QString::number(profile.id), QString::number(int(source.collection.kind)),
+                            source.provider, source.account, source.collection.id};
+    return "desktopSync/" + QCryptographicHash::hash(parts.join(QChar::Null).toUtf8(), QCryptographicHash::Sha256).toHex();
+}
+
+void SourcesPage::recordSync(const Profile& selected, const Source& source, bool complete) {
+    const auto key = syncTimeKey(selected, source);
+    if (complete) {
+        sourceProblems.remove(key);
+        QSettings().setValue(key, QDateTime::currentDateTimeUtc());
+    } else {
+        sourceProblems.insert(key, tr("Check sync"));
+    }
+    if (selected.id == profile.id && selected.root == profile.root) updateAccounts();
+}
+
+void SourcesPage::updateAccounts() {
+    const QSignalBlocker block(accounts);
+    accounts->clearContents();
+    if (!profile.id) return;
+    QSettings settings;
+    for (int row = 0; row < kindBox->count(); ++row) {
+        const auto kind = static_cast<PimKind>(kindBox->itemData(row).toInt());
+        std::optional<Source> source;
+        const auto result = readSource(profile, kind, source);
+        QStringList cells{kindBox->itemText(row), providerName("local"), "—", "—", tr("Local")};
+        if (result.status != Status::ok) {
+            cells[1].clear();
+            cells[4] = tr("Unavailable");
+        } else if (source) {
+            const auto user = source->settings.value("username").toString();
+            cells[1] = providerName(source->provider);
+            const auto host = QUrl(source->settings.value("endpoint").toString()).host();
+            if (!host.isEmpty()) cells[1] = user.isEmpty() ? host : user + " @ " + host;
+            cells[2] = source->collection.label;
+            auto last = settings.value(syncTimeKey(profile, *source)).toDateTime();
+            if (last.isValid()) cells[3] = QLocale().toString(last.toLocalTime(), QLocale::ShortFormat);
+            cells[4] = source->collection.writable ? tr("Configured") : tr("Read-only");
+            const bool cloudKind = kind == PimKind::contacts || kind == PimKind::calendar;
+            bool supported = providerBox->findData(source->provider) >= 0;
+            if (source->provider == "graph") supported = cloudKind;
+#ifdef FRONDLY_PIM_GOOGLE
+            if (source->provider == "google") supported = cloudKind;
+#endif
+#ifdef Q_OS_MACOS
+            if (source->provider == "apple") supported = cloudKind;
+#endif
+            if (!supported) cells[4] = tr("Unavailable");
+            else if (const auto problem = sourceProblems.value(syncTimeKey(profile, *source)); !problem.isEmpty())
+                cells[4] = problem;
+        }
+        for (int c = 0; c < cells.size(); ++c) {
+            auto* cell = new QTableWidgetItem(cells.at(c));
+            cell->setToolTip(cells.at(c).toHtmlEscaped());
+            accounts->setItem(row, c, cell);
+        }
+    }
+    accounts->setCurrentCell(kindBox->currentIndex(), 0);
+}
+
 void SourcesPage::refresh() {
     activeSource.reset();
     discovered = {};
     collectionBox->clear();
     statusLabel->clear();
+    updateAccounts();
     const QSignalBlocker blockProvider(providerBox);
     const QSignalBlocker blockEndpoint(endpointBox);
     const QSignalBlocker blockUsername(usernameBox);
@@ -362,6 +456,14 @@ void SourcesPage::refreshControls() {
     const bool ready = idle && sourceRead;
     const bool local = id == "local";
     const bool dav = id == "dav";
+    settingsPane->setVisible(profile.id > 0);
+    profileButton->setVisible(!profile.id);
+    accounts->setEnabled(idle);
+    form->setRowVisible(collectionRow, !local);
+    form->setRowVisible(selectedLabel, activeSource.has_value() || !sourceRead);
+    selectButton->setVisible(!local || activeSource.has_value());
+    previewButton->setVisible(activeSource.has_value());
+    deletionsBox->setVisible(activeSource.has_value());
     endpointLabel->setVisible(dav);
     endpointBox->setVisible(dav);
     usernameLabel->setVisible(dav);
@@ -492,15 +594,16 @@ void SourcesPage::discover() {
     const auto auth = credentials(provider, settings, currentKind());
     if (!auth) return;
     const auto profileId = profile.id;
+    const auto root = profile.root;
     const auto requestedKind = currentKind();
     const auto result = std::make_shared<Discovery>();
     auto* thread = QThread::create([auth, result] {
         auto client = makeProvider(auth->provider, auth->settings, auth->secret, auth->kind);
         result->error = client ? client->collections(result->account, result->collections) : unavailable();
     });
-    connect(thread, &QThread::finished, this, [this, result, auth, profileId, requestedKind] {
+    connect(thread, &QThread::finished, this, [this, result, auth, profileId, root, requestedKind] {
         if (result->error.status == Status::unauthorized) forget(*auth);
-        if (profile.id != profileId || currentKind() != requestedKind) return;
+        if (profile.id != profileId || profile.root != root || currentKind() != requestedKind) return;
         discovered = *result;
         discoveredWith = *auth;
         discoveredWith.secret.clear();
@@ -519,7 +622,13 @@ void SourcesPage::discover() {
             collectionBox->addItem(item.writable ? label : tr("%1 (read-only)").arg(label), index);
             if (activeSource && item.id == activeSource->collection.id) collectionBox->setCurrentIndex(collectionBox->count() - 1);
         }
-        showStatus(collectionBox->count() ? QString{} : tr("No collections of this type were found."));
+        QStringList kinds;
+        for (const auto& item : discovered.collections) {
+            const auto name = kindBox->itemText(kindBox->findData(int(item.kind)));
+            if (!name.isEmpty() && !kinds.contains(name)) kinds.append(name);
+        }
+        showStatus(collectionBox->count() ? tr("Connection verified. Collections found for %1.").arg(kinds.join(", "))
+                                          : tr("No collections of this type were found."));
     });
     setBusy(thread, tr("Loading collections…"));
 }
@@ -553,8 +662,16 @@ void SourcesPage::preview() {
     connect(thread, &QThread::finished, this, [this, selected, result, error, source, auth, deletions] {
         if (error->status == Status::unauthorized) forget(*auth);
         if (closing || profile.id != selected.id || profile.root != selected.root) return;
-        if (error->status != Status::ok) report(*error);
-        else showPreview(*result, source, *auth, deletions);
+        if (error->status != Status::ok) {
+            sourceProblems.insert(syncTimeKey(selected, source), error->status == Status::unauthorized ?
+                tr("Sign in again") : tr("Check sync"));
+            updateAccounts();
+            report(*error);
+        } else {
+            sourceProblems.remove(syncTimeKey(selected, source));
+            updateAccounts();
+            showPreview(*result, source, *auth, deletions);
+        }
     });
 }
 
@@ -564,15 +681,29 @@ void SourcesPage::showPreview(const Preview& changes, const Source& source, cons
     if (!changes.hasChanges() && items.isEmpty()) return;
     Choices choices;
     bool allowLargeDeletion = false;
-    if (confirm(changes, choices, allowLargeDeletion)) apply(changes, source, auth, deletions, choices, allowLargeDeletion);
+    if (confirm(source, changes, choices, allowLargeDeletion)) apply(changes, source, auth, deletions, choices, allowLargeDeletion);
 }
 
-bool SourcesPage::confirm(const Preview& changes, Choices& choices, bool& allowLargeDeletion) {
+bool SourcesPage::confirm(const Source& source, const Preview& changes, Choices& choices, bool& allowLargeDeletion) {
     const auto items = changes.conflicts + changes.items;
     QDialog dialog(this);
     dialog.setWindowTitle(tr("Preview desktop sync"));
     auto* layout = new QVBoxLayout(&dialog);
+    const auto title = providerName(source.provider) + " · " + source.collection.label;
+    layout->addWidget(label(title, &dialog));
     layout->addWidget(label(summary(changes), &dialog));
+    auto* pending = label({}, &dialog);
+    layout->addWidget(pending);
+    auto* filters = new QHBoxLayout;
+    auto* group = new QButtonGroup(&dialog);
+    for (auto name : {tr("All"), tr("Additions"), tr("Changes"), tr("Deletions"), tr("Conflicts"), tr("Skipped")}) {
+        auto* filter = new QRadioButton(name, &dialog);
+        group->addButton(filter, group->buttons().size());
+        filters->addWidget(filter);
+    }
+    group->button(0)->setChecked(true);
+    filters->addStretch();
+    layout->addLayout(filters);
     auto* removes = label(tr("This sync will remove records."), &dialog);
     removes->setObjectName("warning");
     layout->addWidget(removes);
@@ -589,7 +720,7 @@ bool SourcesPage::confirm(const Preview& changes, Choices& choices, bool& allowL
     records->header()->setSectionResizeMode(1, QHeaderView::Stretch);
     records->setColumnWidth(0, 170);
     records->setColumnWidth(2, 265);
-    records->setMinimumWidth(755);
+    records->setMinimumWidth(520);
     layout->addWidget(records, 3);
 
     const auto fromOther = addOtherSource(changes);
@@ -625,6 +756,11 @@ bool SourcesPage::confirm(const Preview& changes, Choices& choices, bool& allowL
             if (chosen == choices.cend()) continue;
             for (const auto& option : item.options) deletes |= option.choice == *chosen && option.deletes;
         }
+        int outstanding = 0;
+        for (const auto& item : changes.conflicts)
+            if (!choices.contains(item.key)) ++outstanding;
+        pending->setVisible(outstanding > 0);
+        pending->setText(tr("Unresolved conflicts: %1").arg(outstanding));
         removes->setVisible(deletes);
         sync->setEnabled(changes.hasChanges() || !choices.isEmpty());
     };
@@ -665,19 +801,33 @@ bool SourcesPage::confirm(const Preview& changes, Choices& choices, bool& allowL
         update();
     });
 
-    auto* columns = new QHBoxLayout;
-    auto* local = previewColumn(columns, tr("Frondly"));
-    auto* external = previewColumn(columns, tr("Desktop"));
-    connect(records, &QTreeWidget::currentItemChanged, &dialog, [&items, records, local, external](QTreeWidgetItem* row) {
-        if (!row) return;
+    auto* differences = fieldComparison(&dialog, tr("Frondly"), title, {}, {});
+    differences->horizontalHeaderItem(2)->setToolTip(title.toHtmlEscaped());
+    connect(records, &QTreeWidget::currentItemChanged, &dialog, [&items, records, differences](QTreeWidgetItem* row) {
+        if (!row) return compareFields(differences, {}, {});
         const auto& item = items.at(records->indexOfTopLevelItem(row));
-        local->setPlainText(item.local);
-        external->setPlainText(item.external);
+        compareFields(differences, item.local, item.external);
+    });
+    connect(group, &QButtonGroup::idClicked, &dialog, [&, records, addAll](int filter) {
+        QTreeWidgetItem* first = nullptr;
+        using A = Item::Action;
+        for (int i = 0; i < items.size(); ++i) {
+            const auto action = items[i].action;
+            const int category = action == A::addDesktop || action == A::addLocal ? 1 :
+                action == A::changeDesktop || action == A::changeLocal || action == A::link ? 2 :
+                action == A::deleteDesktop || action == A::deleteLocal ? 3 : action == A::conflict ? 4 : 5;
+            auto* row = records->topLevelItem(i);
+            row->setHidden(filter && filter != category);
+            if (!first && !row->isHidden()) first = row;
+        }
+        records->setCurrentItem(first);
+        addAll->setVisible(!filter && fromOther.size() > 1);
+        sync->setText(filter ? tr("Sync all desktop changes") : tr("Sync desktop changes"));
     });
     records->setCurrentItem(records->topLevelItem(0));
-    layout->addLayout(columns, 2);
+    layout->addWidget(differences, 2);
     layout->addWidget(buttons);
-    dialog.resize(780, 520);
+    dialog.resize(850, 610);
     if (previewReady) previewReady();
     return dialog.exec() == QDialog::Accepted;
 }
@@ -693,7 +843,8 @@ void SourcesPage::apply(const Preview& changes, const Source& source, const Cred
         *error = client ? applySync(selected, source, *client, deletions, ticket, *result, choices, allowLargeDeletion)
                         : unavailable();
     });
-    connect(thread, &QThread::finished, this, [this, selected, result, error, auth] {
+    connect(thread, &QThread::finished, this, [this, selected, result, error, auth, source] {
+        recordSync(selected, source, error->status == Status::ok && result->skipped.isEmpty() && !result->kept);
         if (error->status == Status::unauthorized) forget(auth);
         if (result->completed && recordsChanged) recordsChanged();
         if (profile.id != selected.id || profile.root != selected.root) return;
@@ -735,8 +886,10 @@ void SourcesPage::syncKind(PimKind kind, const QString& stamp, bool before, bool
             return done({name, 0, 0, tr("Stopped.")});
         if (error->status != Status::ok) return done({name, 0, 0, error->message.isEmpty() ? tr("Could not read the source.") : error->message});
         const int skipped = changes->skipped;
-        if (!changes->hasChanges() && changes->conflicts.isEmpty())
+        if (!changes->hasChanges() && changes->conflicts.isEmpty()) {
+            recordSync(selected, source, !skipped);
             return done({name, 0, skipped, {}});
+        }
         if (!before && (changes->toFrondly || !changes->conflicts.isEmpty() ||
                         std::any_of(changes->items.begin(), changes->items.end(), [](const Item& item) {
                             return item.action == Item::Action::deleteLocal;
@@ -745,7 +898,7 @@ void SourcesPage::syncKind(PimKind kind, const QString& stamp, bool before, bool
         Choices choices;
         bool large = false;
         const bool review = previewFirst || changes->deletions || !changes->conflicts.isEmpty();
-        if (review && !confirm(*changes, choices, large))
+        if (review && !confirm(source, *changes, choices, large))
             return done({name, 0, skipped, tr("Preview cancelled.")});
         for (const auto& item : changes->conflicts)
             if (!choices.contains(item.key)) return done({name, 0, skipped, tr("Choose what to keep first.")});
@@ -762,6 +915,7 @@ void SourcesPage::syncKind(PimKind kind, const QString& stamp, bool before, bool
             QString problem;
             if (error->status != Status::ok) problem = error->message.isEmpty() ? tr("Could not sync the source.") : error->message;
             else if (outcome->kept || !outcome->skipped.isEmpty()) problem = tr("Some changes are still waiting.");
+            recordSync(selected, source, !skipped && problem.isEmpty());
             done({name, outcome->completed, skipped + outcome->kept + outcome->skipped.size(), problem});
         });
     });

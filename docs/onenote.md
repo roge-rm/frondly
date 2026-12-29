@@ -21,12 +21,12 @@ Open OneNote and make a local notebook with a section for your notes. If it does
 
 ## Use a connected handheld
 
-1. Open **OneNote** in **Sync sources**. Set **Sync with** to **Connected handheld** and select the **Wine prefix** with OneNote.
+1. Open **OneNote** in **Accounts & sync**. Set **Sync with** to **Connected handheld** and select the **OneNote Wine folder** with OneNote.
 2. Open a local notebook in OneNote. In Frondly, click **Load sections** and choose a section.
 3. Connect the handheld in **Devices**. The connection stays open after its sync.
 4. Go back to **OneNote** and click **Sync notes**.
 
-<img src="img/onenote.png" alt="The OneNote page set to the connected handheld, with a notebook section chosen" width="640">
+<img src="img/onenote.png" alt="Choosing a OneNote section for a connected handheld" width="640">
 
 Click **Disconnect** in **Devices** when you're done. If a OneNote sync is running, Frondly finishes the current note first. Click it again to disconnect right away.
 
@@ -34,7 +34,7 @@ Click **Disconnect** in **Devices** when you're done. If a OneNote sync is runni
 
 1. Start Frond with ActiveSync and `--rapi-listen unix:/path/to/private/frond-rapi.sock`. The socket has to be in a folder only you can use.
 2. Open ActiveSync in Windows Mobile and let it connect.
-3. Open **OneNote** in **Sync sources**. Set **Sync with** to **Frond emulator**, enter the socket's path and select the **Wine prefix** with OneNote.
+3. Open **OneNote** in **Accounts & sync**. Set **Sync with** to **Frond emulator**, enter the socket's path and select the **OneNote Wine folder** with OneNote.
 4. Open a local notebook in OneNote. In Frondly, click **Load sections**, choose a section and click **Sync notes**.
 
 ## Edit and sync again

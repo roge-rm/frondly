@@ -4,7 +4,9 @@
 
 [Read-only backup](#make-a-read-only-backup) · [Back up before syncing](#back-up-before-syncing) · [Palm with a USB cable](#palm-with-a-usb-cable) · [Palm with a serial cradle](#palm-with-a-serial-cradle) · [Palm over a network](#palm-over-a-network) · [Infrared via Pollen](#infrared-via-pollen) · [Windows Mobile](#windows-mobile) · [Pocket PC 2003](#pocket-pc-2003) · [Allow port 990 on Linux](#allow-port-990-on-linux) · [When Frondly asks something](#when-frondly-asks-something) · [Move your profiles](#move-your-profiles)
 
-Add the handheld with **Add device…** on the **Devices** page. **Edit…** changes its settings later.
+Add the handheld with **Add device…** on the **Devices** page. Choose the handheld family, connection and profile, then check the details. Tick **Connect read-only after saving** to try the connection. To change it later, open **Device settings**, **Edit device…**.
+
+Use Ctrl+1 through Ctrl+5 to switch pages. **Settings** lists the shortcuts, opens the sync folder and lets you choose **Follow system**, **Light** or **Dark**.
 
 For tested models and connection limits, see [Handheld compatibility](handhelds.md). For private records, overnight events and device limits, see [Record details](record-details.md).
 
@@ -19,7 +21,7 @@ On a Palm, Frondly saves internal databases as PDB and PRC files. It skips datab
 
 On Pocket PC and Windows Mobile, Frondly copies documents and accessible files under Application Data. It keeps the original PWI notes and saves readable text for supported notes. Free space is unknown. On Windows Mobile, Frondly also tries to save the raw Outlook file `pim.vol` if the device allows it. A file copied while Outlook is running may be inconsistent. Read-only backup never starts Outlook sync. Expansion cards are outside this backup.
 
-To sync later, use **Edit…** to choose a profile, then connect normally. The backup stays separate. Queued installs and changes still apply on a normal sync.
+To sync later, use **Device settings**, **Edit device…** to choose a profile, then connect normally. The backup stays separate. Queued installs and changes still apply on a normal sync.
 
 ## Palm with a USB cable
 
@@ -29,7 +31,7 @@ This only works on Linux. I've tested it with a Palm TX, and read-only backups w
 2. Click **Listen for HotSync**.
 3. Plug in the Palm and start HotSync on it, or press the button on its USB cradle.
 
-Frondly keeps waiting for the next HotSync until you click **Disconnect**. If you use more than one Palm, start HotSync on one, click **Refresh ports** in **Edit…** and save its **USB port**. Use the same socket next time. With **Any**, Frondly waits until only one Palm is connected.
+Frondly keeps waiting for the next HotSync until you click **Disconnect**. If you use more than one Palm, start HotSync on one, click **Refresh ports** in **Device settings**, **Edit device…** and save its **USB port**. Use the same socket next time. With **Any**, Frondly waits until only one Palm is connected.
 
 ### Allow the port on Linux
 
@@ -183,7 +185,7 @@ frondly --activesync-port 19990
 
 ## Back up before syncing
 
-On **Devices**, choose a handheld with a profile and click **Backups…**. Choose a private folder outside the profiles. Set how many syncs or days to wait between copies. If you set both, whichever comes first applies. Set the sync count to 1 for every sync.
+On **Devices**, choose a handheld with a profile and click **Device settings**, **Automatic backups…**. Choose a private folder outside the profiles. Set how many syncs or days to wait between copies. If you set both, whichever comes first applies. Set the sync count to 1 for every sync.
 
 The first sync makes a backup. A required backup that fails or skips an item stops the sync before writes. Check **Inventory.txt** in the folder ending in `.partial`. After fixing the problem, connect again. Some Palm databases refuse backups. If you turn off both intervals, sync can proceed without a new copy.
 
@@ -195,7 +197,7 @@ Set how many copies to keep or when old copies should be removed. Check the list
 
 ## Browse and recover a dated backup
 
-Choose **Personal data**, **Profile tools**, **Browse dated backups…**. Open the folder containing `Inventory.json`. Search by name or text. Private records are visible. A finished partial backup lists what was skipped. You can browse it and compare it with another copy.
+Choose **Backups & recovery**. Select a dated copy and click **Browse and recover…** or **Recover files…** for a folder copy. If the copy is missing, choose **Open backup…** and select its folder. The list shows the status saved with each copy. Open it to check its contents. Search by name or text. Private records are visible. A finished partial backup lists what was skipped. You can browse it and compare it with another copy.
 
 Choose **Compare date…** to see what would change if the first copy replaced the second. **Target only** means the item is missing from the first copy. **Replace** means the saved contents differ. The comparison uses database names, record IDs and file paths. Different handhelds can use the same IDs for unrelated records.
 
@@ -254,7 +256,7 @@ Select a handheld in **Devices** and click **Sync rules and history…** while d
 - **Both ways** copies changes from either side.
 - **Handheld to computer** and **Computer to handheld** copy changes in one direction. If the other copy changed too, both stay where they are.
 - **Off** skips that part of the sync. Backups and app installs still run. Backups can include data you've turned off.
-- Clear **Copy deletions** to leave the other copy in place. For a typed note in Frond Sync, both the file and memo rules must allow the change.
+- Clear **Sync deletions** to leave the other copy in place. For a typed note in Frond Sync, both the file and memo rules must allow the change.
 
 Frondly uses the old Skip setting for **Off**. A queued one-time replacement doesn't run during an ordinary sync. Use the recovery tools for a replacement.
 
@@ -268,14 +270,14 @@ Frondly asks before removing all linked items, 20 or more, or at least three tha
 
 ### Undo a change
 
-The last 20 completed syncs appear under **Sync history** for this device and profile. Select a computer record and click **Undo selected change on computer**. This can go back to the handheld on the next sync. **Changed since** includes records you've already undone.
+The last 20 completed syncs appear under **History** for this device and profile. Filter by date, record type or action. To undo a change, open **Recovery**, select a computer record and click **Undo selected change on computer**. This can go back to the handheld on the next sync. **Changed since** includes records you've already undone.
 
 Private changes, file transfers, handheld writes and installs have no undo here. Use the recovery copies for files. Check **Apps** for installs and **Sync log** for interrupted runs.
 
 ## Sync everything
 
-1. In **Devices**, choose the handheld. Check that the profile beside its name is the one you use in **Sync sources**.
-2. For a look at each change, tick **Preview changes when syncing everything**.
+1. In **Devices**, choose the handheld. Check that the profile beside its name is the one you use in **Accounts & sync**.
+2. For a look at each change, tick **Preview changes before syncing everything**.
 3. Click **Sync everything**. For a Palm, wait for Frondly to ask you to press HotSync.
 
 Frondly reads the selected desktop sources for contacts, calendar, tasks and memos. It brings changes into the profile, syncs the handheld, then sends handheld edits back to the desktop sources. With no desktop sources selected, it works locally.
@@ -286,7 +288,7 @@ If you changed the same record in three places, choose between Frondly and the d
 
 The usual Frond Sync files and app queue go with the handheld sync. Windows Mobile takes one CAB per connection. Use **Files** for separate folder pairs and **OneNote** for notebooks.
 
-Tick **Sync everything when I connect or listen for HotSync** to use the same steps from **Connect** or **Listen for HotSync**. Leave it off for a handheld-only sync. The setting applies to this device and profile.
+Tick **Sync everything when I connect** to use the same steps from **Connect** or **Listen for HotSync**. Leave it off for a handheld-only sync. The setting applies to this device and profile.
 
 ### If a sync stops
 

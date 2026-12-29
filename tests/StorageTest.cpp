@@ -1,4 +1,6 @@
 #include <QApplication>
+#include <QLabel>
+#include <QFileDialog>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QTableWidget>
@@ -73,6 +75,8 @@ public:
 };
 bool browserWindow(QString base,QString card) {
     QWidget parent;
+    QTemporaryDir destination;
+    if (!destination.isValid()) return false;
     auto browser=window(&parent,base,"device","Test");
     int step=0;
     QTimer driver;
@@ -105,7 +109,25 @@ bool browserWindow(QString base,QString card) {
             if (table->item(0,0)->text()!="song") qFatal("Size sort is not numeric");
             table->selectAll();
             if (table->selectionModel()->selectedRows().size()!=2) qFatal("Batch selection failed");
+            auto* summary=active->findChild<QLabel*>("storageSelection");
+            if (!summary || !summary->text().contains("2 selected") || !summary->text().contains("13")) qFatal("Missing selection total");
             ++step;
+            auto find=[&](const QString& text) -> QPushButton* {
+                for (auto* b:active->findChildren<QPushButton*>()) if (b->text()==text) return b;
+                qFatal("Missing transfer control");
+            };
+            QTimer::singleShot(0,&parent,[&]{
+                auto* pick=qobject_cast<QFileDialog*>(QApplication::activeModalWidget());
+                if (!pick) qFatal("Expected computer folder picker");
+                pick->setDirectory(destination.path());
+                QMetaObject::invokeMethod(pick,"accept",Qt::QueuedConnection);
+            });
+            find("Computer folder…")->click();
+            auto* copy=find("Copy to computer →");
+            if (!copy->isVisible() || !copy->isEnabled()) qFatal("Missing computer pane");
+            copy->click();
+            if (QFileInfo(destination.filePath("song")).size()!=3 || QFileInfo(destination.filePath("Long")).size()!=10)
+                qFatal("Could not copy selected files");
             active->close();
         }
     });
@@ -122,6 +144,11 @@ bool browserWindow(QString base,QString card) {
 
 int main(int argc,char** argv) try {
     qputenv("QT_QPA_PLATFORM","offscreen");
+    QTemporaryDir home;
+    CHECK(home.isValid());
+    qputenv("HOME",QFile::encodeName(home.path()));
+    qputenv("XDG_CONFIG_HOME",QFile::encodeName(home.path()));
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc,argv);
     app.setQuitOnLastWindowClosed(false);
     frondSync::PalmDb db;

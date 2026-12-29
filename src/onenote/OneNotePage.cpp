@@ -52,7 +52,8 @@ OneNotePage::OneNotePage(QWidget* parent) : QWidget(parent) {
     prefixRow->addWidget(prefix);
     browsePrefix = new QPushButton(tr("Browse…"));
     prefixRow->addWidget(browsePrefix);
-    form->addRow(tr("Wine prefix"), prefixRow);
+    form->addRow(tr("OneNote Wine folder"), prefixRow);
+    prefix->setPlaceholderText(tr("Choose the Wine folder containing OneNote"));
     socketRow = new QWidget;
     auto* socketLayout = new QHBoxLayout(socketRow);
     socketLayout->setContentsMargins(0, 0, 0, 0);
@@ -113,6 +114,20 @@ OneNotePage::OneNotePage(QWidget* parent) : QWidget(parent) {
 
     QSettings settings;
     prefix->setText(settings.value("onenote/prefix").toString());
+#ifdef Q_OS_LINUX
+    if (prefix->text().isEmpty() && oneNote::available()) {
+        const auto path = qEnvironmentVariable("WINEPREFIX", QDir::home().filePath(".wine"));
+        for (const auto& programs : {"Program Files", "Program Files (x86)"}) {
+            const QDir office(path + "/drive_c/" + programs + "/Microsoft Office");
+            for (const auto& version : {"Office12", "Office14", "Office15", "Office16", "root/Office16"}) {
+                if (QDir::isAbsolutePath(path) && office.exists(QString(version) + "/ONENOTE.EXE")) {
+                    prefix->setText(path);
+                    break;
+                }
+            }
+        }
+    }
+#endif
     socket->setText(settings.value("onenote/socket").toString());
     // Settings from before there was a choice have only the emulator's socket.
     const auto saved = settings.value("onenote/device", socket->text().isEmpty() ? "handheld" : "emulator").toString();

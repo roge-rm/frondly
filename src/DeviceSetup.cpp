@@ -13,6 +13,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFormLayout>
+#include <QGroupBox>
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -24,6 +25,7 @@
 
 #include <QPushButton>
 #include <QSaveFile>
+#include <QStackedWidget>
 #include <QUrl>
 #include <QRegularExpression>
 #include <QSet>
@@ -323,8 +325,35 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
     dialog.setWindowTitle(existing ? tr("Edit device") : tr("Add device"));
     dialog.setMinimumWidth(470);
     auto* layout = new QVBoxLayout(&dialog);
-    auto* form = new QFormLayout;
-    layout->addLayout(form);
+    auto* pages = new QStackedWidget(&dialog);
+    layout->addWidget(pages);
+    const auto page = [&](const QString& title) {
+        auto* pane = new QWidget;
+        pages->addWidget(pane);
+        auto* fields = new QFormLayout(pane);
+        fields->setRowWrapPolicy(QFormLayout::WrapLongRows);
+        if (!existing) {
+            auto* heading = new QLabel(title);
+            heading->setObjectName("deviceTitle");
+            fields->addRow(heading);
+        }
+        return fields;
+    };
+    auto* identity = page(tr("1 of 4 · Handheld"));
+    auto* form = existing ? identity : page(tr("2 of 4 · Connection"));
+    auto* data = existing ? identity : page(tr("3 of 4 · Personal data"));
+    QLabel* summary = nullptr;
+    QCheckBox* test = nullptr;
+    if (!existing) {
+        auto* ready = page(tr("4 of 4 · Ready"));
+        summary = new QLabel;
+        summary->setTextFormat(Qt::PlainText);
+        summary->setWordWrap(true);
+        test = new QCheckBox(tr("Connect read-only after saving"));
+        test->setObjectName("testReadOnly");
+        ready->addRow(summary);
+        ready->addRow(test);
+    }
 
     auto* family = new QComboBox(&dialog);
     family->setObjectName("deviceFamily");
@@ -335,15 +364,19 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
 #else
     if (existing && DeviceConnection::legacy(existing->mode)) family->addItem(tr("Pocket PC 2003"));
 #endif
-    form->addRow(tr("&Handheld"), family);
+    identity->addRow(tr("&Handheld"), family);
 
     auto* name = new QLineEdit(&dialog);
     name->setObjectName("deviceName");
-    form->addRow(tr("&Device name"), name);
+    identity->addRow(tr("&Device name"), name);
 
     auto* connection = new QComboBox(&dialog);
     connection->setObjectName("deviceConnection");
     form->addRow(tr("&Connection"), connection);
+    auto* details = new QGroupBox(tr("Connection details"));
+    form->addRow(details);
+    form = new QFormLayout(details);
+    form->setRowWrapPolicy(QFormLayout::WrapLongRows);
 
     auto* bridge = new QComboBox(&dialog);
     bridge->setObjectName("pollenTransport");
@@ -369,6 +402,7 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
     portLayout->setContentsMargins(0, 0, 0, 0);
     auto* port = new QComboBox(portRow);
     port->setEditable(true);
+    port->lineEdit()->setPlaceholderText(tr("Choose or enter a serial port"));
     port->setInsertPolicy(QComboBox::NoInsert);
     // It would finish a typed name as the port with its description.
     port->setCompleter(nullptr);
@@ -382,12 +416,13 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
 
     // A port the user picked or saved. The first one in the list is only a suggestion.
     bool portChosen = existing && (existing->mode == Mode::palmSerial || DeviceConnection::infrared(existing->mode)) && !existing->serialPort.isEmpty();
-    const auto fillPorts = [port](const QString& current) {
+    const auto fillPorts = [port,tr](const QString& current) {
 #ifdef FRONDLY_SERIAL
         fillSerialPorts(port, serialPorts(), current);
 #else
         fillSerialPorts(port, {}, current);
 #endif
+        port->lineEdit()->setPlaceholderText(port->count() ? tr("Choose or enter a serial port") : tr("No ports found. Enter a port or refresh."));
     };
     fillPorts(portChosen ? existing->serialPort : QString{});
     QObject::connect(port, &QComboBox::activated, &dialog, [&] { portChosen = true; });
@@ -427,6 +462,9 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
     fillCables(savedCable());
     QObject::connect(refreshCables, &QPushButton::clicked, &dialog, [=] { fillCables(cable->currentData().toString()); });
 
+    auto* cableStatus = new QLabel(&dialog);
+    cableStatus->setObjectName("muted");
+    form->addRow(cableStatus);
     auto* host = new QLineEdit(&dialog);
     host->setObjectName("deviceHost");
     form->addRow(tr("Computer &IPv4 address"), host);
@@ -436,13 +474,16 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
 
     auto* profile = new QComboBox(&dialog);
     profile->setObjectName("deviceProfile");
-    form->addRow(tr("Sync pro&file"), profile);
+    data->addRow(tr("Sync pro&file"), profile);
     auto* newProfile = new QLineEdit(&dialog);
     newProfile->setObjectName("newDeviceProfile");
-    form->addRow(tr("New profile &name"), newProfile);
+    data->addRow(tr("New profile &name"), newProfile);
     auto* memos = new QCheckBox(tr("Send this profile's &memos to the handheld"), &dialog);
     memos->setObjectName("deviceSendMemos");
-    form->addRow(QString{}, memos);
+    data->addRow(QString{}, memos);
+    if (!existing) QObject::connect(name, &QLineEdit::textChanged, &dialog, [newProfile](const QString& text) {
+        if (!newProfile->isModified()) newProfile->setText(text.trimmed());
+    });
 
     auto* errorLabel = new QLabel(&dialog);
     errorLabel->setWordWrap(true);
@@ -514,19 +555,28 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
             if (info && store.Open(library.ProfilePath(*info),problem) &&
                 store.HasDeviceValue("frondly-rules:" + existing->id.toStdString(),"rules")) show = false;
         }
-        form->setRowVisible(memos,show);
+        data->setRowVisible(memos,show);
     };
     const auto updateProfile = [&] {
         showMemoSwitch();
-        form->setRowVisible(newProfile, profile->currentData().toLongLong() == 0);
+        data->setRowVisible(newProfile, profile->currentData().toLongLong() == 0);
         memos->setEnabled(profile->currentData().toLongLong() != noProfile);
         if (!memosChosen) memos->setChecked(suggestMemos());
     };
+    const auto updateCable = [=] {
+        const auto mode = Mode(connection->currentData().toInt());
+        const bool usb = mode == Mode::palmUsb || DeviceConnection::usesPocketPcCable(mode);
+        cableStatus->setText(mode == Mode::palmUsb ? tr("No cable detected. Start HotSync to make the port visible.")
+                                                  : tr("No compatible cable detected."));
+        form->setRowVisible(cableStatus,usb && cable->count()==1);
+    };
+    QObject::connect(refreshCables,&QPushButton::clicked,&dialog,updateCable);
     const auto updateConnection = [=, &cableMode] {
         const auto mode = Mode(connection->currentData().toInt());
         const bool network = mode == Mode::palmNetwork || mode == Mode::activeSync;
         const bool ir = DeviceConnection::infrared(mode);
         const bool tls = bridge->currentData().toBool();
+        details->setTitle(network ? tr("Advanced · Network addresses") : ir ? tr("Pollen") : tr("Connection port"));
         form->setRowVisible(bridge,ir);
         form->setRowVisible(address,ir && tls);
         form->setRowVisible(fingerprint,ir && tls);
@@ -534,9 +584,11 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
         if (usb && mode != cableMode) {
             cableMode = mode;
             fillCables(savedCable());
+            if (!existing && cable->count()==2) cable->setCurrentIndex(1);
         }
         form->setRowVisible(portRow, mode == Mode::palmSerial || (ir && !tls));
         form->setRowVisible(cableRow, usb);
+        updateCable();
         form->setRowVisible(host, network);
         form->setRowVisible(peer, network);
         showMemoSwitch();
@@ -589,7 +641,29 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
     }
 
     std::optional<SavedDevice> result;
-    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+    auto* save = buttons->button(QDialogButtonBox::Save);
+    auto* back = buttons->addButton(tr("Back"), QDialogButtonBox::ActionRole);
+    auto* next = buttons->addButton(tr("Next"), QDialogButtonBox::ActionRole);
+    next->setObjectName("setupNext");
+    back->setObjectName("setupBack");
+    next->setEnabled(save->isEnabled());
+    const auto showPage = [&](int index) {
+        pages->setCurrentIndex(index);
+        const bool finalStep = existing || index == 3;
+        back->setVisible(!existing && index > 0);
+        next->setVisible(!finalStep);
+        save->setVisible(finalStep);
+        (finalStep ? save : next)->setDefault(true);
+        if (save->isEnabled()) errorLabel->hide();
+        if (!existing) {
+            if (!index) name->setFocus();
+            if (index == 1) connection->setFocus();
+            if (index == 2) profile->setFocus();
+        }
+    };
+    QObject::connect(back,&QPushButton::clicked,&dialog,[&]{showPage(pages->currentIndex()-1);});
+    const auto proceed = [&] {
+        const int step = pages->currentIndex();
         SavedDevice device = existing ? *existing : SavedDevice{};
         device.name = name->text().trimmed();
         device.mode = Mode(connection->currentData().toInt());
@@ -597,6 +671,7 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
         device.sendMemos = DeviceConnection::legacy(device.mode) && memos->isChecked();
         device.profileId = profile->currentData().toLongLong();
         if (device.name.isEmpty()) return fail(tr("Enter a handheld name."), name);
+        if (!existing && step == 0) return showPage(1);
         if (DeviceConnection::infrared(device.mode)) {
             device.host.clear();
             device.peer.clear();
@@ -636,6 +711,26 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
             device.host = computer.toString();
             device.peer = handheld.toString();
         }
+        if (!existing && step == 1) return showPage(2);
+        if (!existing && step == 2) {
+            if (!device.profileId && newProfile->text().trimmed().isEmpty()) return fail(tr("Name the new profile."),newProfile);
+            const QString destination = device.profileId == noProfile ? tr("Read-only, no sync profile")
+                : tr("Sync profile: %1").arg(device.profileId ? profile->currentText() : newProfile->text().trimmed());
+            const QString instruction = DeviceConnection::infrared(device.mode)
+                ? tr("Point the handheld at Pollen and start an infrared connection.")
+                : !DeviceConnection::usesActiveSync(device.mode) ? tr("Start HotSync on the Palm when Frondly is listening.")
+                : DeviceConnection::usesPocketPcCable(device.mode) ? tr("Connect the handheld with its USB cable.")
+                : tr("Start ActiveSync on the handheld.");
+            auto route = connection->currentText();
+            if (!device.serialPort.isEmpty()) route += " · " + device.serialPort;
+            else if (!device.host.isEmpty()) {
+                route += " · " + device.host;
+                if (!DeviceConnection::infrared(device.mode)) route += " ↔ " + device.peer;
+            }
+            summary->setText(tr("%1 · %2\n%3\n%4\n\n%5").arg(device.name,family->currentText(),route,destination,instruction));
+            return showPage(3);
+        }
+        device.testReadOnly = test && test->isChecked();
         if (device.profileId == noProfile) {
             device.profileId = device.profilePcId = 0;
             device.sendMemos = false;
@@ -645,8 +740,10 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
                 const auto profileName = newProfile->text().trimmed();
                 if (profileName.isEmpty()) return fail(tr("Name the new profile."), newProfile);
                 frondSync::ProfileInfo created;
-                if (!library.CreateProfile(profileName.toStdString(), created, error))
+                if (!library.CreateProfile(profileName.toStdString(), created, error)) {
+                    if (!existing) showPage(2);
                     return fail(QString::fromStdString(error), newProfile);
+                }
                 device.profileId = created.id;
             }
             const auto chosen = library.FindProfile(device.profileId);
@@ -658,7 +755,10 @@ std::optional<SavedDevice> configureDevice(QWidget* parent, const QString& syncR
         if (device.id.isEmpty()) device.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
         result = device;
         dialog.accept();
-    });
+    };
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, proceed);
+    QObject::connect(next, &QPushButton::clicked, &dialog, proceed);
+    showPage(0);
     name->setFocus();
     dialog.exec();
     return result;

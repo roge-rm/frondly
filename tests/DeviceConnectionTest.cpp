@@ -1095,6 +1095,25 @@ bool pocketPcPasswordLog() {
     return true;
 }
 
+bool exchangeCapacity() {
+    for (int count : {1024, 1025}) {
+        TestProfile profile("Folder capacity " + std::to_string(count));
+        const auto folder = QString::fromStdString(frondSync::ActiveSyncFilesFolder(profile.folder.toStdString(), true));
+        CHECK(!folder.isEmpty());
+        QFile local(folder + "/local.txt");
+        CHECK(local.open(QIODevice::WriteOnly) && local.write("keep") == 4);
+        local.close();
+        PocketPcSession session;
+        for (int i = 0; i < count; ++i)
+            session.device.store(QString("\\My Documents\\Frond Sync\\file%1.txt").arg(i), "keep");
+        const auto before = session.device.stored();
+        CHECK(session.open(profile) && until([&] { return session.stopped; }));
+        CHECK(session.connection.leftOut().contains("too many files", Qt::CaseInsensitive));
+        CHECK(session.device.stored() == before && QDir(folder).entryList(QDir::Files).size() == 1);
+    }
+    return true;
+}
+
 // Files go both ways, then nothing does, each time over a link of its own.
 bool pocketPcFiles() {
     TestProfile profile("Pocket PC");
@@ -2822,9 +2841,9 @@ bool backupFailure() {
     };
     // Never backed up, so there is nothing to warn about on the first sync or later.
     CHECK(sync({"MemoDB", "ToDoDB"}, {"LockedDB"}));
-    CHECK(result.leftOut.isEmpty() && result.message == "Synced. 2 databases backed up.");
+    CHECK(result.leftOut.isEmpty() && result.message == "Synced.\n2 databases backed up.");
     CHECK(sync({"MemoDB"}, {"LockedDB"}));
-    CHECK(result.leftOut.isEmpty() && result.message == "Synced. 1 database backed up.");
+    CHECK(result.leftOut.isEmpty() && result.message == "Synced.\n1 database backed up.");
     // The first failure of one that was backed up before is new, the next one isn't.
     CHECK(sync({"MemoDB"}, {"LockedDB", "ToDoDB"}));
     CHECK(result.leftOut == "Not backed up: ToDoDB.");
@@ -3829,6 +3848,9 @@ int main(int argc, char** argv) {
         return pollenTls() ? 0 : 1;
     }
     if (app.arguments().contains("--storage")) {
+#ifdef FRONDLY_POCKET_PC
+        if (!exchangeCapacity() || !pocketPcFiles()) return 1;
+#endif
         if (!storageSession(true) || !storageSession(false)) return 1;
         qInfo("Palm and Windows Mobile storage passed");
         return 0;

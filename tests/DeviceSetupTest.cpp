@@ -276,20 +276,35 @@ bool serialPorts() {
     return true;
 }
 
+void advance(QWidget* dialog) {
+    dialog->findChild<QPushButton*>("setupNext")->click();
+}
+
+void finishSetup(QWidget* dialog) {
+    auto* next = dialog->findChild<QPushButton*>("setupNext");
+    for (int i=0; i<3 && next->isVisible(); ++i) advance(dialog);
+    auto* save = dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save);
+    if (save->isVisible()) save->click();
+}
+
 bool dialogErrors(const QString& root) {
     bool passed = false;
     const auto steps = [&] {
         auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
         CHECK(dialog);
         auto* error = dialog->findChild<QLabel*>("deviceSetupError");
-        auto* save = dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save);
+        auto* save = dialog->findChild<QPushButton*>("setupNext");
         save->click();
         CHECK(error->isVisible());
         dialog->findChild<QLineEdit*>("deviceName")->setText("Palm");
         CHECK(!error->isVisible());
         dialog->findChild<QComboBox*>("deviceFamily")->setCurrentIndex(1);
         save->click();
+        CHECK(dialog->findChild<QLineEdit*>("newDeviceProfile")->text()=="Palm");
+        dialog->findChild<QComboBox*>("deviceConnection")->setCurrentIndex(0);
+        save->click();
         CHECK(error->isVisible());
+        dialog->findChild<QPushButton*>("setupBack")->click();
         dialog->findChild<QComboBox*>("deviceFamily")->setCurrentIndex(0);
         CHECK(!error->isVisible());
         return true;
@@ -321,7 +336,7 @@ bool savedPort(const QString& root) {
         auto* dialog = QApplication::activeModalWidget();
         for (auto* button : dialog->findChildren<QPushButton*>())
             if (button->text() == "Refresh ports") button->click();
-        dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+        finishSetup(dialog);
     });
     const auto saved = configureDevice(nullptr, root, &device);
     CHECK(saved && saved->serialPort == "ttyUSB77");
@@ -335,6 +350,7 @@ bool usbChoice(const QString& root) {
     const auto steps = [&] {
         auto* dialog = QApplication::activeModalWidget();
         dialog->findChild<QLineEdit*>("deviceName")->setText("TX");
+        advance(dialog);
         auto* connection = dialog->findChild<QComboBox*>("deviceConnection");
         CHECK(connection->findText("USB cable") >= 0);
         connection->setCurrentIndex(connection->findText("USB cable"));
@@ -346,7 +362,7 @@ bool usbChoice(const QString& root) {
         usb->setCurrentIndex(usb->count() - 1);
         CHECK(!dialog->findChild<QComboBox*>("deviceSerialPort")->isVisible());
         CHECK(!dialog->findChild<QLineEdit*>("deviceHost")->isVisible() && !dialog->findChild<QLineEdit*>("devicePeer")->isVisible());
-        dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+        finishSetup(dialog);
         return true;
     };
     QTimer::singleShot(0, [&] {
@@ -489,10 +505,11 @@ bool pocketPcChoice(const QString& root) {
         auto* family = dialog->findChild<QComboBox*>("deviceFamily");
         CHECK(!dialog->findChild<QComboBox*>("deviceUsbPort")->isVisible());
         family->setCurrentIndex(family->findText("Pocket PC 2003"));
+        advance(dialog);
         CHECK(dialog->findChild<QComboBox*>("deviceConnection")->currentText() == "USB cable");
         CHECK(dialog->findChild<QComboBox*>("deviceUsbPort")->isVisible() && !dialog->findChild<QComboBox*>("deviceSerialPort")->isVisible());
         CHECK(!dialog->findChild<QLineEdit*>("deviceHost")->isVisible() && !dialog->findChild<QLineEdit*>("devicePeer")->isVisible());
-        dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+        finishSetup(dialog);
         return true;
     };
     QTimer::singleShot(0, [&] {
@@ -539,7 +556,7 @@ bool memosChoice() {
             auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
             box = dialog ? dialog->findChild<QCheckBox*>("deviceSendMemos") : nullptr;
             passed = box && steps(dialog);
-            if (passed) dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+            if (passed) finishSetup(dialog);
             if (auto* open = qobject_cast<QDialog*>(QApplication::activeModalWidget())) open->reject();
         });
         return configureDevice(nullptr, root, existing);
@@ -560,6 +577,8 @@ bool memosChoice() {
         dialog->findChild<QComboBox*>("deviceFamily")->setCurrentIndex(1);
         CHECK(!box->isVisible());
         pocketPc(dialog);
+        advance(dialog);
+        advance(dialog);
         CHECK(box->isVisible() && box->text().remove('&') == "Send this profile's memos to the handheld");
         CHECK(with(dialog, "Empty") && !with(dialog, "Memos") && !with(dialog, "Palm") && with(dialog, "New profile…") && !with(dialog, "Memos"));
         CHECK(with(dialog, "Empty"));
@@ -623,19 +642,25 @@ bool windowsMobileChoice(const QString& root) {
         return dialog->findChild<QLineEdit*>("deviceHost")->isVisible() == addresses && dialog->findChild<QLineEdit*>("devicePeer")->isVisible() == addresses &&
                box(dialog, "deviceUsbPort")->isVisible() != addresses && !box(dialog, "deviceSerialPort")->isVisible();
     };
-    const auto save = [](QDialog* dialog) { dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click(); };
+    const auto save = [](QDialog* dialog) { finishSetup(dialog); };
     auto saved = show([&](QDialog* dialog) {
         dialog->findChild<QLineEdit*>("deviceName")->setText("rx");
         box(dialog, "deviceFamily")->setCurrentIndex(box(dialog, "deviceFamily")->findText("Windows Mobile"));
+        advance(dialog);
         auto* connection = box(dialog, "deviceConnection");
         CHECK(connection->count() == 3 && connection->itemData(2).toInt() == int(Mode::windowsMobileIr) && connection->itemText(0).contains("PPP, RNDIS") && connection->itemText(1) == "USB cable");
         CHECK(connection->currentIndex() == 0 && shows(dialog, true));
         connection->setCurrentIndex(1);
         CHECK(shows(dialog, false) && box(dialog, "deviceUsbPort")->currentText() == "Any");
+        advance(dialog);
+        advance(dialog);
+        auto* test = dialog->findChild<QCheckBox*>("testReadOnly");
+        CHECK(test && test->isVisible());
+        test->click();
         save(dialog);
         return true;
     }, nullptr);
-    CHECK(passed && saved && saved->mode == Mode::windowsMobileUsb && saved->serialPort.isEmpty() && saved->host.isEmpty() && saved->peer.isEmpty());
+    CHECK(passed && saved && saved->testReadOnly && saved->mode == Mode::windowsMobileUsb && saved->serialPort.isEmpty() && saved->host.isEmpty() && saved->peer.isEmpty());
 
     // Its port stays while it's unplugged, and isn't offered for the older kind.
     saved->serialPort = "3-9";

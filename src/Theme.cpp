@@ -12,6 +12,7 @@
 #include <QStyleFactory>
 #include <QStyleHints>
 #include <QTimer>
+#include <QSettings>
 
 namespace theme {
 namespace {
@@ -28,7 +29,12 @@ constexpr char styleSheet[] = R"(
     QFrame#card { background: white; border: 1px solid #dae3d9; border-radius: 13px; }
     QLabel#pageTitle { font-size: 33px; font-weight: 700; }
     QLabel#deviceTitle { font-size: 23px; font-weight: 650; }
-    QLabel#deviceStatus { color: #244f3b; font-size: 16px; font-weight: 600; }
+    QLabel#deviceStatus { color: #253e32; font-size: 14px; }
+    QLabel#resultHeading { color: #244f3b; font-size: 17px; font-weight: 600; }
+    QLabel#resultHeading[state="error"] { color: #97331f; }
+    QLabel#resultHeading[state="partial"] { color: #845510; }
+    QProgressBar { border: 1px solid #b4c4b8; border-radius: 5px; text-align: center; }
+    QProgressBar::chunk { background: #9ad9af; border-radius: 4px; }
     QLabel#muted, QLabel#installerMissing { color: #4b6357; }
     QLabel#warning, QLabel#deviceSetupError { color: #97331f; }
 
@@ -76,6 +82,9 @@ constexpr char styleSheet[] = R"(
     QAbstractItemView { selection-background-color: #dcece0; selection-color: #172c24; outline: 0; }
     QTableView { gridline-color: #e4ebe3; }
     QTableView::item, QTreeView::item { border: 1px solid transparent; padding: 3px 6px; }
+    QCalendarWidget QTableView::item { padding: 0; border: none; }
+    QCalendarWidget QToolButton { padding: 2px; }
+    QCalendarWidget QToolButton::menu-indicator { image: none; }
     QAbstractItemView::item:hover { background: #f1f6f0; }
     QAbstractItemView::item:selected { background: #dcece0; color: #172c24; }
     QTableView::item:focus, QTreeView::item:focus { border-color: #32704f; }
@@ -188,14 +197,50 @@ void colourDialog(QDialog* dialog) {
     }
 }
 
+// Keep custom controls and native Qt popups on the same palette.
+QString darkColours(QString sheet) {
+    static const std::pair<const char*, const char*> colours[] = {
+        {"#f5f7f3","#151e1b"}, {"#172c24","#edf6f1"}, {"#253e32","#e3f1e9"},
+        {"#244f3b","#a1e8be"}, {"#4b6357","#b5c9bf"}, {"#97331f","#ffaf9e"},
+        {"#845510","#ffcf85"}, {"#eef2ec","#26342e"}, {"#f7f9f6","#202c26"},
+        {"#eaf2e9","#324d40"}, {"#f1f6f0","#2e423a"}, {"#dcece0","#365b48"},
+        {"#dce5dc","#31433a"}, {"#b4c4b8","#536f62"}, {"#dae3d9","#394e44"},
+        {"#d6dfd6","#405448"}, {"#e4ebe3","#36483e"}, {"#cbd8cd","#51685c"},
+        {"#c5d0c6","#465d50"}, {"#728176","#97a99f"}, {"#5d6d62","#9eb3a8"},
+        {"#6b7f73","#a5baaf"}, {"#32704f","#9ad9af"}, {"#9ad9af","#659d7c"},
+        {"#266445","#276c4b"}, {"#18342b","#10251e"}
+    };
+    sheet.replace("background: white", "background: #202e28");
+    for (auto [from,to] : colours) sheet.replace(from,to);
+    return sheet;
+}
+
 class Keeper : public QObject {
  public:
-    explicit Keeper(QApplication& app) : QObject(&app), palette(lightPalette()) {
-        restore();
-#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
-        app.styleHints()->setColorScheme(Qt::ColorScheme::Light);
-#endif
+    explicit Keeper(QApplication& app) : QObject(&app), fallbackDark(app.palette().window().color().lightness()<128) {
+        connect(app.styleHints(), &QStyleHints::colorSchemeChanged, this, [this]{ refresh(); });
+        refresh();
         app.installEventFilter(this);
+    }
+
+    void refresh() {
+        const auto scheme = qApp->styleHints()->colorScheme();
+        const int choice = preference();
+        dark = choice==2 || (!choice && (scheme==Qt::ColorScheme::Dark ||
+                                         (scheme==Qt::ColorScheme::Unknown && fallbackDark)));
+        palette = lightPalette();
+        if (dark) {
+            for (const auto group : {QPalette::Active,QPalette::Inactive,QPalette::Disabled}) {
+                for (int i=0;i<QPalette::NColorRoles;++i) {
+                    const auto role=QPalette::ColorRole(i);
+                    auto name = palette.color(group,role).name();
+                    if (name=="#ffffff" && role!=QPalette::HighlightedText && role!=QPalette::BrightText) name="#202e28";
+                    palette.setColor(group,role,QColor(darkColours(name)));
+                }
+                palette.setColor(group,QPalette::Link,QColor("#a1e8be"));
+            }
+        }
+        restore();
     }
 
  protected:
@@ -223,18 +268,30 @@ class Keeper : public QObject {
             QApplication::setStyle(style);
         }
         QApplication::setPalette(palette);
-        qApp->setStyleSheet(QString::fromLatin1(styleSheet));
+        const auto sheet = QString::fromLatin1(styleSheet);
+        qApp->setStyleSheet(dark ? darkColours(sheet) : sheet);
     }
 
-    const QPalette palette;
+    QPalette palette;
+    bool fallbackDark, dark{};
     QPointer<QStyle> style;
     bool waiting{};
 };
 
+QPointer<Keeper> keeper;
 }  // namespace
 
+int preference() {
+    return qBound(0,QSettings().value("ui/appearance",0).toInt(),2);
+}
+
+void setPreference(int value) {
+    QSettings().setValue("ui/appearance",value);
+    if (keeper) keeper->refresh();
+}
+
 void apply(QApplication& app) {
-    new Keeper(app);
+    keeper = new Keeper(app);
 }
 
 void setMainAction(QPushButton* button) {

@@ -57,7 +57,7 @@ struct BackupFile { qint64 size; QByteArray digest; };
 using BackupFiles = QMap<QString,BackupFile>;
 BackupFiles backupFiles(QString);
 QString restoreFiles(QString,const BackupFiles&,QString,const Progress& = {});
-void restoreDialog(QWidget*,QString);
+void restoreDialog(QWidget*,QString,QString folder = {});
 struct EditMarker {
     QString path;
     QByteArray digest;

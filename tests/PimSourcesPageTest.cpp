@@ -1,9 +1,13 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QTableWidget>
+#include <QRadioButton>
+#include "pim/FieldComparison.h"
 #include <QDialogButtonBox>
 #include <QElapsedTimer>
 #include <QInputDialog>
+#include <QFile>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
@@ -99,6 +103,8 @@ void password() {
         start->click();
         CHECK(until([&] { return start->isEnabled(); }) && asked == tries && shows(page, "denied access"));
     }
+    auto* accounts = page.findChild<QTableWidget*>("pimAccounts");
+    CHECK(accounts->item(0, 4)->text() == "Sign in again");
     server.deny = false;
     start->click();
     CHECK(until([&] { return start->isEnabled(); }) && asked == 3);
@@ -135,14 +141,23 @@ void chooseCollection() {
     auto* providers = page.findChild<QComboBox*>("pimProvider");
     providers->setCurrentIndex(providers->findData("dav"));
     page.findChild<QLineEdit*>("pimEndpoint")->setText(server.url().toString());
-    button(page, "Load collections")->click();
+    button(page, "Test and load collections")->click();
     auto* books = page.findChild<QComboBox*>("pimCollection");
     CHECK(until([&] { return books->isEnabled(); }) && books->count() == 2);
     CHECK(books->itemText(0).contains("/mine/") && books->itemText(1).contains("/shared/"));
     books->setCurrentIndex(1);
-    button(page, "Use source")->click();
+    button(page, "Save source")->click();
     std::optional<Source> selected;
     CHECK(readSource(setup.profile, PimKind::contacts, selected).status == Status::ok);
+    auto* rows = page.findChild<QTableWidget*>("pimAccounts");
+    CHECK(rows && rows->rowCount() == 4 && rows->item(0, 4)->text() == "Read-only");
+    rows->setCurrentCell(2, 0);
+    CHECK(page.findChild<QComboBox*>("pimKind")->currentText() == "Tasks");
+    auto* compare = fieldComparison(&page, "Local", "DAV", "Name: Ann\nCity: Ottawa", "Name: Ann\nCity: Regina");
+    CHECK(compare->rowCount() == 2 && compare->item(1, 2)->text() == "Regina");
+    CHECK(compare->item(1, 1)->font().bold() && !compare->item(0, 1)->font().bold());
+    compareFields(compare, "Memo: Trip\nA: one\nB: two", "Memo: Trip\nB: two\nA: one");
+    CHECK(compare->item(1,1)->text()=="A: one" && compare->item(1,2)->text()=="B: two");
     CHECK(selected && selected->collection.id.endsWith("/shared/") && !selected->collection.writable &&
           !selected->collection.deletable);
 }
@@ -158,7 +173,7 @@ void lockedProfile() {
         CHECK(lock.Acquire(setup.library.Root(), setup.info.id, error));
         page.setProfile(setup.profile, "Home");
         CHECK(!shows(page, "Frondly local profile") && shows(page, "Unavailable"));
-        CHECK(!button(page, "Use source")->isEnabled() && !page.findChild<QComboBox*>("pimProvider")->isEnabled());
+        CHECK(!button(page, "Save source")->isEnabled() && !page.findChild<QComboBox*>("pimProvider")->isEnabled());
     }
     page.setProfile(setup.profile, "Home");
     CHECK(shows(page, "CardDAV and CalDAV / ") && !shows(page, "Unavailable"));
@@ -175,7 +190,7 @@ void profileSwitchedWhileBusy() {
     setup.link(server, {});
     SourcesPage page;
     page.setProfile(setup.profile, "Home");
-    button(page, "Load collections")->click();
+    button(page, "Test and load collections")->click();
     CHECK(page.busy());
     page.setProfile({setup.root.path(), 0, {}}, {});
     page.setProfile(setup.profile, "Home");
@@ -211,6 +226,11 @@ void largeDeletion() {
                 dialog->reject();
             });
         } else if (top) {
+            for (auto* radio : top->findChildren<QRadioButton*>())
+                if (radio->text() == "Conflicts") radio->click();
+            CHECK(button(*top, "Sync all desktop changes"));
+            for (auto* radio : top->findChildren<QRadioButton*>())
+                if (radio->text() == "All") radio->click();
             // Queued, as the timer can't fire again while its slot waits in the next dialog.
             QMetaObject::invokeMethod(button(*top, "Sync desktop changes"), &QPushButton::click, Qt::QueuedConnection);
         }
@@ -231,11 +251,15 @@ void largeDeletion() {
     CHECK(setup.count() == 3 && shows(page, "Records kept instead of deleted: 3."));
     run("Delete records");
     CHECK(setup.count() == 0 && shows(page, "Completed 3 changes."));
+    CHECK(page.findChild<QTableWidget*>("pimAccounts")->item(0, 3)->text() != "—");
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    QTemporaryDir config;
+    CHECK(config.isValid());
+    qputenv("XDG_CONFIG_HOME", QFile::encodeName(config.path()));
     QApplication app(argc, argv);
     chooseCollection();
     password();

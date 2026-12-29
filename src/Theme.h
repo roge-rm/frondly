@@ -6,7 +6,9 @@ class QWidget;
 
 namespace theme {
 
-// Gives every page and dialog the light theme, and keeps it when the desktop's theme changes.
+// 0 follows the system, 1 is light and 2 is dark.
+int preference();
+void setPreference(int value);
 void apply(QApplication& app);
 
 // Colours the main action of a page. Dialogs get theirs from their button roles.

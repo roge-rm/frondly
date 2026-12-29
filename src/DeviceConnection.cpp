@@ -96,7 +96,7 @@ QString DeviceConnection::start(Mode next, const SyncTarget& target, const QStri
         [this](const std::string& text, bool backupOnly) {
             std::lock_guard lock(handheldMutex);
             behind |= !backupOnly;
-            if (!problem.isEmpty()) problem += ' ';
+            if (!problem.isEmpty()) problem += '\n';
             problem += QString::fromStdString(text);
         }};
     if (isolated) check.rescue = [this](const auto& inventory, const auto& alive) {

@@ -14,6 +14,8 @@ class QLabel;
 class QLineEdit;
 class QPushButton;
 class QThread;
+class QTableWidget;
+class QFormLayout;
 
 namespace frondly::pim {
 
@@ -23,6 +25,7 @@ class SourcesPage : public QWidget {
     ~SourcesPage() override;
 
     void setProfile(const Profile& selected, const QString& name);
+    std::function<void()> chooseProfile;
     std::function<void()> recordsChanged;
     std::function<void()> previewReady;  // Called just before the preview opens.
     bool busy() const { return worker; }
@@ -55,9 +58,16 @@ class SourcesPage : public QWidget {
     void refresh();
     void refreshControls();
     void discover();
+    void updateAccounts();
+    void recordSync(const Profile&, const Source&, bool complete);
+    QTableWidget* accounts{};
+    QWidget* settingsPane{};
+    QFormLayout* form{};
+    QPushButton* profileButton{};
+    QWidget* collectionRow{};
     void selectSource();
     void preview();
-    bool confirm(const Preview& changes, Choices& choices, bool& allowLargeDeletion);
+    bool confirm(const Source&, const Preview& changes, Choices& choices, bool& allowLargeDeletion);
     void showPreview(const Preview& changes, const Source& source, const Credentials& credentials, bool deletions);
     void apply(const Preview& changes, const Source& source, const Credentials& credentials, bool deletions,
                const Choices& choices, bool allowLargeDeletion);
@@ -79,6 +89,7 @@ class SourcesPage : public QWidget {
     Credentials discoveredWith;
     Discovery discovered;
     QHash<QString, QString> passwords;
+    QHash<QString, QString> sourceProblems;
 
     QLabel *profileLabel, *selectedLabel, *statusLabel, *endpointLabel, *usernameLabel;
     QLabel* evolutionNotice{};

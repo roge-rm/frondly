@@ -21,6 +21,7 @@ struct SavedDevice {
     QDateTime lastSync;
     Handheld handheld;  // empty until the first sync
     bool sendMemos{false};  // the profile's own memos go to a Pocket PC 2003
+    bool testReadOnly{false};  // First connection requested on the last setup page. Never saved.
 };
 
 QList<SavedDevice> loadDevices(const QString& syncRoot);

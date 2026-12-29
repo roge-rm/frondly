@@ -121,7 +121,7 @@ endif()
 qt_add_executable(frondly WIN32 MACOSX_BUNDLE
     src/main.cpp
     src/BackupPolicy.cpp
-    src/AppWindow.cpp src/LegacyImport.cpp src/LegacyWizard.cpp src/RulesWindow.cpp src/StorageWindow.cpp src/BackupBrowser.cpp src/NotePreview.cpp src/NoteViewer.cpp src/PalmExtras.cpp
+    src/AppWindow.cpp src/LegacyImport.cpp src/LegacyWizard.cpp src/RulesWindow.cpp src/StorageWindow.cpp src/Organiser.cpp src/BackupPage.cpp src/BackupBrowser.cpp src/NotePreview.cpp src/NoteViewer.cpp src/PalmExtras.cpp
     src/Theme.cpp
     src/DeviceSetup.cpp
     src/DeviceConnection.cpp
@@ -318,12 +318,13 @@ if(FRONDLY_TEST_PIM)
         target_link_libraries(test-sources-page PRIVATE frondly-pim Qt6::Widgets Qt6::Network)
         add_test(NAME sources-page COMMAND test-sources-page)
         set_tests_properties(sources-page PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen TIMEOUT 300)
-        add_executable(test-app-window tests/AppWindowTest.cpp src/BackupPolicy.cpp src/AppWindow.cpp src/LegacyImport.cpp src/LegacyWizard.cpp src/RulesWindow.cpp src/StorageWindow.cpp src/BackupBrowser.cpp src/NotePreview.cpp src/NoteViewer.cpp src/PalmExtras.cpp src/Theme.cpp src/DeviceSetup.cpp
+        add_executable(test-app-window tests/AppWindowTest.cpp src/BackupPolicy.cpp src/AppWindow.cpp src/LegacyImport.cpp src/LegacyWizard.cpp src/RulesWindow.cpp src/StorageWindow.cpp src/Organiser.cpp src/BackupPage.cpp src/BackupBrowser.cpp src/NotePreview.cpp src/NoteViewer.cpp src/PalmExtras.cpp src/Theme.cpp src/DeviceSetup.cpp
             src/DeviceConnection.cpp src/PalmUsb.cpp src/PocketPc.cpp src/DeviceConnection.h src/pim/PimSourcesPage.cpp
             src/onenote/ConnectedHandheld.cpp src/onenote/OneNoteCodec.cpp src/onenote/OneNotePage.cpp
             src/onenote/OneNoteSync.cpp "${adapted}/InstallerRunner.cpp"
             "${adapted}/SyncWindow.cpp" "${adapted}/SyncWindow.h" "${adapted}/SyncFiles.cpp")
         set_target_properties(test-app-window PROPERTIES AUTOMOC ON)
+        qt_add_resources(test-app-window test_theme PREFIX "/" BASE "${CMAKE_CURRENT_SOURCE_DIR}/assets" FILES ${theme_images})
         target_compile_definitions(test-app-window PRIVATE FRONDLY_STANDALONE)
         target_include_directories(test-app-window PRIVATE src "${adapted}" "${frond_desktop}")
         target_link_libraries(test-app-window PRIVATE frondly-pim Qt6::Widgets Qt6::Network Qt6::Xml)
@@ -342,6 +343,8 @@ if(FRONDLY_TEST_PIM)
         add_test(NAME app-window COMMAND test-app-window)
         add_test(NAME app-recovery COMMAND test-app-window --legacy)
         add_test(NAME app-rules COMMAND test-app-window --rules)
+        add_test(NAME app-interface COMMAND test-app-window --interface)
+        add_test(NAME app-organiser COMMAND test-app-window --organiser)
         # Most of its time goes to flushing hundreds of small databases to the disk, minutes on a busy one.
         set_tests_properties(app-window app-recovery app-rules PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen TIMEOUT 600 RESOURCE_LOCK hotsync-port)
     endif()

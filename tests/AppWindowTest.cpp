@@ -31,6 +31,11 @@
 #include <memory>
 
 #include "AppWindow.h"
+#include "OrganiserTest.h"
+#include "Theme.h"
+#include "Storage.h"
+#include <QScrollArea>
+#include <QToolButton>
 #include "SyncFiles.h"
 #include "DavServer.h"
 #include "MobileSimulator.h"
@@ -125,6 +130,8 @@ struct Setup {
     QMessageBox* question{};
 };
 
+#include "InterfaceTest.h"
+
 void partialSync() {
     Setup setup;
     setup.open();
@@ -141,9 +148,9 @@ void partialSync() {
     sync(true);
     CHECK(shows(window, "Synced.") && !shows(window, "Partly synced"));
     sync(false);
-    CHECK(shows(window, "Synced. 1 database backed up."));
+    CHECK(shows(window, "Synced.\n1 database backed up."));
     sync(true);
-    CHECK(shows(window, "Partly synced. Not backed up: MemoDB."));
+    CHECK(shows(window, "Partly synced.\nNot backed up: MemoDB."));
     // The records were synced, so only the message tells about the backup.
     CHECK(setup.saved().lastSync > oldSync && setup.saved().handheld.name == "Dan");
     sync(false);
@@ -392,7 +399,7 @@ void olderPocketPc() {
     CHECK(until([&] { return question() && question()->windowTitle() == "ActiveSync partnership"; }));
     question()->button(QMessageBox::Yes)->click();
     CHECK(until([&] { return button(window, "Connect")->isVisible(); }));
-    CHECK(shows(window, "Partly synced. Pocket Outlook synced: 0 to the device, 1 from it, 0 deleted, 1 skipped."));
+    CHECK(shows(window, "Partly synced.\nPocket Outlook synced: 0 to the device, 1 from it, 0 deleted, 1 skipped."));
     const auto cells = [&](const char* name) {
         QStringList found;
         for (const auto* table : window.findChildren<QTableWidget*>(name))
@@ -533,7 +540,7 @@ void lockedWindowsMobile() {
     const auto connectAsGuest = [&] {
         CHECK(until([&] { return QApplication::activeModalWidget(); }) && !message->isVisible() && !question->isVisible());
         button(*QApplication::activeModalWidget(), "Connect as guest")->click();
-        CHECK(until(ended) && shows(window, "No CABs queued."));
+        CHECK(until(ended) && shows(window, "Windows Mobile connected.\nNo CABs queued.\nConnected as a guest."));
     };
     {
         const auto mobile = connect(0x5a);
@@ -854,7 +861,7 @@ void oneNoteOnLink() {
         mobile.files["\\frondly-onenote-device.id"] = QByteArray(32, 'a');
         CHECK(until([&] { return QApplication::activeModalWidget(); }));
         auto* device = window.findChild<QComboBox*>("oneNoteDevice");
-        const auto synced = [&] { return shows(window, "Windows Mobile connected. No CABs queued."); };
+        const auto synced = [&] { return shows(window, "Windows Mobile connected.\nNo CABs queued."); };
         const bool emulatorSync = how == emulatorBusy || how == emulatorDisconnect;
         if (how == emulatorEarly || emulatorSync) device->setCurrentText("Frond emulator");
         button(*QApplication::activeModalWidget(), "Connect as guest")->click();
@@ -1156,6 +1163,7 @@ void everything() {
 #endif
 
 void syncRules() {
+    theme::apply(*qApp);
     Setup setup(Mode::activeSync);
     setup.open();
     auto& window = *setup.window;
@@ -1167,6 +1175,8 @@ void syncRules() {
             auto* preview = dialog->findChild<QCheckBox*>("preview0");
             CHECK(box && preview && dialog->findChild<QComboBox*>("direction4"));
             box->setCurrentIndex(direction);
+            const auto dir = qEnvironmentVariable("FRONDLY_UI_CAPTURES");
+            if (!dir.isEmpty()) CHECK(dialog->grab().save(dir+"/rules.png"));
             if (direction == 1) CHECK(preview->isChecked() && !preview->isEnabled());
             dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
         });
@@ -1214,6 +1224,31 @@ void appsQueue() {
         CHECK(rows() == after);
     }
     CHECK(window.close());
+    setup.window.reset();
+    CHECK(setup.store.QueueInstall({}, "Retry.cab", cab, item, error, "cab"));
+    CHECK(setup.store.FinishInstall(item.id, false, "Interrupted"));
+    setup.store.SetDeviceValue({}, "install-device-" + std::to_string(item.id), "original-device");
+    setup.open();
+    auto& again = *setup.window;
+    for (auto* tabs : again.findChildren<QTabBar*>())
+        if (tabs->isVisible() && tabs->tabText(2)=="Apps") tabs->setCurrentIndex(2);
+    bool retried = false;
+    for (auto* table : again.findChildren<QTableWidget*>("syncInstallQueue")) {
+        if (!table->isVisible()) continue;
+        table->selectRow(2);
+        QTimer::singleShot(0, [] {
+            auto* question = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            CHECK(question);
+            question->button(QMessageBox::Yes)->click();
+        });
+        auto* retry = table->parentWidget()->findChild<QPushButton*>("installRetry");
+        CHECK(retry && retry->isEnabled());
+        retry->click();
+        const auto items = setup.store.InstallQueue();
+        CHECK(items.size()==4 && items.back().deviceKey=="original-device");
+        retried = true;
+    }
+    CHECK(retried && again.close());
 }
 
 }  // namespace
@@ -1224,6 +1259,10 @@ int main(int argc, char** argv) {
     for (const auto* name : {"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR"}) qputenv(name, QFile::encodeName(config.path()));
     QApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
+    if (app.arguments().contains("--interface")) { interfaceTest(); return 0; }
+    if (app.arguments().contains("--apps")) { appsQueue(); return 0; }
+    if (app.arguments().contains("--organiser")) return organiserTest();
+    if (app.arguments().contains("--status")) { partialSync(); lockedWindowsMobile(); return 0; }
     if (app.arguments().contains("--legacy")) {
         AppWindow window(0,config.path());
         QFile memo(config.filePath("memo.txt"));

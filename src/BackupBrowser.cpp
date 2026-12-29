@@ -1,3 +1,4 @@
+#include <QListWidget>
 #include "AppWindow.h"
 #include "Recovery.h"
 #include "NotePreview.h"
@@ -32,12 +33,13 @@ void AppWindow::browseBackup(QString folder, QString other) try {
     QVBoxLayout layout(&dialog);
     QLabel description;
     description.setTextFormat(Qt::PlainText);
+    description.setWordWrap(true);
     layout.addWidget(&description);
     QLineEdit search;
     search.setPlaceholderText(tr("Search records and files"));
     layout.addWidget(&search);
     QTableWidget rows(0, 3);
-    rows.setHorizontalHeaderLabels({tr("Change"), tr("Restore unit"), tr("Item")});
+    rows.setHorizontalHeaderLabels({tr("Change"), tr("Item type"), tr("Item")});
     rows.setEditTriggers(QAbstractItemView::NoEditTriggers);
     rows.setSelectionBehavior(QAbstractItemView::SelectRows);
     rows.horizontalHeader()->setStretchLastSection(true);
@@ -82,6 +84,7 @@ void AppWindow::browseBackup(QString folder, QString other) try {
         if (!target.omissions.empty()) text += tr("\nPartial target. Skipped %1").arg(target.omissions.join(", "));
         if (device) text += tr("\nSelected device   %1").arg(device->name);
         description.setText(text);
+        rows.setColumnHidden(0, path.isEmpty());
         rows.setRowCount(0);
         auto append = [&](const QString& key, const recovery::Item* from, const recovery::Item* to) {
             const auto& item = from ? *from : *to;
@@ -125,11 +128,13 @@ void AppWindow::browseBackup(QString folder, QString other) try {
     });
     connect(live, &QPushButton::clicked, &dialog, [&] {
         dialog.accept();
+        navigation->setCurrentRow(devicesPage);
         startConnection(true, {}, folder);
     });
     connect(restore, &QPushButton::clicked, &dialog, [&] {
         const auto key = selection().value(0);
         dialog.accept();
+        navigation->setCurrentRow(devicesPage);
         startConnection(true, {folder.toStdString(), key.toStdString(), source.items.value(key).hash.toStdString()});
     });
     connect(recover, &QPushButton::clicked, &dialog, [&] {
@@ -142,6 +147,7 @@ void AppWindow::browseBackup(QString folder, QString other) try {
         dialog.accept();
         profiles->refresh();
         profiles->selectProfile(id);
+        navigation->setCurrentRow(personalPage);
         updateSources();
         QMessageBox::information(this, tr("Recovery"), tr("Sync is paused. Check the records and Files folder, then choose "
             "Review imported profile. Assign the device separately. The original is in Offline/Original."));

@@ -2,7 +2,7 @@
 
 Frondly is a Linux desktop organiser and sync program for Palm OS, Pocket PC 2003 and Windows Mobile handhelds. You can use it in place of Palm Desktop and ActiveSync to edit your records, sync several handhelds, install software, copy files and make backups.
 
-<img src="docs/img/devices.png" alt="A Palm TX, iPAQ h4350 and Palm IIIxe sharing the Home profile in Frondly" width="640">
+<img src="docs/img/devices.png" alt="Device overview and sync controls for the Home profile" width="640">
 
 [Quick start](#quick-start) · [Handhelds](#handhelds) · [Install](#install-frondly) · [Sync](#sync-a-palm-and-an-ipaq) · [Desktop apps](#sync-with-desktop-apps) · [Files and apps](#copy-files-and-install-apps) · [Backups and recovery](#back-up-or-recover-a-handheld) · [Build](#build-from-source)
 
@@ -67,15 +67,21 @@ To do this, choose the same **Sync profile** when adding the second handheld. Ch
 
 Open **Sync rules and history…** for each handheld. For example, you can edit contacts on either side, send appointments from the computer, leave tasks alone and bring memos back from the Palm.
 
-<img src="docs/img/rules.png" alt="Sync rules with contacts set to Both ways, calendar to Computer to handheld, tasks off and memos to Handheld to computer" width="640">
+<img src="docs/img/rules.png" alt="Sync rules with contacts set to Handheld to computer" width="640">
 
-Clear **Copy deletions** to keep the other copy when you delete a record. Tick **Preview** to check changes as they arrive. If both copies changed, you can compare them before choosing one. [Sync history](docs/connect.md#undo-a-change) lets you undo a change on the computer.
+Clear **Sync deletions** to keep the other copy when you delete a record. Tick **Preview** to check changes as they arrive. If both copies changed, you can compare them before choosing one. [Sync history](docs/connect.md#undo-a-change) lets you undo a change on the computer.
 
 [Record details](docs/record-details.md) covers categories, private records, recurring appointments and fields that only one handheld can store. To move records between programs, use **Import…** and **Export…** with CSV, vCard for contacts, iCalendar for events and tasks or text for memos.
 
+In **Personal data**, search the selected record type or filter by category. Choose which contact columns to show, tick off tasks or select a memo to read it.
+
+In **Calendar**, choose Agenda, Month, Week or Day. Double-click a date to start an appointment. A repeating appointment appears once per series in the list. Editing it changes the series.
+
+<img src="docs/img/calendar.png" alt="Calendar with appointments for the selected month" width="640">
+
 ## Sync with desktop apps
 
-You can keep your contacts in an Evolution address book, your calendar on a server and your tasks and memos in Frondly. Choose a source for each in **Sync sources** under **Desktop PIM**.
+You can keep your contacts in an Evolution address book, your calendar on a server and your tasks and memos in Frondly. Choose a source for each under **Accounts & sync**, **Organiser accounts**.
 
 | Source | What you can use |
 |---|---|
@@ -86,17 +92,17 @@ You can keep your contacts in an Evolution address book, your calendar on a serv
 
 ### Sync everything
 
-In **Devices**, tick **Preview changes when syncing everything** and click **Sync everything**. Frondly brings the selected desktop changes into the profile, syncs the handheld, then sends handheld edits back to the desktop sources. Start with a test address book or calendar.
+In **Devices**, tick **Preview changes before syncing everything** and click **Sync everything**. Frondly brings the selected desktop changes into the profile, syncs the handheld, then sends handheld edits back to the desktop sources. Start with a test address book or calendar.
 
 If the connection drops, [Retry unfinished sync](docs/connect.md#if-a-sync-stops) can finish the desktop part after you unplug the handheld. Paired folders and OneNote run separately.
 
-| Personal data in the Home profile | Comparing two edits to a phone number |
+| Personal data in the Home profile | Sources for the Home profile |
 |---|---|
-| <img src="docs/img/contacts.png" alt="Contacts in the Home profile with Business and Personal categories" width="640"> | <img src="docs/img/desktop-preview.png" alt="A contact with different work numbers in Frondly and the desktop address book" width="640"> |
+| <img src="docs/img/contacts.png" alt="Contacts in the Home profile" width="640"> | <img src="docs/img/accounts.png" alt="Organiser account and collection for each record type" width="640"> |
 
 ### Sync OneNote Mobile
 
-On Linux, [sync plain-text notes](docs/onenote.md) with OneNote 2007 or 2010 running in Wine. Start a note on a Windows Mobile handheld or in the [Frond emulator](docs/onenote.md#use-a-frond-emulator), then edit it on either side. Choose **OneNote** in **Sync sources** to select a notebook section and sync.
+On Linux, [sync plain-text notes](docs/onenote.md) with OneNote 2007 or 2010 running in Wine. Start a note on a Windows Mobile handheld or in the [Frond emulator](docs/onenote.md#use-a-frond-emulator), then edit it on either side. Choose **OneNote** in **Accounts & sync** to select a notebook section and sync.
 
 ## Copy files and install apps
 
@@ -105,12 +111,12 @@ On Linux, [sync plain-text notes](docs/onenote.md) with OneNote 2007 or 2010 run
 | A PRC, PDB or CAB | Choose **Apps**, then [Queue files…](docs/files-and-apps.md#install-apps). Sync to send the files. Finish a CAB install on the handheld. |
 | A Windows setup program | Frondly can extract handheld files from many installers. If the installer needs Palm Desktop or ActiveSync, [run it in Wine through Frondly](docs/files-and-apps.md#run-a-windows-installer). Frondly can also run compatible Palm conduits during HotSync. |
 | A Palm database or a file on a card | In **Files**, [browse storage](docs/files-and-apps.md#browse-storage) and choose **Save as…**. Palm cards need VFS over HotSync. |
-| Photos, recordings or music | [Pair folders](docs/files-and-apps.md#sync-folders), choose which files to copy and click **Sync pair**. By default, deleting a file leaves the other copy in place. |
+| Photos, recordings or music | [Pair folders](docs/files-and-apps.md#sync-folders), choose which files to copy and click **Sync folders**. By default, deleting a file leaves the other copy in place. |
 | Windows Mobile documents | [Open the sync folder](docs/files-and-apps.md#copy-files-to-windows-mobile) to exchange files with `Frond Sync` on the handheld. Deletions can travel both ways. Plain-text notes appear in **Memos** under `WM5 Notes`. |
 
 | Windows Mobile apps | OneNote Mobile |
 |---|---|
-| <img src="docs/img/apps.png" alt="One CAB sent and two queued" width="640"> | <img src="docs/img/onenote.png" alt="A connected handheld and its OneNote notebook section" width="640"> |
+| <img src="docs/img/apps.png" alt="A CAB queued for the next sync" width="640"> | <img src="docs/img/onenote.png" alt="OneNote settings for a connected handheld" width="640"> |
 
 The screenshots use made-up records and simulated handhelds.
 
@@ -126,9 +132,9 @@ Palm backups contain internal databases and applications. On Windows handhelds y
 
 ### If you’re already syncing
 
-Use **Backups…** to [schedule dated copies](docs/connect.md#back-up-before-syncing) by days or syncs. A required backup that skips anything stops sync before writes. On my h4350 Frondly couldn’t list `\Application Data`. Check the inventory before changing the schedule.
+Use **Device settings**, **Automatic backups…** to [schedule dated copies](docs/connect.md#back-up-before-syncing) by days or syncs. A required backup that skips anything stops sync before writes. On my h4350 Frondly couldn’t list `\Application Data`. Check the inventory before changing the schedule.
 
-Keep the whole backup folder together. It can contain private records. In **Personal data**, open **Profile tools** to [compare two backups](docs/connect.md#browse-and-recover-a-dated-backup), recover selected records to a new profile or [move a profile to another computer](docs/connect.md#move-your-profiles).
+Keep the whole backup folder together. It can contain private records. Open **Backups & recovery** to [compare two backups](docs/connect.md#browse-and-recover-a-dated-backup), recover selected records to a new profile or import a profile. Use **Personal data**, **Profile tools** to [move a profile to another computer](docs/connect.md#move-your-profiles).
 
 ### If all you have is a backup or an old computer
 
