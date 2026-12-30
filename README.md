@@ -36,7 +36,7 @@ I’ve backed up a Palm IIIxe, Sony CLIÉ SL10, Palm TX and iPAQ h4350 this way.
 
 ## Install Frondly
 
-The packages are for 64-bit Intel and AMD PCs. [Windows and Mac builds](docs/desktop-hosts.md) are experimental. The Windows tests used simulated connections. The Windows build includes an experimental classic Outlook connection. I haven’t built it on a Mac yet.
+Debian packages are available for 64-bit Intel and AMD PCs (amd64) and 64-bit Arm computers (arm64), including Raspberry Pis running 64-bit Raspberry Pi OS Trixie. The Fedora RPM is for x86_64. [Windows and Mac builds](docs/desktop-hosts.md) are experimental. The Windows tests used simulated connections. The Windows build includes an experimental classic Outlook connection. I haven’t built it on a Mac yet.
 
 ### Debian 13
 

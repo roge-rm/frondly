@@ -1,0 +1,54 @@
+name: Debian 13 arm64
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04-arm
+    container: debian:trixie
+    timeout-minutes: 90
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install build tools
+        run: |
+          test "$(dpkg --print-architecture)" = arm64
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates dpkg-dev fakeroot xz-utils
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare release source
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git init -q /tmp/frond
+          git -C /tmp/frond fetch --depth=1 https://github.com/roge-rm/frond.git "$(cat frond-revision)"
+          mkdir /build
+          bash tools/release-source.sh /build/source.tar.xz /tmp/frond
+          sha256sum /build/source.tar.xz
+          tar xf /build/source.tar.xz -C /build
+          git archive HEAD debian | tar xf - -C /build/frondly-*
+          cd /build/frondly-*
+          apt-get build-dep -y --no-install-recommends ./
+          useradd -m builder
+          chown -R builder /build
+      - name: Build and test
+        run: |
+          cd /build/frondly-*
+          runuser -u builder -- env DEB_BUILD_OPTIONS=parallel=4 dpkg-buildpackage -b -us -uc
+      - name: Install and check
+        run: |
+          cd /build
+          test "$(dpkg-deb -f ./*_arm64.deb Architecture)" = arm64
+          apt-get install -y --no-install-recommends ./*_arm64.deb
+          test "$(QT_QPA_PLATFORM=offscreen frondly --version)" = "frondly $(dpkg-query -W -f='${Version}' frondly | cut -d- -f1)"
+          getcap /usr/bin/frondly | grep cap_net_bind_service=ep
+          test -f /usr/lib/udev/rules.d/70-frondly.rules
+          sha256sum ./*_arm64.deb
+          apt-get remove -y frondly
+          test ! -e /usr/bin/frondly
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trixie-arm64
+          path: /build/*_arm64.deb
+          if-no-files-found: error
