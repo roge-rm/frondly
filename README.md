@@ -55,7 +55,7 @@ Download the Fedora 45 RPM and `frondly-release-key.asc` from [Releases](https:/
 
 ```sh
 sudo rpmkeys --import frondly-release-key.asc
-sudo dnf install ./frondly-0.10.0-1.fc45.x86_64.rpm
+sudo dnf install ./frondly-0.10.0.fc45.x86_64.rpm
 ```
 
 ## Sync a Palm and an iPAQ
