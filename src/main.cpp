@@ -6,6 +6,7 @@
 #include <QStandardPaths>
 
 #include "AppWindow.h"
+#include "PortableProfile.h"
 #ifdef FRONDLY_HELPER_DIR
 #include "HelperPaths.h"
 #endif
@@ -43,6 +44,17 @@ int main(int argc, char** argv) {
 #endif
     frondSync::SyncOptions options;
     options.root = QDir(parser.value(syncRoot)).absolutePath().toStdString();
+    if (portable::needsUpgrade(QString::fromStdString(options.root))) {
+        QMessageBox warning(QMessageBox::Warning, QObject::tr("Upgrade profiles?"),
+            QObject::tr("Earlier versions of Frondly and Frond can’t open upgraded profiles."), QMessageBox::Cancel);
+        warning.setInformativeText(QObject::tr("Frondly saves a copy of each older profile database beside it before upgrading it. "
+                                              "To back up the whole sync folder first, cancel and copy the folder below."));
+        warning.setDetailedText(QString::fromStdString(options.root));
+        warning.addButton(QObject::tr("Allow upgrades"), QMessageBox::AcceptRole);
+        warning.setDefaultButton(QMessageBox::Cancel);
+        warning.exec();
+        if (warning.buttonRole(warning.clickedButton()) != QMessageBox::AcceptRole) return 0;
+    }
     frondSync::SyncManager::Get().Configure(options);
 
     AppWindow window(portNumber, QString::fromStdString(options.root));

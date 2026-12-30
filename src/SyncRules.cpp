@@ -1,3 +1,5 @@
+#include "RecordPolicy.h"
+#include "sync/PimRules.h"
 #include <QJsonArray>
 #include "RecordSnapshot.h"
 #include "SyncRules.h"
@@ -225,5 +227,61 @@ Decision review(SyncProfile& profile, PimKind kind, const PimRecord* computer, c
         return Decision::apply;
     }
     return defer();
+}
+}
+
+
+namespace frondSync {
+void configureAirJudge(SyncJudge& judge, const std::vector<PimKind>& kinds) {
+    const auto rules = activeRules();
+    const bool privates = privateSyncEnabled();
+    for (const auto kind : kinds) {
+        const auto policy = rule(kind);
+        judge.rules[kind] = {SyncDirection(policy.direction), policy.deletes, privates, policy.preview};
+    }
+    if (!rules) return;
+    judge.previewAll = rules->previewAll;
+    judge.askAllRemovals = rules->coordinated;
+    judge.decideRemovals = [rules](const SyncRemovals& batch) {
+        const auto message = QString("%1\nRemove %2 of %3 linked items%5 from the %4?")
+            .arg(PimKindName(batch.kind)).arg(batch.count).arg(batch.linked)
+            .arg(batch.from == SyncSide::device ? "handheld" : "computer")
+            .arg(batch.linked ? QString(" (%1%)").arg(100LL * batch.count / batch.linked) : QString());
+        return rules->ask && rules->ask(message.toStdString(), 1) == "apply";
+    };
+    judge.decide = [rules](const SyncChange& change) {
+        if (!rules->ask) return SyncDecision::defer;
+        const bool conflict = change.what == SyncChange::What::conflict;
+        const auto title = QString("%1   %2").arg(PimKindName(change.kind),
+            change.possibleMatch ? "Possible duplicate" : conflict ? "Both changed" : change.to == SyncSide::device ? "Computer → handheld" : "Handheld → computer");
+        const auto text = QJsonDocument(QJsonArray{title, describeRecord(change.computer ? &*change.computer : nullptr),
+            describeRecord(change.device ? &*change.device : nullptr)}).toJson(QJsonDocument::Compact).toStdString();
+        const auto answer = rules->ask(text, conflict ? (change.Allows(SyncDecision::both) ? 3 : 2) : 1);
+        const auto decision = answer == "apply" ? SyncDecision::apply : answer == "both" ? SyncDecision::both :
+            answer == "handheld" ? SyncDecision::handheld : answer == "computer" ? SyncDecision::computer : SyncDecision::defer;
+        return change.Allows(decision) ? decision : SyncDecision::defer;
+    };
+}
+
+frondDevice::JobControl configureSync(frondDevice::SyncRequest& request, const std::vector<PimKind>& kinds) {
+    SyncJudge judge;
+    configureAirJudge(judge, kinds);
+    if (activeRules()) request.rules = std::move(judge.rules);
+    request.previewAll = judge.previewAll;
+    request.askAllRemovals = judge.askAllRemovals;
+    frondDevice::JobControl control;
+    control.decideMatch = judge.decide;
+    control.decide = std::move(judge.decide);
+    control.decideRemovals = std::move(judge.decideRemovals);
+    return control;
+}
+
+void recordReceipts(const std::vector<SyncReceipt>& receipts) {
+    if (const auto rules = activeRules()) {
+        for (const auto& receipt : receipts) {
+            rules->outbound += receipt.toDevice;
+            rules->skipped += receipt.deferred + receipt.skipped + receipt.privates + receipt.unsupported;
+        }
+    }
 }
 }

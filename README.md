@@ -22,6 +22,7 @@ Open **Personal data** to see your contacts, calendar, tasks and memos. You can 
 | Palm OS | [USB](docs/connect.md#palm-with-a-usb-cable), [serial cradle](docs/connect.md#palm-with-a-serial-cradle), [Network HotSync](docs/connect.md#palm-over-a-network), [infrared](docs/connect.md#infrared-via-pollen) | Contacts, calendar, tasks and memos. HotSync also backs up the Palm’s databases. |
 | [Pocket PC 2003 and 2003 SE](docs/connect.md#pocket-pc-2003) | USB, [infrared](docs/connect.md#infrared-via-pollen) | Pocket Outlook contacts, appointments, tasks and typed notes, including notes outside the sync folder |
 | [Windows Mobile 5 and 6](docs/connect.md#windows-mobile) | USB or ActiveSync over IP, including a network connection over USB | Pocket Outlook contacts, appointments and tasks, files and plain-text notes in the sync folder |
+| [Psion EPOC](docs/connect.md#psion-epoc) | Serial cable | Browse folders, copy files to the computer and back up a drive. Read-only, untested on a real Psion. |
 
 I’ve synced a Palm TX, HP iPAQ h4350 and HP iPAQ rx5915 on Linux. I’ve also backed up a Zire 72 and Sony CLIÉ TG50 over USB. My TX can freeze during Wi-Fi HotSync, so I use USB.
 
@@ -54,7 +55,7 @@ Download the RPM for your Fedora version and `frondly-release-key.asc` from [Rel
 
 ```sh
 sudo rpmkeys --import frondly-release-key.asc
-sudo dnf install ./frondly-0.9.0-1.fc45.x86_64.rpm
+sudo dnf install ./frondly-0.10.0-1.fc45.x86_64.rpm
 ```
 
 ## Sync a Palm and an iPAQ

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Frondly VERSION 0.9.0 LANGUAGES C CXX)
+project(Frondly VERSION 0.10.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -23,6 +23,8 @@ set(adapted "${CMAKE_CURRENT_BINARY_DIR}/frond-adapted")
 set(adaptation_patch "${CMAKE_CURRENT_SOURCE_DIR}/cmake/frondly.patch")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${adaptation_patch}")
 foreach(source IN ITEMS
+        "${frond_sync}/PimRules.cpp"
+        "${frond_common}/device/PalmPim.cpp"
         "${frond_desktop}/SyncFiles.cpp"
         "${frond_desktop}/SyncWindow.cpp"
         "${frond_desktop}/SyncWindow.h"
@@ -32,12 +34,9 @@ foreach(source IN ITEMS
         "${frond_sync}/HotSync.cpp"
         "${frond_sync}/Dlp.cpp"
         "${frond_sync}/PalmDb.cpp"
+        "${frond_common}/device/PocketOutlookPim.cpp"
         "${frond_sync}/AirSync.cpp"
-        "${frond_sync}/PocketOutlookRecord.cpp"
-        "${frond_sync}/PocketOutlookSync.cpp"
-        "${frond_sync}/PimSync.cpp"
         "${frond_sync}/SyncManager.cpp"
-        "${frond_sync}/SynceRapi.c"
         "${frond_sync}/Link.cpp"
         "${frond_sync}/PalmConduit.cpp"
         "${frond_sync}/PalmConduitProcess.h")
@@ -55,6 +54,16 @@ endif()
 
 add_library(frond-sync STATIC
     src/SyncRules.cpp
+    "${frond_common}/device/PsionDevice.cpp"
+    "${frond_common}/plp/PlpLink.cpp"
+    "${frond_common}/plp/PlpNcp.cpp"
+    "${frond_common}/plp/PlpServices.cpp"
+    "${frond_common}/plp/PlpSis.cpp"
+    "${frond_common}/sync/EpocAgenda.cpp"
+    "${frond_common}/sync/EpocPim.cpp"
+    "${frond_common}/sync/EpocStore.cpp"
+    "${frond_common}/sync/PsionBackup.cpp"
+    "${frond_common}/sync/PsionSync.cpp"
     src/Rescue.cpp
     src/Storage.cpp src/PalmStorage.cpp
     src/Recovery.cpp
@@ -72,19 +81,28 @@ add_library(frond-sync STATIC
     "${adapted}/PalmConduit.cpp"
     "${adapted}/PalmDb.cpp"
     "${frond_sync}/PimRecord.cpp"
-    "${adapted}/PimSync.cpp"
+    "${frond_sync}/PimSync.cpp"
     "${frond_sync}/PocketOutlookNote.cpp"
-    "${adapted}/PocketOutlookRecord.cpp"
-    "${adapted}/PocketOutlookSync.cpp"
+    "${frond_sync}/PocketOutlookRecord.cpp"
+    "${frond_sync}/PocketOutlookSync.cpp"
     "${frond_sync}/PwiNote.cpp"
     "${frond_sync}/Rra.cpp"
     "${frond_sync}/SqliteBuild.c"
     "${adapted}/SyncManager.cpp"
     "${frond_sync}/SyncStore.cpp"
-    "${adapted}/SynceRapi.c"
+    "${frond_sync}/SynceRapi.c"
+    "${frond_sync}/DlpVfs.cpp"
+    "${adapted}/PocketOutlookPim.cpp"
+    "${adapted}/PalmPim.cpp"
+    "${frond_common}/device/PalmDevice.cpp"
+    "${frond_common}/device/WindowsMobilePim.cpp"
+    "${adapted}/PimRules.cpp"
+    "${frond_sync}/PimMerge.cpp"
+    "${frond_common}/device/WindowsMobileDevice.cpp"
+    "${frond_common}/device/DeviceSession.cpp"
     "${frond_sync}/Wbxml.cpp"
 )
-target_include_directories(frond-sync PUBLIC "${frond_common}" PRIVATE "${frond_sync}" src)
+target_include_directories(frond-sync PUBLIC "${frond_common}" PRIVATE "${frond_sync}" "${frond_common}/device" src)
 target_link_libraries(frond-sync PRIVATE Threads::Threads Qt6::Core)
 
 # Pocket PCs and Windows Mobile on a USB cable.
@@ -123,7 +141,7 @@ endif()
 qt_add_executable(frondly WIN32 MACOSX_BUNDLE
     src/main.cpp
     src/BackupPolicy.cpp
-    src/AppWindow.cpp src/LegacyImport.cpp src/LegacyWizard.cpp src/RulesWindow.cpp src/StorageWindow.cpp src/Organiser.cpp src/BackupPage.cpp src/BackupBrowser.cpp src/NotePreview.cpp src/NoteViewer.cpp src/PalmExtras.cpp
+    src/AppWindow.cpp src/PsionWindow.cpp src/LegacyImport.cpp src/LegacyWizard.cpp src/RulesWindow.cpp src/StorageWindow.cpp src/Organiser.cpp src/BackupPage.cpp src/BackupBrowser.cpp src/NotePreview.cpp src/NoteViewer.cpp src/PalmExtras.cpp
     src/Theme.cpp
     src/DeviceSetup.cpp
     src/DeviceConnection.cpp
@@ -209,6 +227,7 @@ if(APPLE)
 endif()
 install(FILES
     LICENSE
+    "${FROND_SOURCE_DIR}/licences/arduinojson-LICENSE"
     "${FROND_SOURCE_DIR}/licences/sqlite-PUBLIC-DOMAIN"
     "${FROND_SOURCE_DIR}/licences/synce-LICENSE"
     "${FROND_SOURCE_DIR}/licences/zip-UNLICENSE"
@@ -221,6 +240,10 @@ if(FRONDLY_TEST_CONNECTION)
     add_executable(test-legacy tests/LegacyTest.cpp src/LegacyImport.cpp "${adapted}/SyncFiles.cpp")
     target_include_directories(test-legacy PRIVATE "${frond_desktop}")
     add_executable(test-portable tests/PortableProfileTest.cpp)
+    add_executable(test-psion tests/PsionTest.cpp)
+    target_include_directories(test-psion PRIVATE src)
+    target_link_libraries(test-psion PRIVATE frond-sync Qt6::Core)
+    add_test(NAME psion COMMAND test-psion)
     add_executable(test-storage tests/StorageTest.cpp src/StorageWindow.cpp)
     add_executable(test-notes tests/NotePreviewTest.cpp src/NotePreview.cpp src/PalmExtras.cpp)
     add_executable(test-policy tests/BackupPolicyTest.cpp src/BackupPolicy.cpp)
@@ -320,7 +343,7 @@ if(FRONDLY_TEST_PIM)
         target_link_libraries(test-sources-page PRIVATE frondly-pim Qt6::Widgets Qt6::Network)
         add_test(NAME sources-page COMMAND test-sources-page)
         set_tests_properties(sources-page PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen TIMEOUT 300)
-        add_executable(test-app-window tests/AppWindowTest.cpp src/BackupPolicy.cpp src/AppWindow.cpp src/LegacyImport.cpp src/LegacyWizard.cpp src/RulesWindow.cpp src/StorageWindow.cpp src/Organiser.cpp src/BackupPage.cpp src/BackupBrowser.cpp src/NotePreview.cpp src/NoteViewer.cpp src/PalmExtras.cpp src/Theme.cpp src/DeviceSetup.cpp
+        add_executable(test-app-window tests/AppWindowTest.cpp src/BackupPolicy.cpp src/AppWindow.cpp src/PsionWindow.cpp src/LegacyImport.cpp src/LegacyWizard.cpp src/RulesWindow.cpp src/StorageWindow.cpp src/Organiser.cpp src/BackupPage.cpp src/BackupBrowser.cpp src/NotePreview.cpp src/NoteViewer.cpp src/PalmExtras.cpp src/Theme.cpp src/DeviceSetup.cpp
             src/DeviceConnection.cpp src/PalmUsb.cpp src/PocketPc.cpp src/DeviceConnection.h src/pim/PimSourcesPage.cpp
             src/onenote/ConnectedHandheld.cpp src/onenote/OneNoteCodec.cpp src/onenote/OneNotePage.cpp
             src/onenote/OneNoteSync.cpp "${adapted}/InstallerRunner.cpp"

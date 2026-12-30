@@ -24,6 +24,7 @@ struct Store {
     QString label;
     bool locked = false, databases = false;
     std::function<qint64()> available;
+    std::function<qint64(QString)> spaceAt;
     std::function<QList<Entry>(QString)> list;
     std::function<void(QString,Sink)> read;
     std::function<void(QString,QIODevice&,QDateTime,const Progress&)> create;
@@ -31,16 +32,15 @@ struct Store {
     std::function<void(QString,QString)> rename;
     std::function<void(QString)> validate;
     std::function<QString(QByteArray)> install;
+    std::function<bool()> usable;
 };
 using Stores = QList<Store>;
 using Alive = std::function<bool()>;
 using Session = std::function<void(Stores,const Alive&,QString)>;
 struct Browser { Session run; };
 std::shared_ptr<Browser> window(QWidget*,QString,QString,QString);
-using Install = std::function<bool(const frondSync::PalmDb&,std::string&)>;
-Stores palm(frondSync::DlpClient&,frondSync::PacketLink&,const frondSync::SysInfo&,
-            std::vector<frondSync::DbInfo>,frondSync::ReadPalm,Install);
-Store mobile(FrondRapi*);
+Stores palm(frondSync::DlpClient&,const frondSync::SysInfo&,std::vector<frondSync::DbInfo>,Alive& idle);
+Store mobile(FrondRapi*,bool infrared=false);
 Store local(QString);
 void require(bool,QString);
 void validName(QString);

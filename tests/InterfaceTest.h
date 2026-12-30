@@ -47,6 +47,27 @@ void interfaceTest() {
     CHECK(window.findChild<QListWidget*>("navigation")->count()==5);
     CHECK(shows(window,"Profile Home"));
     capture("devices");
+#ifdef FRONDLY_SERIAL
+    auto* psion = button(window, "Psion EPOC files…");
+    CHECK(psion->isVisible());
+    QTimer::singleShot(0, [&] {
+        auto* dialog = QApplication::activeModalWidget();
+        CHECK(dialog && !button(*dialog, "Back up drive…")->isEnabled());
+        QComboBox* port = nullptr;
+        for (auto* box : dialog->findChildren<QComboBox*>())
+            if (box->isEditable()) port = box;
+        CHECK(port);
+        port->setEditText(backup.filePath("missing-serial-port"));
+        auto* start = button(*dialog, "Connect read-only");
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            start->click();
+            CHECK(until([&] { return start->isEnabled(); }));
+            CHECK(!button(*dialog, "Back up drive…")->isEnabled());
+        }
+        button(*dialog, "Disconnect and close")->click();
+    });
+    psion->click();
+#endif
     auto* device = tabs("Device sections");
     CHECK(device);
     device->setCurrentIndex(2);

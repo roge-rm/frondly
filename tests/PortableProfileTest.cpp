@@ -1,5 +1,6 @@
 #include "PortableProfile.h"
 #include "sync/SyncStore.h"
+#include "sync/vendor/sqlite/sqlite3.h"
 #include "sync/PalmDb.h"
 
 #include <QCoreApplication>
@@ -26,6 +27,37 @@ int main(int argc, char** argv) {
     CHECK(original.isValid() && exported.isValid() && imported.isValid());
     const auto root = imported.path();
     std::string error;
+    {
+        QTemporaryDir legacy;
+        CHECK(legacy.isValid() && !needsUpgrade(legacy.path()));
+        SyncLibrary library;
+        ProfileInfo info;
+        CHECK(library.Open(legacy.path().toStdString(), error));
+        CHECK(library.CreateProfile("Earlier", info, error) && !needsUpgrade(legacy.path()));
+        const auto folder = library.ProfilePath(info);
+        sqlite3* db{};
+        CHECK(sqlite3_open((folder + "/profile.db").c_str(), &db) == SQLITE_OK);
+        CHECK(sqlite3_exec(db, "DROP TABLE pim_held; PRAGMA user_version=3", nullptr, nullptr, nullptr) == SQLITE_OK);
+        QString refused;
+        CHECK(sqlite3_exec(db, "INSERT INTO device_value(device_key,key,value) VALUES('airsync:test/Contacts','frondly-held-1','1')",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+        CHECK(exportProfile(legacy.path(), info.id, exported.path(), false, refused).contains("pending Windows Mobile"));
+        CHECK(sqlite3_exec(db, "UPDATE device_value SET value='' WHERE key='frondly-held-1'", nullptr, nullptr, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_close(db) == SQLITE_OK);
+        CHECK(needsUpgrade(legacy.path()) && needsUpgrade(legacy.path()));
+        QString oldBundle;
+        CHECK(exportProfile(legacy.path(), info.id, exported.path(), false, oldBundle).isEmpty());
+        CHECK(needsUpgrade(legacy.path()));
+        SyncProfile upgraded;
+        CHECK(upgraded.Open(folder, error) && upgraded.Upgraded());
+        CHECK(QFile::exists(QString::fromStdString(folder + "/" + upgraded.OlderCopy())));
+        CHECK(!needsUpgrade(legacy.path()));
+        PimHeld held;
+        held.guestId = 1;
+        held.payload = {1};
+        CHECK(upgraded.SaveHeldChange("airsync:test/Contacts", held, error));
+        CHECK(exportProfile(legacy.path(), info.id, exported.path(), false, oldBundle).contains("pending Windows Mobile"));
+    }
     PimRecord record;
     record.fields["text"] = "Buy milk";
     record.category = "Home";
@@ -40,6 +72,24 @@ int main(int argc, char** argv) {
         pc = store.PcId();
         CHECK(store.SavePimRecord(record, error));
         CHECK(store.SavePimLink("scope", {42, record.id, record.revision, "hash"}, error));
+        auto another = record;
+        another.id = 0;
+        CHECK(store.SavePimRecord(another, error));
+        std::vector<PimDuplicate> pairs;
+        bool undo{};
+        CHECK(store.FindDuplicates(pairs, undo, error) && pairs.size() == 1);
+        {
+            ProfileSyncLock lock;
+            CHECK(lock.Acquire(library.Root(), info.id, error));
+            CHECK(store.ResolveDuplicates(pairs, true, error));
+            for (int i = 0; i < 2; ++i) {
+                PimRecord next;
+                next.fields["text"] = "Return books";
+                CHECK(store.SavePimRecord(next, error));
+            }
+            CHECK(store.FindDuplicates(pairs, undo, error) && pairs.size() == 1);
+            CHECK(store.ResolveDuplicates(pairs, false, error));
+        }
         PalmDb db;
         db.name = "Install";
         db.creator = FourCc("TEST");
@@ -115,6 +165,15 @@ int main(int argc, char** argv) {
     const auto got = store.FindPimRecord(record.id);
     CHECK(got && got->fields == record.fields && got->category == record.category);
     CHECK(store.PimLinks("scope", error).size() == 1);
+    std::vector<PimDuplicate> pairs;
+    bool undo{};
+    CHECK(store.FindDuplicates(pairs, undo, error) && pairs.empty() && undo);
+    {
+        ProfileSyncLock lock;
+        CHECK(lock.Acquire(library.Root(), info->id, error));
+        CHECK(store.UndoDuplicates(error));
+        CHECK(store.FindDuplicates(pairs, undo, error) && pairs.size() == 1 && !undo);
+    }
     CHECK(store.DeviceValue("service", "password").empty());
     CHECK(store.DeviceValue("frondly:desktop-pim", "state-v1").find("omit") == std::string::npos);
     auto queued = store.InstallQueue(true);

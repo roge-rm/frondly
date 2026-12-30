@@ -7,6 +7,7 @@ class QJsonArray;
 class QString;
 class QJsonObject;
 #include "sync/SyncStore.h"
+#include "device/DeviceJobs.h"
 
 namespace frondSync {
 enum class Direction { both, receive, send, off };
@@ -21,6 +22,11 @@ enum class Decision { defer, apply, handheld, computer, both };
 constexpr bool largeRemoval(int count, int linked) {
     return count > 0 && (count >= linked || count >= 20 || (count >= 3 && count * 4 >= linked));
 }
+
+class SyncJudge;
+void configureAirJudge(SyncJudge&, const std::vector<PimKind>&);
+frondDevice::JobControl configureSync(frondDevice::SyncRequest&, const std::vector<PimKind>&);
+void recordReceipts(const std::vector<SyncReceipt>&);
 
 struct SyncRules {
     std::string scope, noteProfile;

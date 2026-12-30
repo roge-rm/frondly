@@ -233,7 +233,15 @@ The Palm product and ROM version must match. Older backups without a product ID 
 
 Frondly adds a missing database and reads it back. It leaves different databases alone. If the cable comes out, reconnect the same Palm, select the same item and use the same parent folder for the target backup. Keep the `.restore.json` journal beside it. Check the Palm itself, since two reset handhelds of the same model can look alike.
 
+## Upgrade an older profile
+
+Earlier versions of Frondly and Frond can’t open an upgraded profile. To keep a complete backup, cancel the upgrade, close both programs and copy the sync folder shown in **Show Details** to a private location.
+
+Choose **Allow upgrades** to continue. As each older profile opens, Frondly saves its previous database as `profile-v3.db` in the profile folder, adding a number if needed. That copy excludes files outside the database and any changes made after the upgrade.
+
 ## Move your profiles
+
+Resolve pending Windows Mobile changes before exporting. The portable copy leaves out the partnership that identifies those changes.
 
 1. In **Personal data**, select a profile. Choose **Profile tools**, **Export profile…**. Choose whether to include Palm backups and tick any dated copies to take with you.
 2. Copy the entire new folder to the other computer. Keep it private. The export leaves out service sign-ins. Personal records, apps and files can contain private data.
@@ -262,7 +270,11 @@ Frondly uses the old Skip setting for **Off**. A queued one-time replacement doe
 
 ### Preview changes
 
-Tick **Preview** to check each change as it comes in. Turning a category back on selects this too. The computer and handheld columns show what each has now. **Apply** copies in the direction shown. **Leave for now** leaves this change out. Earlier changes still stand. On Windows Mobile the handheld has to send a deferred change again.
+Tick **Preview** to check each change as it comes in. Turning a category back on selects this too. The computer and handheld columns show what each has now. **Apply** copies in the direction shown. **Leave for now** leaves this change out. Earlier changes still stand.
+
+On Windows Mobile 5 and 6, Frondly saves deferred contacts, appointments and tasks in the profile. Sync again with the direction you want. A deletion saved from an earlier sync always needs your approval. To review a change to a private profile record, use **Sync private records…**.
+
+Older versions of Frondly didn’t save the contents of deferred Windows Mobile changes. After upgrading, check both copies before you choose which one to keep.
 
 If both copies changed, choose which one to use, leave them for now or keep both when offered. Private values stay hidden. A file preview shows the name and sizes. If something changes during a preview, sync again. Windows Mobile sends a snapshot of an edit. An edit made on the handheld after that request can only show up on a later request.
 
@@ -295,3 +307,11 @@ Tick **Sync everything when I connect** to use the same steps from **Connect** o
 Click **Retry unfinished sync**. If the handheld finished, Frondly can retry the remaining desktop sources after you unplug it, even after you close and reopen Frondly. If the handheld still needs a sync, Frondly checks the desktop again first. If you changed the source or edited the profile since the handheld finished, check the selected sources and start a new sync.
 
 **Sync pending** beside another handheld means the shared profile changed during the run. Connect that handheld to bring it up to date. Its own sync rules still apply.
+
+## Psion EPOC
+
+Connect the serial cable and turn on **Remote link** on the Psion. In **Devices**, choose **Psion EPOC files…**, select the serial port and the same baud rate as the Psion, then click **Connect read-only**. This needs Qt Serial Port.
+
+Open a drive and select a file to **Download…**, or choose **Back up drive…** to save the whole drive. Frondly leaves programs running on the Psion. If the backup lists files it skipped, close the programs using them and try again.
+
+This is for EPOC machines such as the Revo and Series 5mx. The Series 3 and Siena use a different protocol.

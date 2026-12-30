@@ -132,13 +132,22 @@ struct MobileSimulator {
             }
             case 0x43: ++versions; return words({8, 0, 1});
             case 0x28: ++folders; return failFolder ? words({8, 5, 0}) : words({8, 0, 1});
+            case 0x14:
+                if (text(body) == "\\My Documents") return words({8,0,16});
+                return files.contains(text(body)) ? words({8,0,32}) : words({8,2,UINT32_MAX});
+            case 0x5c: return words({32,0,1,1u<<25,0,1u<<26,0,1u<<25,0});
+            case 0x42: return words({8,0,1});
             case 0x1a: {
                 ++lists;
                 const auto pattern = text(body);
-                if (listDocuments && pattern.endsWith("\\*")) {
+                if (listDocuments || (pattern.endsWith(".cab") && files.contains(pattern))) {
                     const auto prefix = pattern.chopped(1);
                     QMap<QString,int> children;
                     for (auto it=files.begin(); it!=files.end(); ++it) {
+                        if (!pattern.endsWith("\\*")) {
+                            if (pattern == it.key()) children[pattern.section('\\',-1)] = it.value().size();
+                            continue;
+                        }
                         if (!it.key().startsWith(prefix)) continue;
                         const auto tail = it.key().mid(prefix.size());
                         children[tail.section('\\',0,0)] = tail.contains('\\') ? -1 : it.value().size();
@@ -146,7 +155,9 @@ struct MobileSimulator {
                     QByteArray rows;
                     for (auto it=children.begin(); it!=children.end(); ++it) {
                         QByteArray name(reinterpret_cast<const char*>(it.key().utf16()),(it.key().size()+1)*2);
-                        rows += words({uint32_t(name.size()),it.value()<0 ? 16u : 32u,0,uint32_t(std::max(0,it.value()))}) + name;
+                        rows += words({uint32_t(name.size()),it.value()<0 ? 16u : 32u});
+                        if (number(body, body.size()-4) & 8) rows += words({0,0});
+                        rows += words({0,uint32_t(std::max(0,it.value()))}) + name;
                     }
                     return words({uint32_t(12+rows.size()),0,1,uint32_t(children.size())}) + rows;
                 }
@@ -159,7 +170,7 @@ struct MobileSimulator {
                 const auto path = text(body);
                 const bool writes = number(body, 4 + int(number(body, 0))) & 0x40000000;
                 if (!writes && !files.contains(path)) return words({8, 2, UINT32_MAX});
-                if (writes) files[path].clear();
+                if (writes && number(body, 12 + int(number(body, 0))) != 3) files[path].clear();
                 open = path;
                 offset = 0;
                 return words({8, 0, 7});

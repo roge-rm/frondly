@@ -1,11 +1,14 @@
 #include "HandheldCheck.h"
-#include "RapiRead.h"
+#include "sync/ActiveSyncWire.h"
+namespace frondSync { FrondRapiStream RapiByteStream(SyncStream&); }
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QBuffer>
 #include "Storage.h"
 #include <atomic>
 #include <functional>
+#include <map>
+#include <set>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -1491,9 +1494,10 @@ bool pocketPcCalendarAndTasks() {
     std::string error;
     meeting = *session.store.FindPimRecord(meeting.id);
     CHECK(session.store.DeletePimRecord(meeting.id, meeting.revision, error));
+    // The handheld keeps its original ID. Its conflicting copy on the computer has a new one.
     device.removeRecord(Simulator::tasks, shovel);
     CHECK(session.sync() && session.says("0 to the device, 0 from it, 2 deleted") && device.recordDeletes == 1);
-    CHECK(calendar() == QStringList{"Dentist 2027-01-15 13:00 14:00"} && tasks() == QStringList({"Shovel there 2027-01-16", "Sweep 2027-01-20"}) && same());
+    CHECK(calendar() == QStringList{"Dentist 2027-01-15 13:00 14:00"} && tasks() == QStringList({"Shovel here 2027-01-16", "Sweep 2027-01-20"}) && same());
 
     // One kind the handheld doesn't have doesn't stop the others.
     device.noTasks = true;
@@ -1581,7 +1585,20 @@ bool airDetails(frondSync::PimKind kind) {
     SyncProfile profile;
     std::string error;
     CHECK(profile.Open(test.folder.toStdString(), error));
+    // The device sends a change based on its old copy immediately after the desktop edit.
+    HandheldCheck check;
+    check.rules = std::make_shared<SyncRules>();
+    int conflicts = 0;
+    check.rules->ask = [&](const std::string&, int choices) {
+        if (choices >= 2) ++conflicts;
+        return choices >= 2 ? "handheld" : "apply";
+    };
+    struct Reset { ~Reset() { SetHandheldCheck({}); } } reset;
+    SetHandheldCheck(check);
+    SyncJudge judge;
+    configureAirJudge(judge, {kind});
     AirSyncServer server(profile, "winmo:details", {kind});
+    server.SetJudge(judge);
     server.SetDeviceTimeZone(AirSyncBase64(Bytes(172)));
     WbxmlNode original(0, 0x1d);
     const int page = contact ? 1 : calendar ? 4 : 9;
@@ -1676,21 +1693,91 @@ bool airDetails(frondSync::PimKind kind) {
             auto rows = profile.PimRecords(kind);
             CHECK(rows.size() == 1);
             auto& row = rows.front();
-            CHECK(!row.extras.count("airsync.moved") && !row.extras.count("airsync.attendees") &&
+            CHECK((!row.extras.count(pimMovedKey) || row.extras.at(pimMovedKey).empty()) && !row.extras.count("airsync.attendees") &&
                   !row.extras.count("airsync.taskRepeat") && !row.extras.count("airsync.reminderTime"));
             row.secret = true;
             CHECK(profile.SavePimRecord(row, error));
         } else if (pass == 4) {
             const auto rows = profile.PimRecords(kind);
             CHECK(rows.size() == 1 && rows.front().secret);
+            if (!contact) CHECK(conflicts == 1);
+            CHECK(server.Waiting() == 1);
         }
     }
     return true;
 }
 
-bool airRules() {
+// After receiving a reply WM5 can advance its key without repeating a refused item.
+bool airDeferred() {
     using namespace frondSync;
-    TestProfile test("AirSync rules");
+    TestProfile test("AirSync deferred changes");
+    HandheldCheck check;
+    check.rules = std::make_shared<SyncRules>();
+    check.rules->scope = "frondly-rules:held";
+    check.rules->ask = [](const std::string&, int) { return "apply"; };
+    struct Reset { ~Reset() { SetHandheldCheck({}); } } reset;
+    SetHandheldCheck(check);
+    const auto kind = PimKind::contacts;
+    std::string key = "0", error;
+    std::map<std::string, std::string> ids;
+    for (int pass = 0; pass < 6; ++pass) {
+        SyncProfile profile;
+        CHECK(profile.Open(test.folder.toStdString(), error));
+        SyncJudge judge;
+        AirSyncServer server(profile, "winmo:held", {kind});
+        check.rules->items[0].direction = pass == 2 || pass == 3 ? Direction::send : Direction::both;
+        configureAirJudge(judge, {kind});
+        server.SetJudge(judge);
+        WbxmlNode frame(0, 5);
+        auto& folder = frame.Add(0, 0x1c).Add(0, 0x0f);
+        folder.Add(0, 0x0b, key);
+        folder.Add(0, 0x12, AirSyncFolderId(kind));
+        if (pass) folder.Add(0, 0x13, "1");
+        if (pass == 1 || pass == 2) {
+            auto& commands = folder.Add(0, 0x16);
+            const auto add = [&](const std::string& name) {
+                auto& item = commands.Add(0, 7);
+                item.Add(0, 0x0c, name);
+                item.Add(0, 0x1d).Add(1, 0x1f, name);
+            };
+            if (pass == 1) {
+                add("Alice");
+                add("Ben");
+            } else {
+                CHECK(!ids["Alice"].empty() && !ids["Ben"].empty());
+                auto& edit = commands.Add(0, 8);
+                edit.Add(0, 0x0d, ids["Alice"]);
+                edit.Add(0, 0x1d).Add(1, 0x1f, "Ally");
+                commands.Add(0, 9).Add(0, 0x0d, ids["Ben"]);
+                add("Claire");
+            }
+        }
+        const auto answer = server.Handle({"POST", "/Microsoft-Server-ActiveSync?Cmd=Sync", {}, EncodeWbxml(frame)});
+        WbxmlNode result;
+        CHECK(answer.status == 200 && DecodeWbxml(answer.body.data(), answer.body.size(), result, error));
+        const auto* collections = result.Find(0, 0x1c);
+        const auto* reply = collections ? collections->Find(0, 0x0f) : nullptr;
+        CHECK(reply && reply->Text(0, 0x0e) == "1" && !reply->Find(0, 0x16));
+        key = reply->Text(0, 0x0b);
+        if (const auto* responses = reply->Find(0, 0x06))
+            for (const auto& item : responses->children)
+                if (item.tag == 7) ids[item.Text(0, 0x0c)] = item.Text(0, 0x0d);
+        server.FinishReceipts();
+        CHECK(profile.HeldChanges("airsync:winmo:held/Contacts", error).size() == (pass == 2 || pass == 3 ? 3 : 0));
+        if (!pass) continue;
+        auto rows = profile.PimRecords(kind);
+        CHECK(rows.size() == 2);
+        std::set<std::string> names;
+        for (auto& record : rows) names.insert(record.fields["firstName"]);
+        CHECK(names.count(pass < 4 ? "Alice" : "Ally"));
+        CHECK(names.count(pass < 4 ? "Ben" : "Claire"));
+    }
+    return true;
+}
+
+bool airRules(bool legacyReply = false, bool fallback = false) {
+    using namespace frondSync;
+    TestProfile test(fallback ? "AirSync default privacy" : legacyReply ? "AirSync legacy rules" : "AirSync rules");
     SyncProfile profile;
     std::string error;
     CHECK(profile.Open(test.folder.toStdString(),error));
@@ -1708,10 +1795,15 @@ bool airRules() {
     local.fields["firstName"] = "Computer";
     CHECK(profile.SavePimRecord(local,error));
     const auto folderId = AirSyncFolderId(kind);
-    AirSyncServer server(profile,"winmo:rules",{kind});
+
     std::string key = "0", id;
     for (int pass = 0; pass < 6; ++pass) {
         rules.items[0] = {pass < 2 ? Direction::receive : pass == 3 ? Direction::send : Direction::both, pass != 4,false};
+        SyncJudge judge;
+        configureAirJudge(judge, {kind});
+        if (fallback && pass == 5) judge.rules.clear();
+        AirSyncServer server(profile,"winmo:rules",{kind});
+        server.SetJudge(judge);
         WbxmlNode frame(0,5);
         auto& folder = frame.Add(0,0x1c).Add(0,0x0f);
         folder.Add(0,0x0b,key);
@@ -1741,8 +1833,34 @@ bool airRules() {
         else {
             CHECK(profile.FindPimRecord(local.id)->deleted && asked == 1);
             CHECK(server.Handle(request).body == answer.body && asked == 1);
+            const std::string scope = "airsync:winmo:rules/Contacts";
+            const auto cached = profile.DeviceValue(scope, "airsync-delete-reply");
+            CHECK(cached.size() > 128 && cached[128] == ':');
+            if (legacyReply) {
+                const auto header = cached.find(';', 128);
+                CHECK(header != std::string::npos);
+                CHECK(profile.SetDeviceValue(scope, "airsync-delete-reply",
+                    cached.substr(0,128) + "Lrules2/2/2/2/2/" + cached.substr(header+1), &error));
+            } else rules.items[0].direction = Direction::receive;
+            SyncJudge retry;
+            configureAirJudge(retry, {kind});
+            if (fallback) {
+                retry.rules.clear();
+                check.includePrivate = [] { return true; };
+                SetHandheldCheck(check);
+            }
+            AirSyncServer resumed(profile,"winmo:rules",{kind});
+            resumed.SetJudge(retry);
+            const auto repeated = resumed.Handle(request);
+            WbxmlNode decoded;
+            CHECK(repeated.status == 200 && DecodeWbxml(repeated.body.data(), repeated.body.size(), decoded, error));
+            const auto* list = decoded.Find(0,0x1c);
+            const auto* next = list ? list->Find(0,0x0f) : nullptr;
+            CHECK(next && next->Text(0,0x0e) == "1" && next->Text(0,0x0b) != key && !next->Find(0,0x16));
+            CHECK(profile.FindPimRecord(local.id)->deleted && asked == 1);
         }
     }
+    rules.items[0].direction = Direction::both;
     rules.items[0].preview = true;
     auto edited = local;
     edited.id = 0;
@@ -1912,7 +2030,9 @@ bool palmRules() {
             CHECK(profile.PimRecords(PimKind::memos).size() == 2);
             continue;
         }
-        CHECK(until([&]{return session.stopped;}) && succeeded());
+        CHECK(until([&]{return session.stopped;}));
+        if (!succeeded()) qWarning() << pass << status().message.c_str();
+        CHECK(succeeded());
         CHECK(!palm.count(dlpWriteRecord) && !palm.count(dlpDeleteRecord));
         CHECK(profile.PimRecords(PimKind::memos).size() == (pass == 1 || pass == 3 ? 2 : 0));
         CHECK(prompts == (pass == 3 || pass == 4 ? 1 : 0));
@@ -2123,14 +2243,24 @@ bool pocketPcContactProblems() {
     device.cutOnDelete = false;
     const QString cut = "Pocket Outlook synced: 0 to the device, 0 from it, 0 deleted. "
                         "The last sync was cut off, so deletes wait for the next one, sync again to finish.";
-    CHECK(session.sync() && session.connection.leftOut() == cut && !session.connection.upToDate() && session.logged(cut));
+    CHECK(session.sync());
+    CHECK(session.connection.leftOut() == cut && !session.connection.upToDate() && session.logged(cut));
     CHECK(session.says(cut.toUtf8().constData()) && device.storedRecords(PocketPcSimulator::contacts).size() == 1);
     CHECK(session.sync() && session.connection.leftOut().isEmpty() && session.connection.upToDate() && device.storedRecords(PocketPcSimulator::contacts).isEmpty());
+
+    // An interrupted overwrite also leaves a new, unlinked contact alone on the first retry.
+    const auto key = pocketPc.key.toStdString();
+    device.addRecord(PocketPcSimulator::contacts, handheldContact({{"lastName", "Unlinked"}}));
+    CHECK(session.store.SetPimAction(key, PimKind::contacts, frondSync::PimAction::desktopOverwrites, error));
+    CHECK(session.store.SetDeviceValue(key, "replication-cut", "Contacts,", &error));
+    CHECK(session.sync() && device.storedRecords(PocketPcSimulator::contacts).size() == 1);
+    CHECK(session.connection.leftOut().contains("deletes wait"));
+    CHECK(session.sync() && device.storedRecords(PocketPcSimulator::contacts).isEmpty());
 
     session.save(PimKind::contacts, {{"firstName", "Large"}, {"lastName", "Note"}, {"note", std::string(70000, 'x')}});
     const QString skipped = "Pocket Outlook synced: 0 to the device, 0 from it, 0 deleted, 1 skipped.";
     CHECK(session.sync() && session.connection.leftOut() == skipped && session.logged(skipped) && device.storedRecords(PocketPcSimulator::contacts).isEmpty());
-    CHECK(session.logged("\"Large\" can't go to the handheld.") && session.contact("Note"));
+    CHECK(session.logged("Skipped records in Contacts.") && session.contact("Note"));
 
     // A partner slot that can't be read: files still sync, as a guest.
     auto registry = device.storedRegistry();
@@ -2608,6 +2738,12 @@ struct PocketOutlook {
     bool gotItem{false};
 
     PocketOutlook() { socket.connectToHost(local, 26675); }
+    // A fresh partnership uploads first. The desktop starts a second round for its own changes.
+    bool uploadFirst(MobileSimulator& mobile) {
+        if (!sync() || gotItem || !sync() || gotItem) return false;
+        mobile.syncing = false;
+        return until([&] { return mobile.syncing; });
+    }
     // One Sync with the key from the last answer.
     bool sync() {
         frondSync::WbxmlNode request(0, 0x05);
@@ -2674,7 +2810,7 @@ bool stopWhileBusy() {
             mobile.syncStarted = [&] { mobile.syncing = true; };
             CHECK(until([&] { return mobile.syncing; }));
             outlook = std::make_unique<PocketOutlook>();
-            CHECK(outlook->sync() && outlook->sync() && outlook->gotItem);
+            CHECK(outlook->uploadFirst(mobile) && outlook->sync() && outlook->gotItem);
         }
         // Past the end of a sync with a device that isn't busy.
         CHECK(!until([&] { return session->stopped; }, how == before ? 300 : 4000) && connection.syncing());
@@ -2717,7 +2853,7 @@ bool unconfirmedChange() {
         CHECK(until([&] { return mobile.syncing; }));
         PocketOutlook outlook;
         outlook.key = key;
-        if (!confirms) CHECK(outlook.sync());
+        if (!confirms) CHECK(outlook.uploadFirst(mobile));
         key = outlook.key;
         CHECK(outlook.sync() && outlook.gotItem);
         if (confirms) CHECK(outlook.sync() && !outlook.gotItem);
@@ -3465,7 +3601,7 @@ bool recoveryLinks() {
         palm.recordCount = pass ? 2 : 0;
         if (pass == 1) palm.stallAtRecord = 1;
         CHECK(until([&] { return session.stopped; }));
-        if (pass >= 2 && !succeeded()) qWarning() << status().message.c_str();
+        if ((pass >= 2) != succeeded()) qWarning() << pass << status().message.c_str();
         CHECK(pass >= 2 ? succeeded() : failed());
         CHECK(!palm.count(dlpWriteRecord) && !palm.count(dlpDeleteRecord));
         CHECK(profile.PimRecords(PimKind::memos).size() == 2);
@@ -3814,6 +3950,7 @@ bool storageSession(bool palm) {
         CHECK(until([&]{return session.stopped;}));
         CHECK(device.files.size()==1026 && !device.operations.contains(0x59));
     }
+    if (!passed || !succeeded()) qWarning() << (palm ? "Palm" : "Mobile") << status().Describe().c_str();
     CHECK(passed && succeeded());
     return true;
 }
@@ -3964,6 +4101,13 @@ int main(int argc, char** argv) {
         failures += !passed;
     };
 #ifdef FRONDLY_POCKET_PC
+    if (app.arguments().contains("--organiser-retry")) {
+        run("Pocket PC calendar and tasks", pocketPcCalendarAndTasks());
+        run("Pocket PC cut and skipped contacts", pocketPcContactProblems());
+        run("stop while the device is busy", stopWhileBusy());
+        run("unconfirmed change", unconfirmedChange());
+        return failures ? 1 : 0;
+    }
     if (app.arguments().contains("--coverage") || app.arguments().size() == 1) {
         if (app.arguments().contains("--coverage")) {
 #if defined(FRONDLY_SERIAL) && defined(Q_OS_LINUX)
@@ -3981,8 +4125,13 @@ int main(int argc, char** argv) {
         run("Other CE 4.20", earlyWindows(4, "H/PC"));
         if (app.arguments().contains("--coverage")) return failures ? 1 : 0;
     }
+    if (app.arguments().contains("--air-deferred")) {
+        run("AirSync deferred changes across restarts", airDeferred());
+        return failures ? 1 : 0;
+    }
     if (app.arguments().contains("--rules") || app.arguments().size() == 1) {
-        run("AirSync directional changes and replay", airRules());
+        run("AirSync deferred changes across restarts", airDeferred());
+        run("AirSync directional changes and replay", airRules() && airRules(true) && airRules(false, true));
         run("File directions", fileRules());
         run("Pocket PC direction matrix", directionRules());
         run("Palm bulk deletions", palmRules());

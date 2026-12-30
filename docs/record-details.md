@@ -6,6 +6,12 @@ In **Personal data**, open a record to edit it. Extra fields appear below the ed
 
 For an overnight event, enter the end date as well as both times. For a one-day event, leave the end date empty. Leave both times empty for an all-day event. A task can have a due date with or without a time.
 
+## Duplicates
+
+In **Personal data**, choose **Find duplicates…** to compare records in the current profile. For a match, choose which record to keep. The merge fills in missing fields from the other record. **Keep separate** stops the same pair coming up again.
+
+**Merge identical pairs** applies to the page you’re viewing. You can undo the last merge while the affected records are unchanged. The list leaves out private and archived records.
+
 ## Private records
 
 An ordinary connection leaves private profile records off the handheld. To include them, connect once to identify the handheld, disconnect, then choose **Device settings**, **Sync private records…** for that device. This applies until you disconnect, including further HotSyncs on the same connection. A replacement handheld needs its own connection. Two handhelds with identical identifiers can be hard to tell apart.

@@ -7,7 +7,7 @@
 #include <QTimer>
 #include <thread>
 #include <QBuffer>
-#include "Storage.h"
+#include "DeviceStorage.h"
 #include <QDir>
 #include <QJsonArray>
 #include <QTemporaryDir>
@@ -18,13 +18,34 @@ template<class F> bool fails(F f) {
     try {f();} catch(const std::exception&) {return true;}
     return false;
 }
+class MobileFiles : public frondDevice::Session {
+public:
+    MobileFiles():Session(frondDevice::Access::readWrite) {}
+    frondDevice::Volume internal{"\\"};
+    bool truncated=false;
+    void DoWake() override {}
+    frondDevice::Error DoIdle(int) override {return {};}
+    frondDevice::Result<std::vector<frondDevice::Volume>> DoVolumes() override {
+        frondDevice::Volume card{"\\SD","SD"};
+        card.removable=true;
+        card.free=42;
+        return {{},{internal,card}};
+    }
+    frondDevice::Result<std::vector<frondDevice::Entry>> DoList(const frondDevice::Path& p) override {
+        if (p.volume=="\\") return {};
+        if (p.volume!="\\SD" || p.path!="/notes") return {{frondDevice::ErrorCode::notFound},{}};
+        return {{truncated?frondDevice::ErrorCode::incomplete:frondDevice::ErrorCode::none},
+                {{"note",false,7,3000000,frondDevice::Attribute::readOnly}}};
+    }
+};
+
 // Responses to one VFS directory walk, a two-packet read and one write.
 class Card : public frondSync::PacketLink {
 public:
     using Bytes=frondSync::Bytes;
     QList<Bytes> replies;
     Bytes written;
-    bool writing=false, truncated=false;
+    bool created=false, writing=false, truncated=false, loseDate=false;
     std::string Name() const override {return "card";}
     bool Send(const Bytes& packet) override {
         using namespace frondSync;
@@ -39,6 +60,16 @@ public:
         if (!DlpParseRequest(packet,op,args)) return false;
         Bytes data;
         switch (op) {
+        case dlpReadSysInfo:
+            replies.append(DlpResponse(op,0,{{0x20,{5,4,0,0,0,0,0,0,0,0}},
+                                            {0x21,{0,1,0,2,0,1,0,0,0,0,0,0}}}));
+            return true;
+        case dlpReadUserInfo: data.resize(30); break;
+        case dlpOpenConduit: break;
+        case dlpReadStorageInfo: data.resize(30); data[3]=1; data[4]=26; break;
+        case 0x3c: data={0,0};break;
+        case 0x3e: replies.append(DlpResponse(op,1,{}));return true;
+        case 0x4c: data.resize(4);break;
         case 0x55: data={0,1,0,8};break;
         case 0x56: data.resize(28);break;
         case 0x57: data={'S','D',0};break;
@@ -51,15 +82,18 @@ public:
                 else data[0]=data[1]=data[2]=0,data[3]=1;
             }
             break;
-        case 0x5c: data={0,0,0,4};break;
-        case 0x4e: data={224,0,0,0};break;
+        case 0x5c: data={0,0,0,uint8_t(created?written.size():4)};break;
+        case 0x4e:
+            if (loseDate) return true;  // no answer to the optional date request
+            data={224,0,0,0};
+            break;
         case 0x47:
             if (args.at(0).data!=Bytes{0,0,0,7,0,0,0,4}) return false;
-            replies.append(DlpResponse(op,0,{}));
+            replies.append(DlpResponse(op,0,{{0x20,{0,0,0,4}}}));
             replies.append(Bytes{'a','b'});
             replies.append(Bytes{'c','d'});
             return true;
-        case 0x43: if (args.at(0).data!=Bytes{0,8,'/','N',0}) return false;break;
+        case 0x43: created=true; if (args.at(0).data!=Bytes{0,8,'/','N',0}) return false;break;
         case 0x45: break;
         case 0x46: writing=true;break;
         default: return false;
@@ -166,12 +200,25 @@ int main(int argc,char** argv) try {
     copy=db;
     copy.name="Other";
     CHECK(!matches(db,copy));
+    auto phone=std::make_shared<MobileFiles>();
+    auto files=deviceStore(phone,phone->internal,true);
+    CHECK(listing(files,{}).at(0).name=="SD");
+    CHECK(files.spaceAt("/SD/notes")==42);
+    auto note=listing(files,"/SD/notes").at(0);
+    CHECK(note.locked && note.size==7 && note.modified.toSecsSinceEpoch()==3);
+    phone->truncated=true;
+    CHECK(fails([&]{listing(files,"/SD/notes");}));
     Card wire;
     frondSync::DlpClient dlp(wire);
     frondSync::SysInfo sys;
     sys.dlpMinor=2;
-    auto stores=palm(dlp,wire,sys,{},{},{});
-    CHECK(stores.size()==2 && stores[1].available()==65526);
+    sys.romVersion=0x03050000;
+    Alive idle;
+    CHECK(palm(dlp,sys,{},idle).size()==1);
+    idle={};
+    sys.romVersion=0x05040000;
+    auto stores=palm(dlp,sys,{},idle);
+    CHECK(stores.size()==2 && stores[1].spaceAt({})==65526);
     auto entries=listing(stores[1],{});
     CHECK(entries.size()==1 && entries[0].name=="TX" && entries[0].size==4);
     wire.truncated=true;
@@ -183,6 +230,11 @@ int main(int argc,char** argv) try {
     CHECK(buffer.data()=="abcd" && buffer.seek(0));
     stores[1].create("/N",buffer,{},{});
     CHECK(wire.written==frondSync::Bytes({'a','b','c','d'}));
+    wire.loseDate=true;
+    CHECK(fails([&]{listing(stores[1],{});}));
+    wire.loseDate=false;
+    CHECK(!stores[1].usable());
+    CHECK(fails([&]{listing(stores[1],{});}));
     QTemporaryDir tmp;
     auto base=tmp.path()+"/Frondly", pc=tmp.path()+"/Computer", card=tmp.path()+"/Card";
     CHECK(QDir().mkpath(base) && QDir().mkpath(pc+"/été") && QDir().mkpath(card+"/Files"));

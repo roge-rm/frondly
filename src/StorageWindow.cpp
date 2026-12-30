@@ -62,6 +62,8 @@ struct Channel {
                 auto action=std::move(pending);
                 lock.unlock();
                 action(stores);
+                for (const auto& store:stores)
+                    if (store.usable && !store.usable()) return;
                 lock.lock();
             }
         }
@@ -656,7 +658,8 @@ void show(QWidget* parent,std::shared_ptr<Channel> channel,QString base,QString 
             run([&](Store& s){
                 db=s.databases;
                 locked=s.locked;
-                if (s.available) free=s.available();
+                if (s.spaceAt) free=s.spaceAt(dir);
+                else if (s.available) free=s.available();
                 if (editing) marker.begin(s,dir);
                 rows=listing(s,dir);
                 if (editing) {

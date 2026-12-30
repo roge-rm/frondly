@@ -155,6 +155,7 @@ class PalmSimulator {
             }
             case dlpGetSysDateTime: return DlpResponse(function, 0, {{0x20, {0x07, 0xd4, 1, 1, 12, 0, 0, 0}}});
             case dlpReadDBList: {
+                if (!(args.at(0).data.at(0) & 0x80)) return DlpResponse(function, dlpErrNotFound, {});
                 auto all = databases;
                 all.insert(all.end(), locked.begin(), locked.end());
                 const auto index = get16(message, int(message.size()) - 2);
@@ -204,7 +205,9 @@ class PalmSimulator {
                 return DlpResponse(function, 0, {{0x20, {'c','o','d','e',0,1,0,0,0,2,0x4e,0x75}}});
             case dlpReadRecord: {
                 // The TX stopped replying at index 86 after two 31,710-byte DLP replies.
-                const int index = get16(message, 6);
+                const auto& arg = args.at(0);
+                const int index = arg.id == 0x20 ? int(get16(raw(arg.data), 4)) - 1 : get16(raw(arg.data), 2);
+                if (index < 0) return DlpResponse(function, dlpErrNotFound, {});
                 if (index >= recordCount) return DlpResponse(function, dlpErrNotFound, {});
                 if (memo && index == stallAtRecord) return DlpResponse(function, dlpErrNotFound, {});
                 if (memo) return DlpResponse(function, 0, {{0x20, {0,0,0,uint8_t(index + 1),0,uint8_t(index),

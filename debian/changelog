@@ -1,3 +1,11 @@
+frondly (0.10.0-1) trixie; urgency=medium
+
+  * Use Frond's device and organiser APIs for Palm and Windows handhelds.
+  * Save deferred Windows Mobile changes and compare duplicate records.
+  * Browse and back up Psion EPOC drives over a serial cable.
+
+ -- Dan <14335001+roge-rm@users.noreply.github.com>  Wed, 30 Dec 2026 09:08:00 -0700
+
 frondly (0.9.0-1) trixie; urgency=medium
 
   * Browse handheld files, back up folders and recover selected files.

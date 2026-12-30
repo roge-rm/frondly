@@ -44,12 +44,13 @@ git -C "$frond" archive --format=tar --output="$stage/frond.tar" "$revision" -- 
     core/src/common/net/CableLink.h core/src/common/net/SerialSyncLink.cpp core/src/common/net/SerialSyncLink.h \
     core/src/common/net/IpNetwork.h core/src/common/net/LegacySyncLink.cpp core/src/common/net/LegacySyncLink.h \
     core/src/common/net/NetSyncWakeup.h core/src/common/net/SlirpPoll.h core/src/common/net/TcpRefusal.h \
+    core/src/common/device core/src/common/plp \
     core/src/common/sync core/src/common/storage/NoReplace.h core/src/common/winshim \
     core/src/common/zip installer-shims \
     desktop/InstallerRunner.cpp desktop/InstallerRunner.h desktop/SyncFiles.cpp desktop/SyncFiles.h \
     desktop/SyncWindow.cpp desktop/SyncWindow.h \
     licences/sqlite-PUBLIC-DOMAIN licences/synce-LICENSE licences/zip-UNLICENSE \
-    tools/build-wince-autorun.py ':(exclude)core/src/common/sync/vendor/arduinojson'
+    tools/build-wince-autorun.py licences/arduinojson-LICENSE
 
 vendor="$stage/$prefix/upstream/frond"
 mkdir -p "$vendor"

@@ -53,6 +53,10 @@
 #include "pim/PimSourcesPage.h"
 #include "sync/SyncStore.h"
 
+#ifdef FRONDLY_SERIAL
+void browsePsion(QWidget* parent);
+#endif
+
 namespace {
 
 using Mode = DeviceConnection::Mode;
@@ -369,9 +373,17 @@ AppWindow::AppWindow(quint16 activeSyncPort, const QString& syncRoot)
     header->addSpacing(16);
     header->addWidget(notice, 1);
     add = new QPushButton(tr("Add device…"));
+#ifdef FRONDLY_SERIAL
+    auto* psion = new QPushButton(tr("Psion EPOC files…"));
+    header->addWidget(psion);
+    connect(psion, &QPushButton::clicked, this, [this] { browsePsion(this); });
+#endif
     header->addWidget(add);
     body->addLayout(header);
     pages = new QStackedWidget;
+#ifdef FRONDLY_SERIAL
+    connect(pages, &QStackedWidget::currentChanged, psion, [psion](int page) { psion->setVisible(page == devicesPage); });
+#endif
     body->addWidget(pages, 1);
     layout->addWidget(content, 1);
 

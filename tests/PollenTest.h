@@ -15,9 +15,10 @@ bool slowRapiReply() {
         void Abort() override {}
     } stream;
     std::array<uint8_t,16400> data{};
-    CHECK(frondSync::ReadRapiReply(stream,data.data(),data.size(),15000));
+    const auto rapi = frondSync::RapiByteStream(stream);
+    CHECK(rapi.read(rapi.context,data.data(),data.size(),15000));
     CHECK(data[14595] == 1 && data[14596] == 2 && data.back() == 2);
-    CHECK(!frondSync::ReadRapiReply(stream,data.data(),data.size(),15000));
+    CHECK(!rapi.read(rapi.context,data.data(),data.size(),15000));
     return true;
 }
 

@@ -75,10 +75,21 @@ void snapshot(QString source, QString folder, bool backups) {
     db.bind("ATTACH DATABASE ? AS old", source);
     sqlite3_stmt* version{};
     require(sqlite3_prepare_v2(db.db, "PRAGMA old.user_version", -1, &version, nullptr) == SQLITE_OK);
-    const bool known = sqlite3_step(version) == SQLITE_ROW && sqlite3_column_int(version, 0) == SyncProfile::schemaVersion;
+    const auto schema = sqlite3_step(version) == SQLITE_ROW ? sqlite3_column_int(version, 0) : -1;
     sqlite3_finalize(version);
-    require(known, "Unsupported profile database version.");
-    db.run("BEGIN; CREATE TEMP TABLE checked(valid INTEGER CHECK(valid=1));"
+    require(schema == 3 || schema == SyncProfile::schemaVersion, "Unsupported profile database version.");
+    db.run("BEGIN;");
+    const auto checkPending = [&](const char* sql) {
+        sqlite3_stmt* held{};
+        require(sqlite3_prepare_v2(db.db, sql, -1, &held, nullptr) == SQLITE_OK);
+        const int rc = sqlite3_step(held);
+        sqlite3_finalize(held);
+        require(rc == SQLITE_DONE, "Resolve pending Windows Mobile changes before moving the profile.");
+    };
+    checkPending("SELECT 1 FROM old.device_value WHERE device_key GLOB 'airsync:*' "
+                 "AND key GLOB 'frondly-held-[0-9]*' AND value<>'' LIMIT 1");
+    if (schema >= 4) checkPending("SELECT 1 FROM old.pim_held LIMIT 1");
+    db.run("CREATE TEMP TABLE checked(valid INTEGER CHECK(valid=1));"
            "INSERT INTO checked SELECT count(*)=10 FROM old.sqlite_schema WHERE type='table' AND name IN "
            "('meta','blob','backup','install_queue','device_value','log','pim_record','pim_link','pim_pending','pim_action');"
            "INSERT INTO main.blob SELECT * FROM old.blob WHERE sha256 IN (SELECT sha256 FROM old.install_queue);"
@@ -91,6 +102,11 @@ void snapshot(QString source, QString folder, bool backups) {
            "json_set(value,'$.sources',json('{}')) ELSE value END FROM old.device_value WHERE "
            "key IN ('hotsync-transport','activesync-transport','frondly-recovery') OR "
            "(device_key='frondly:desktop-pim' AND (key='state-v1' OR key GLOB 'state-v1-change-[0-9]*'));");
+    // The first version 4 profiles predate duplicate handling.
+    for (const QByteArray table : {QByteArray("pim_separate"), QByteArray("pim_undo"), QByteArray("pim_undo_separate")}) {
+        if (sqlite3_table_column_metadata(db.db, "old", table, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) == SQLITE_OK)
+            db.run("INSERT INTO main." + table + " SELECT * FROM old." + table);
+    }
     if (backups)
         db.run("INSERT OR IGNORE INTO main.blob SELECT * FROM old.blob WHERE sha256 IN (SELECT sha256 FROM old.backup);"
                "INSERT INTO main.backup SELECT * FROM old.backup;");
@@ -136,6 +152,31 @@ QString profilePath(QString root, qint64 id) {
     const auto info = library.FindProfile(id);
     return info ? QString::fromStdString(library.ProfilePath(*info)) : QString{};
 }
+}
+
+// Check the library before the sync manager opens any profiles. Ask if the version is uncertain.
+bool needsUpgrade(const QString& root) {
+    const QDir dir(root);
+    const auto index = dir.filePath("profiles.db");
+    if (!QFile::exists(index)) return false;
+    Database library;
+    if (sqlite3_open_v2(index.toUtf8(), &library.db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) return true;
+    sqlite3_stmt* profiles{};
+    if (sqlite3_prepare_v2(library.db, "SELECT folder FROM profile", -1, &profiles, nullptr) != SQLITE_OK) return true;
+    int rc;
+    while ((rc = sqlite3_step(profiles)) == SQLITE_ROW) {
+        const auto folder = QString::fromUtf8(reinterpret_cast<const char*>(sqlite3_column_text(profiles, 0)));
+        const auto file = dir.filePath(folder + "/profile.db");
+        Database profile;
+        if (sqlite3_open_v2(file.toUtf8(), &profile.db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) break;
+        sqlite3_stmt* version{};
+        if (sqlite3_prepare_v2(profile.db, "PRAGMA user_version", -1, &version, nullptr) != SQLITE_OK) break;
+        const bool current = sqlite3_step(version) == SQLITE_ROW && sqlite3_column_int(version, 0) >= SyncProfile::schemaVersion;
+        sqlite3_finalize(version);
+        if (!current) break;
+    }
+    sqlite3_finalize(profiles);
+    return rc != SQLITE_DONE;
 }
 
 bool paused(QString root, qint64 id) {

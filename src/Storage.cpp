@@ -1,4 +1,5 @@
-#include "Storage.h"
+#include "DeviceStorage.h"
+#include "device/WindowsMobileDevice.h"
 #include <QBuffer>
 #include <QCryptographicHash>
 #include <QDir>
@@ -93,54 +94,101 @@ Store local(QString base) {
     s.remove=[=](QString p){require(QFile::remove(location(base,p)),"Cannot remove "+p);};
     return s;
 }
-static QString win(QString p) {
-    validPath(p);
-    require(p.size()<260,"Path too long: "+p);
-    return p.replace('/','\\');
-}
-Store mobile(FrondRapi* client) {
+Store deviceStore(Device session,frondDevice::Volume volume,bool mobile) {
     Store s;
-    s.label="Windows Mobile";
-    s.validate=win;
-    s.list=[=](QString p){
+    s.usable=[session]{return session->Usable();};
+    s.locked=volume.locked || !volume.can.write;
+    s.label=QString::fromStdString(volume.label);
+    s.validate=[=](QString p) {
+        validPath(p);
+        if (mobile) require(p.size()<260,"Path too long: "+p);
+        else require(p.size()<256 && QString::fromLatin1(p.toLatin1())==p,"Unsupported Palm card path: "+p);
+    };
+    // Keep Windows Mobile card paths rooted at /Card for existing folder pairs.
+    auto mounts=std::make_shared<std::vector<frondDevice::Volume>>();
+    if (mobile) *mounts=checked(session->Volumes());
+    auto resolve=[=](QString p) {
+        if (mobile && !p.isEmpty()) {
+            for (auto& v:*mounts) {
+                if (!v.removable || key(QString::fromStdString(v.label))!=key(p.section('/',1,1))) continue;
+                int slash=p.indexOf('/',1);
+                return frondDevice::Path{v.id,slash<0?"/":p.mid(slash).toStdString(),v.media};
+            }
+        }
+        return frondDevice::Path{volume.id,p.isEmpty()?"/":p.toStdString(),volume.media};
+    };
+    s.spaceAt=[=](QString p)->qint64 {
+        const auto path=resolve(p);
+        for (auto& v:checked(session->Volumes()))
+            if (v.id==path.volume && v.media==path.media) return v.free?qint64(*v.free):-1;
+        throw std::runtime_error("Storage changed");
+    };
+    s.list=[=](QString p) {
         QList<Entry> out;
-        auto pattern=p.isEmpty()?QString("\\*"):win(p)+"\\*";
-        require(pattern.size()<260 && FrondRapiList(client,pattern.utf16(),
-            [](void* v,const uint16_t* name,size_t n,uint32_t flags,uint64_t size){
-                auto text=QString::fromUtf16(reinterpret_cast<const char16_t*>(name),n);
-                if (text!="." && text!="..")
-                    static_cast<QList<Entry>*>(v)->append({text,qint64(size),bool(flags&16),bool(flags&(1|64))});
-                return size<=INT64_MAX;
-            },&out),"Cannot list "+p);
+        for (const auto& e:checked(session->List(resolve(p)))) {
+            Entry item{QString::fromStdString(e.name),e.size?qint64(*e.size):-1,e.folder,
+                       bool(e.attributes.value_or(0)&frondDevice::Attribute::readOnly)};
+            if (e.modified) {
+                item.modified=QDateTime::fromMSecsSinceEpoch(*e.modified/1000,Qt::UTC);
+                if (volume.localTimes) item.modified.setTimeSpec(Qt::LocalTime);
+                else item.modified=item.modified.toLocalTime();
+            }
+            out.append(item);
+        }
+        if (mobile && p.isEmpty())
+            for (const auto& v:*mounts)
+                if (v.removable && v.present) out.append({QString::fromStdString(v.label),-1,true,true});
         return out;
     };
-    s.read=[=](QString p,Sink sink){
-        auto h=FrondRapiOpenFile(client,win(p).utf16());
-        require(h!=UINT32_MAX,"Cannot open "+p);
-        try {
-            char b[8192];
-            uint32_t n;
-            do {
-                require(FrondRapiRead(client,h,b,sizeof b,&n) && n<=sizeof b,"Read failed: "+p);
-                if (n) sink({b,n});
-            } while (n);
-        } catch (...) { FrondRapiCloseFile(client,h); throw; }
-        require(FrondRapiCloseFile(client,h),"Close failed: "+p);
+    s.read=[=](QString p,Sink sink) {
+        std::exception_ptr failure;
+        auto result=session->Read(resolve(p),[&](const uint8_t* data,size_t size) {
+            try { sink({reinterpret_cast<const char*>(data),qsizetype(size)}); return true; }
+            catch (...) { failure=std::current_exception(); return false; }
+        });
+        if (failure) std::rethrow_exception(failure);
+        checked(result.error);
     };
-    s.create=[=](QString p,QIODevice& src,QDateTime,const Progress& progress){
-        auto h=FrondRapiCreate(client,win(p).utf16());
-        require(h!=UINT32_MAX,"Cannot create "+p);
-        try { pump(src,[&](auto b){
-            if (progress) progress(src.pos(),src.size());
-            require(FrondRapiWrite(client,h,b.data(),b.size()),"Write failed: "+p);
-        }); }
-        catch (...) { FrondRapiCloseFile(client,h); throw; }
-        require(FrondRapiCloseFile(client,h),"Close failed: "+p);
+    s.create=[=](QString p,QIODevice& src,QDateTime date,const Progress& progress) {
+        auto path=resolve(p);
+        std::exception_ptr failure;
+        auto result=session->Write(path,frondDevice::WriteMode::create,[&](uint8_t* data,size_t max)->long {
+            try {
+                auto n=src.read(reinterpret_cast<char*>(data),max);
+                require(n>=0,"Cannot read the source file");
+                if (progress) progress(src.pos(),src.size());
+                return n;
+            } catch (...) { failure=std::current_exception(); return -1; }
+        });
+        if (failure) std::rethrow_exception(failure);
+        checked(result.error);
+        if (date.isValid() && volume.can.times) {
+            if (volume.localTimes) {
+                date=date.toLocalTime();
+                date.setTimeSpec(Qt::UTC);
+            }
+            auto e=session->SetModified(path,date.toMSecsSinceEpoch()*1000);
+            if (!e.ok() && !e.retrySafe) checked(e);
+        }
     };
-    s.mkdir=[=](QString p){require(FrondRapiMakeDirectory(client,win(p).utf16()),"Cannot create "+p);};
-    s.remove=[=](QString p){require(FrondRapiRemove(client,win(p).utf16()),"Cannot delete "+p);};
-    s.rename=[=](QString a,QString b){require(FrondRapiMove(client,win(a).utf16(),win(b).utf16()),"Cannot move "+a);};
+    s.mkdir=[=](QString p){checked(session->MakeFolder(resolve(p)));};
+    s.remove=[=](QString p){checked(session->Remove(resolve(p)));};
+    s.rename=[=](QString a,QString b){
+        auto from=resolve(a),to=resolve(b);
+        require(from.volume==to.volume,"Choose the same storage");
+        checked(session->Rename(from,to.path));
+    };
     return s;
+}
+
+Store mobile(FrondRapi* client,bool infrared) {
+    Device session=frondDevice::BorrowWindowsMobile(client,infrared?1024:8192);
+    for (const auto& volume:checked(session->Volumes())) if (!volume.removable) {
+        auto store=deviceStore(session,volume,true);
+        store.label="Windows Mobile";
+        return store;
+    }
+    throw std::runtime_error("Cannot find internal storage");
 }
 
 QByteArray fetch(Store& s,QString p,QIODevice* dest,qint64 expected,const Progress& progress) {
@@ -300,7 +348,7 @@ void send(Store& s,QString path,QString source,const QByteArray& previous,QDateT
     QFile f(source);
     require(f.open(QIODevice::ReadOnly) && !QFileInfo(source).isSymLink(),"Cannot read "+source);
     require(f.size()<=UINT32_MAX,"File exceeds the transfer limit: "+source);
-    auto space=s.available?s.available():-1;
+    auto space=s.spaceAt?s.spaceAt(path):s.available?s.available():-1;
     require(space<0 || space>=f.size(),"Not enough room for "+path);
     QCryptographicHash hash(QCryptographicHash::Sha256);
     require(hash.addData(&f) && f.seek(0),"Cannot read "+source);
