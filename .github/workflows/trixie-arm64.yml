@@ -39,16 +39,16 @@ jobs:
       - name: Install and check
         run: |
           cd /build
-          test "$(dpkg-deb -f ./*_arm64.deb Architecture)" = arm64
-          apt-get install -y --no-install-recommends ./*_arm64.deb
+          test "$(dpkg-deb -f ./frondly_*_arm64.deb Architecture)" = arm64
+          apt-get install -y --no-install-recommends ./frondly_*_arm64.deb
           test "$(QT_QPA_PLATFORM=offscreen frondly --version)" = "frondly $(dpkg-query -W -f='${Version}' frondly | cut -d- -f1)"
           getcap /usr/bin/frondly | grep cap_net_bind_service=ep
           test -f /usr/lib/udev/rules.d/70-frondly.rules
-          sha256sum ./*_arm64.deb
+          sha256sum ./frondly_*_arm64.deb
           apt-get remove -y frondly
           test ! -e /usr/bin/frondly
       - uses: actions/upload-artifact@v4
         with:
           name: trixie-arm64
-          path: /build/*_arm64.deb
+          path: /build/frondly_*_arm64.deb
           if-no-files-found: error
