@@ -49,9 +49,9 @@ sudo apt update
 sudo apt install frondly
 ```
 
-### Fedora 44 and 45
+### Fedora 45
 
-Download the RPM for your Fedora version and `frondly-release-key.asc` from [Releases](https://github.com/roge-rm/frondly/releases/latest). In the download folder, import the key and install the RPM. For Fedora 44, change `fc45` to `fc44`.
+Download the Fedora 45 RPM and `frondly-release-key.asc` from [Releases](https://github.com/roge-rm/frondly/releases/latest). In the download folder, import the key and install the RPM.
 
 ```sh
 sudo rpmkeys --import frondly-release-key.asc
